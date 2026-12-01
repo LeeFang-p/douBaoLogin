@@ -1,0 +1,16 @@
+{
+  "name": "doubao-login-api",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Node backend for Doubao SMS login, reversed from capture",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "undici": "^6.21.0"
+  }
+}

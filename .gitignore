@@ -1,0 +1,28 @@
+# ===== 运行时数据 / 账号凭据（严禁提交）=====
+doubao_cookies*.json
+doubao_accounts.json
+feishu_sessions.json
+login_records.json
+.doubao-device.json
+.doubao-browser-profile*/
+node-app/server/.doubao-browser-profile*/
+*.mitm
+
+# ===== 依赖与构建产物 =====
+node_modules/
+dist/
+__pycache__/
+*.pyc
+*.log
+
+# ===== 抓包附件、截图、本机环境记录 =====
+captures/apk/
+captures/*.png
+*.png
+network_snapshot.txt
+
+# ===== 本地配置与工具目录 =====
+.workbuddy/
+.env
+.env.*
+.DS_Store

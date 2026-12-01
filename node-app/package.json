@@ -1,0 +1,13 @@
+{
+  "name": "doubao-login",
+  "version": "1.0.0",
+  "private": true,
+  "description": "豆包手机号 + 短信验证码登录（Node 后端 + React/Ant Design 前端）",
+  "scripts": {
+    "dev": "node dev.js",
+    "build": "npm --prefix web run build",
+    "start": "npm --prefix server start",
+    "serve": "npm run build && npm --prefix server start",
+    "postinstall": "npm --prefix server install && npm --prefix web install"
+  }
+}

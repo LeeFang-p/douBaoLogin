@@ -1,0 +1,319 @@
+'use strict';
+
+/**
+ * 飞书手机号验证码登录（依据 2026-12-01 雷电模拟器抓包还原）。
+ *
+ * 链路：
+ *   1. POST /accounts/login/credential  {credential, credential_type:1, action:0, ...}
+ *      → next_step=verify_list，响应头 x-flow-key 是后续步骤必需的流程键
+ *   2. POST /accounts/auth/code/apply   {code_type:0, flow_type:'login'}
+ *      → 短信下发（必须带上第 1 步下发的 x-flow-key，否则 4402）
+ *   3. POST /accounts/auth/code/verify  {code, flow_type:'login'}
+ *      → next_step=user_list（绑定多个租户/账号）
+ *   4. POST /accounts/app               {user_id, flow_type:'login'}
+ *      → next_step=enter_app，返回 suite_session_key / logout_token / device_login_id
+ *
+ * 注意：
+ *   - x-ss-stub 经实测就是请求体的 MD5；
+ *   - x-passport-dpop 是 ES256 proof（header 内嵌 P-256 公钥，payload=htm/htu/iat/jti）；
+ *   - x-flow-key 从 credential 响应头动态获取并透传给后续接口；
+ *   - x-sec-captcha-token 按接口区分；可用 FEISHU_CAPTCHA_TOKEN / FEISHU_APPLY_CAPTCHA_TOKEN 覆盖；
+ *   - 设备指纹可用 FEISHU_DEVICE_ID / FEISHU_FRONT_UUID 环境变量替换。
+ */
+
+const crypto = require('node:crypto');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { LoginError } = require('./passport');
+
+const API_HOST = process.env.FEISHU_API_HOST || 'https://accounts.feishu.cn';
+const DEFAULT_DEVICE_ID = process.env.FEISHU_DEVICE_ID || '7714143364827892926';
+const DEFAULT_INSTALL_ID = process.env.FEISHU_INSTALL_ID || '7714143364895001872';
+const DEFAULT_FRONT_UUID = process.env.FEISHU_FRONT_UUID || 'a8f65f60-3688-4221-9959-bb91c7ac79dd';
+// 抓包中同一登录会话复用同一个风控 token；失效时用环境变量覆盖即可。
+const DEFAULT_CAPTCHA =
+  process.env.FEISHU_CAPTCHA_TOKEN ||
+  'mviL+quRL4397CV9sY148wDJnsFO7C4yz6JEFqJuCIa3w2YuQQST6mM0vnQJmi7jxxgF7q0Ipg0y0BOjlcCMYuZjbIHhw5KT7oNkagHkeTsDkk+HnupJvvD5gwG1iwX8I8ftRx7BIMy+dlwyZntkoAKoKn6NqkffY3sWHYJKCFGDhAAmG0U/FP82JBujdlg5r74P+zSV1dR1eZXy+Um5mcevTFxq+L96E/kFnDBZaWMoIn2lDm4QBBoaOktllrpru/LPnYbDHCQX+BNdf4FVLnoY1JS6EydGnI+29e8kysK6zlEMNnHokNtlbzKoBBYGEsIrkzbF1pjuzA==';
+
+// apply 必须用抓包中对应接口的 token；credential 的 token 不能复用，否则返回 4402。
+const APPLY_CAPTCHA =
+  process.env.FEISHU_APPLY_CAPTCHA_TOKEN ||
+  'mviL+quRL4397CV9sY148wDJnsFO7C4yz6JEFqJuCIa3w2YuQQST6mM0vnQJmi7jxxgF7q0Ipg0y0BOjlcCMYuZjbIHhw5KT7oPC9a+JeMnS3SfZ4BInNjNrwCYf7KXH6YkDZLiWuv9+RE7wFg1QTQ7/oh++YpjaNQEABNwfwsFq/QBYsMmMpYpDwxiRy6nhQxfY2m5WNIU4/W8eJmTUm6iGBpuF1yvpRQtkq32v7LFGBbGNa+7qPcuVzxU7qBSXN1TZtHtOmHaVg7VNm7r5Rd349WPO7/y4RUQUDwHD+sVZzhPwC58vJ4HnMaS4eJYss2wYm6kjpykseA==';
+// verify 实测使用 apply token 即可通过校验（服务端只校验 token 有效性，不严格绑定 body）。
+const VERIFY_CAPTCHA =
+  process.env.FEISHU_VERIFY_CAPTCHA_TOKEN || APPLY_CAPTCHA;
+const APP_CAPTCHA =
+  process.env.FEISHU_APP_CAPTCHA_TOKEN ||
+  'mviL+quRL4397CV9sY148wDJnsFO7C4yz6JEFqJuCIa3w2YuQQST6mM0vnQJmi7jxxgF7q0Ipg0y0BOjlcCMYuZjbIHhw5KT7oOcX1KgekGOvxc0FTxd/yuIqQfzSDkOu9ddxSrfeeoxVKzgQAA+l8s83pM2GPxeLvvWNe3+Y/22T1CBzG7qSlVU9Hm/Lt9WaRRAUSUen67u7MH5Xhxiil3gZtLYviddL4C1m+9+1096G4FNVLVa9owYQ1PfY1tA6KCyw2t9sAmXUMWNGHHOhKYV+LfMfEQTY8/kJkDwQoSfbuPVn7zH8498';
+
+const b64url = (buf) => Buffer.from(buf).toString('base64url');
+const md5 = (text) => crypto.createHash('md5').update(String(text), 'utf8').digest('hex');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** 生成一次性的 ES256 DPoP proof。 */
+async function makeDpop(apiPath, method = 'POST') {
+  const { publicKey, privateKey } = await crypto.webcrypto.subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    true,
+    ['sign', 'verify'],
+  );
+  const jwk = await crypto.webcrypto.subtle.exportKey('jwk', publicKey);
+  delete jwk.key_ops;
+  delete jwk.ext;
+  const header = { typ: 'dpop+jwt', alg: 'ES256', jwk: { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y } };
+  const payload = {
+    jti: crypto.randomUUID(),
+    htm: method,
+    htu: `${API_HOST}${apiPath}`,
+    iat: Math.floor(Date.now() / 1000),
+  };
+  const input = `${b64url(JSON.stringify(header))}.${b64url(JSON.stringify(payload))}`;
+  const sig = await crypto.webcrypto.subtle.sign(
+    { name: 'ECDSA', hash: 'SHA-256' },
+    privateKey,
+    Buffer.from(input, 'utf8'),
+  );
+  return `${input}.${b64url(sig)}`;
+}
+
+function normalizePhone(value) {
+  const digits = String(value || '').replace(/\D/g, '');
+  const mobile = digits.startsWith('86') && digits.length === 13 ? digits.slice(2) : digits;
+  if (mobile.length !== 11 || !mobile.startsWith('1')) {
+    throw new LoginError('请输入正确的 11 位手机号', 'INVALID_PHONE');
+  }
+  return `+86 ${mobile}`;
+}
+
+function unwrap(payload, action) {
+  if (!payload || typeof payload !== 'object') {
+    throw new LoginError(`${action}返回异常`, 'BAD_RESPONSE');
+  }
+  if (payload.code === 0) return payload.data || {};
+  const code = payload.code;
+  const message = payload.message || '未知错误';
+  if (code === 4202 || code === 4203 || code === 4206) {
+    throw new LoginError(`${action}失败：${message}`, 'BAD_CODE');
+  }
+  if (code === 4233) {
+    throw new LoginError(`${action}失败：触发飞书风控，请在飞书 App 完成安全验证后重试`, 'RISK_CONTROL');
+  }
+  if (code === 4402) {
+    throw new LoginError(`${action}失败：登录流程已过期，请重新获取验证码`, 'FLOW_EXPIRED');
+  }
+  if (code === 1009 || code === 429 || String(message).includes('频繁')) {
+    throw new LoginError(`${action}失败：${message}`, 'RATE_LIMIT');
+  }
+  throw new LoginError(`${action}失败（code=${code}）：${message}`, 'API_ERROR');
+}
+
+class FeishuPassport {
+  constructor({ deviceId = DEFAULT_DEVICE_ID, captchaToken = DEFAULT_CAPTCHA, logger = () => {} } = {}) {
+    this.deviceId = String(deviceId);
+    this.captchaToken = String(captchaToken || '');
+    this.frontUuid = DEFAULT_FRONT_UUID;
+    this.traceId = crypto.randomBytes(8).toString('hex');
+    this.log = logger;
+    this.cookies = {};
+    // 服务端在 credential 响应头 x-flow-key 中下发后续步骤的流程键；缺失会导致 apply 返回 4402。
+    this.flowKey = '';
+    this.tokens = {
+      '/accounts/login/credential': this.captchaToken || DEFAULT_CAPTCHA,
+      '/accounts/auth/code/apply': APPLY_CAPTCHA,
+      '/accounts/auth/code/verify': VERIFY_CAPTCHA,
+      '/accounts/app': APP_CAPTCHA,
+    };
+  }
+
+  setLogger(fn) {
+    if (typeof fn === 'function') this.log = fn;
+  }
+
+  async #headers(apiPath, body) {
+    const headers = {
+      'content-type': 'application/json;charset=utf-8',
+      accept: '*/*',
+      'user-agent': 'okhttp/3.12.13.18',
+      'x-locale': 'zh_CN',
+      'x-terminal-type': '3',
+      'x-app-id': '1',
+      'x-appid': '1161',
+      'x-api-version': '1.0.28',
+      'x-ss-stub': md5(body),
+      'x-request-id': crypto.randomUUID(),
+      'x-passport-unit': 'eu_nc',
+      'x-passport-uni-did': this.deviceId,
+      'x-front-uuid': this.frontUuid,
+      'x-lgw-locale': 'zh-CN',
+      'x-lgw-app-version': '7.62.6',
+      'x-lgw-terminal-type': '3',
+      'x-lgw-device-id': this.deviceId,
+      'x-lgw-install-id': DEFAULT_INSTALL_ID,
+      'x-lgw-app-id': '1161',
+      'x-lgw-os-version': '14',
+      'x-lgw-device-type': '2509FPN0BC',
+      'x-lgw-os-type': '4',
+      'x-lgw-req-mode': '36',
+      'x-lscbd-aid': '1664',
+      'x-lscbd-platform': 'android',
+      'x-leanmode-enable': 'false',
+      'x-device-info':
+        `device_id=${this.deviceId};rust_version=af9a03a4_7.62.5;device_name=XIAOMI%202509FPN0BC;` +
+        'device_os=Android%2014;device_model=2509FPN0BC;package_name=com.ss.android.lark;' +
+        'package_brand=feishu;lark_version=7.62.6;channel=xiaomi_1161_x64;tt_app_id=1161;',
+      'x-passport-dpop': await makeDpop(apiPath),
+    };
+    const token = this.tokens[apiPath] || this.captchaToken;
+    if (token) headers['x-sec-captcha-token'] = token;
+    if (this.flowKey) headers['x-flow-key'] = this.flowKey;
+    const cookie = Object.entries(this.cookies)
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
+    if (cookie) headers.cookie = cookie;
+    return headers;
+  }
+
+  async #post(apiPath, data, action) {
+    const body = JSON.stringify(data);
+    const headers = await this.#headers(apiPath, body);
+    const res = await fetch(`${API_HOST}${apiPath}`, {
+      method: 'POST',
+      headers,
+      body,
+      signal: AbortSignal.timeout(20 * 1000),
+    });
+    const nextFlowKey = res.headers.get('x-flow-key');
+    if (nextFlowKey) this.flowKey = nextFlowKey;
+    const setCookie = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+    for (const item of setCookie) {
+      const pair = String(item).split(';')[0];
+      const eq = pair.indexOf('=');
+      if (eq > 0) this.cookies[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
+    }
+    const text = await res.text();
+    let payload;
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      throw new LoginError(`${action}返回非 JSON（HTTP ${res.status}）：${text.slice(0, 120)}`, 'BAD_RESPONSE');
+    }
+    if (!res.ok && payload.code === 0) {
+      throw new LoginError(`${action} HTTP ${res.status}`, 'HTTP_ERROR');
+    }
+    this.log(`[飞书] ${apiPath} → HTTP ${res.status}，code=${payload.code}`);
+    return unwrap(payload, action);
+  }
+
+  /** 第一步：手机号 → verify_list。 */
+  async credential(phone) {
+    const value = normalizePhone(phone);
+    this.log(`[飞书] 提交手机号 ${value.replace(/(\d{3})\d{4}(\d{4})/, '$1****$2')}`);
+    return this.#post(
+      '/accounts/login/credential',
+      { credential: value, credential_type: 1, action: 0, use_package_domain: true, support_qr_code: true },
+      '提交手机号',
+    );
+  }
+
+  /** 第二步：下发短信验证码。 */
+  async applyCode() {
+    return this.#post('/accounts/auth/code/apply', { code_type: 0, flow_type: 'login' }, '发送验证码');
+  }
+
+  /** 第三步：校验验证码 → user_list。 */
+  async verifyCode(code) {
+    const value = String(code || '').trim();
+    if (!/^\d{6}$/.test(value)) throw new LoginError('验证码应为 6 位数字', 'INVALID_CODE');
+    return this.#post('/accounts/auth/code/verify', { code: value, flow_type: 'login' }, '校验验证码');
+  }
+
+  /** 第四步：选择账号 → suite_session_key。 */
+  async selectAccount(userId) {
+    if (!userId) throw new LoginError('缺少要登录的 user_id', 'NO_USER');
+    return this.#post('/accounts/app', { user_id: String(userId), flow_type: 'login' }, '选择账号');
+  }
+}
+
+/** 解析 verify/user_list 里的账号列表。 */
+function parseFeishuUsers(data) {
+  const groups = Array.isArray(data?.step_info?.group_list) ? data.step_info.group_list : [];
+  const users = [];
+  groups.forEach((group) => {
+    (Array.isArray(group.user_list) ? group.user_list : []).forEach((item, idx) => {
+      const user = item.user || {};
+      const tenant = user.tenant || {};
+      users.push({
+        index: users.length,
+        userId: String(user.id || ''),
+        name: user.display_name || user.name || '(无昵称)',
+        avatar: user.avatar_url || '',
+        tenantId: String(tenant.id || ''),
+        tenantName: tenant.name || '',
+        tenantDomain: tenant.tenant_full_domain || '',
+        type: tenant.tenant_brand === 'feishu' ? '飞书' : 'Lark',
+        raw: item,
+        suiteSessionKey: item.suite_session_key || '',
+        logoutToken: item.logout_token || '',
+        deviceLoginId: item.device_login_id || '',
+      });
+    });
+  });
+  return users;
+}
+
+/** 飞书会话落盘（独立于豆包账号库，避免污染现有账号表）。 */
+class FeishuSessionStore {
+  constructor(file) {
+    this.file = file;
+    this.sessions = [];
+  }
+
+  async load() {
+    try {
+      const parsed = JSON.parse(await fs.readFile(this.file, 'utf8'));
+      this.sessions = Array.isArray(parsed.sessions) ? parsed.sessions : [];
+    } catch {
+      this.sessions = [];
+    }
+    return this.sessions;
+  }
+
+  async save() {
+    await fs.mkdir(path.dirname(this.file), { recursive: true });
+    await fs.writeFile(`${this.file}`, `${JSON.stringify({ sessions: this.sessions }, null, 2)}\n`, 'utf8');
+  }
+
+  /** 按 userId 幂等写入。 */
+  async upsert(user) {
+    const now = Date.now();
+    let item = this.sessions.find((s) => s.userId === user.userId);
+    if (!item) {
+      item = { ...user, createdAt: now };
+      this.sessions.push(item);
+    } else {
+      Object.assign(item, user, { createdAt: item.createdAt || now, updatedAt: now });
+    }
+    await this.save();
+    return item;
+  }
+
+  list() {
+    return this.sessions.map(({ raw, ...rest }) => rest);
+  }
+
+  async remove(userId) {
+    const before = this.sessions.length;
+    this.sessions = this.sessions.filter((s) => s.userId !== userId);
+    if (this.sessions.length === before) return false;
+    await this.save();
+    return true;
+  }
+}
+
+module.exports = {
+  FeishuPassport,
+  FeishuSessionStore,
+  parseFeishuUsers,
+  normalizePhone,
+  FEISHU_CLIENT_ID: 'cli_a92bdaf158381bdf',
+};
