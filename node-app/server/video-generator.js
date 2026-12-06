@@ -239,6 +239,12 @@ class VideoGenerator {
     }
     if (task.status === 'canceled') throw new Error('任务已取消');
     if (task.stage === 'failed') throw new Error('失败任务请先重试');
+    if (task.stage === 'unassigned' && options.forceAccountId) {
+      await store.transition(task.id, 'queued', {
+        note: `指定账号 ${options.forceAccountId} 直通生成（跳过集群分配）`,
+        operator: 'force-generate',
+      });
+    }
     await this.#start(store, String(task.id), options);
     return store.get(task.id);
   }
@@ -1013,8 +1019,8 @@ class VideoGenerator {
         '--cookies', cookieFile,
         '--prompt', String(task.prompt || '').trim() || '一段自然流畅的电影感短片',
         '--model', String((cfg.canvasModel || task.model || 'seedance_v2.0')),
-        '--duration', String(Number(cfg.canvasDuration) || 15),
-        '--ratio', String(cfg.canvasRatio || '16:9'),
+        '--duration', String(Number(task.params?.duration) || Number(cfg.canvasDuration) || 15),
+        '--ratio', String(task.params?.ratio || cfg.canvasRatio || '16:9'),
         '--wait', String(Number(cfg.canvasPollTimeoutSec) || 900),
         '--poll-interval', String(Number(cfg.canvasPollIntervalSec) || 10),
         '--out-dir', OUT_DIR,
