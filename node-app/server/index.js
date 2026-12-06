@@ -516,6 +516,10 @@ clusterManager.setCommandHandler(async (cmd) => {
 // 初始化集群、画像、养号与防膨胀清理
 clusterManager.init()
   .then(async () => {
+    // 首次认领历史未绑定账号后，把 DB 里的 boundNodeId/boundNodeName 同步回内存
+    if ((accountStore.accounts || []).some((a) => !a.boundNodeId)) {
+      await accountStore.load().catch(() => {});
+    }
     await accountInspector.init().catch(() => {});
     accountInspector.startDailySweep({ accountStore, clusterManager });
     accountInspector.startMembershipSync({ accountStore, clusterManager });
