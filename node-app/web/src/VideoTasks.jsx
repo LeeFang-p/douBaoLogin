@@ -1195,57 +1195,46 @@ export default function VideoTasksView() {
               />
             ) : null}
 
-            <section className="vt-block">
-              <div className="vt-block-head">
-                <h4>成品</h4>
-                {detail.outputUrl ? (
+            {detail.outputUrl ? (
+              <section className="vt-block">
+                <div className="vt-block-head">
+                  <h4>成品视频</h4>
                   <span className="vt-block-hint mono">
                     {detail.resolution || '—'} · {detail.durationSeconds ? `${detail.durationSeconds}s` : '—'}
                   </span>
-                ) : null}
-              </div>
-              {detail.outputUrl ? (
-                <>
-                  <div className="vt-preview">
-                    <video
-                      controls
-                      preload="metadata"
-                      poster={detail.thumbnailUrl || undefined}
-                      src={detail.outputUrl}
-                    />
-                    <div className="vt-preview-bar">
-                      <span className="mono small">成片已归档</span>
-                      <Space size={4}>
-                        <Button
-                          size="small"
-                          icon={<PlayCircleFilled />}
-                          onClick={() => openPlayer(detail.outputUrl, detail.title, detail.thumbnailUrl)}
-                        >
-                          大屏播放
-                        </Button>
-                        <Button
-                          size="small"
-                          icon={<CopyOutlined />}
-                          onClick={() => {
-                            navigator.clipboard?.writeText(detail.outputUrl);
-                            message.success('已复制视频地址');
-                          }}
-                        >
-                          复制地址
-                        </Button>
-                      </Space>
-                    </div>
-                  </div>
-                  <FirstFrameCompare detail={detail} />
-                </>
-              ) : (
-                <div className="vt-preview vt-preview-empty">
-                  <LoadingOutlined spin={detail.status === 'running'} />
-                  <span>{detail.status === 'running' ? '生成中，成品产出后可在此预览' : '暂无成品视频'}</span>
-                  {detail.error ? <p className="vt-error-text">{detail.error}</p> : null}
                 </div>
-              )}
-            </section>
+                <div className="vt-preview">
+                  <video
+                    controls
+                    preload="metadata"
+                    poster={detail.thumbnailUrl || undefined}
+                    src={detail.outputUrl}
+                  />
+                  <div className="vt-preview-bar">
+                    <span className="mono small">成片已归档</span>
+                    <Space size={6}>
+                      <Button
+                        size="small"
+                        icon={<PlayCircleFilled />}
+                        onClick={() => openPlayer(detail.outputUrl, detail.title, detail.thumbnailUrl)}
+                      >
+                        大屏播放
+                      </Button>
+                      <Button
+                        size="small"
+                        icon={<CopyOutlined />}
+                        onClick={() => {
+                          navigator.clipboard?.writeText(detail.outputUrl);
+                          message.success('已复制视频地址');
+                        }}
+                      >
+                        复制直链
+                      </Button>
+                    </Space>
+                  </div>
+                </div>
+              </section>
+            ) : null}
 
             <section className="vt-block">
               <div className="vt-block-head">
@@ -1255,10 +1244,16 @@ export default function VideoTasksView() {
                 className="vt-desc"
                 size="small"
                 column={2}
-                colon={false}
+                bordered
                 items={[
-                  { key: 'account', label: '执行账号', children: detail.accountId || '自动分配' },
-                  { key: 'model', label: '模型', children: detail.model || '——' },
+                  {
+                    key: 'account',
+                    label: '执行账号',
+                    children: detail.accountName
+                      ? `${detail.accountName}${detail.accountPhone ? ` (${detail.accountPhone})` : ''}`
+                      : (detail.accountId || '待统一分配'),
+                  },
+                  { key: 'model', label: '模型', children: <span className="mono">{detail.model || '—'}</span> },
                   {
                     key: 'params',
                     label: '参数',
@@ -1268,44 +1263,43 @@ export default function VideoTasksView() {
                           detail.params?.ratio,
                           detail.params?.duration ? `${detail.params.duration}s` : '',
                           detail.params?.resolution || detail.resolution,
-                          detail.params?.fps ? `${detail.params.fps}fps` : '',
                         ].filter(Boolean).join(' · ') || '默认'}
                       </span>
                     ),
                   },
-                  { key: 'retry', label: '重试', children: `${detail.retryCount} / ${detail.maxRetries}` },
+                  { key: 'retry', label: '重试次数', children: <span className="mono">{detail.retryCount} / {detail.maxRetries}</span> },
                   {
                     key: 'elapsed',
-                    label: '耗时',
-                    children: (
-                      <span className="small">
-                        {fmtDuration(detail.actualSeconds || detail.elapsedSeconds)}
-                        {detail.estimatedSeconds ? <span className="vt-dim"> / 预计 {fmtDuration(detail.estimatedSeconds)}</span> : null}
-                      </span>
-                    ),
+                    label: '实际耗时',
+                    children: <span className="mono">{fmtDuration(detail.actualSeconds || detail.elapsedSeconds)}</span>,
                   },
-                  { key: 'finished', label: '完成时间', children: detail.finishedAt ? fmtFull(detail.finishedAt) : '——' },
                   {
-                    key: 'watermark',
-                    label: '去水印',
-                    children: (() => {
-                      const wm = detail.params?.extra?.watermark;
-                      if (!wm) return <span className="small vt-dim">生成出口自动执行</span>;
-                      return (
-                        <span className={`vt-wm ${wm.clean ? 'clean' : 'warn'}`}>
-                          {wm.clean ? '已去除' : '未成功'} · {wm.channel}
-                          {wm.elapsedMs ? ` · ${(wm.elapsedMs / 1000).toFixed(1)}s` : ''}
-                        </span>
-                      );
-                    })(),
+                    key: 'finished',
+                    label: '完成时间',
+                    children: <span className="mono">{detail.finishedAt ? fmtFull(detail.finishedAt) : '—'}</span>,
                   },
-                  { key: 'started', label: '开始时间', children: detail.startedAt ? fmtFull(detail.startedAt) : '——' },
                 ]}
               />
 
-              <div className="vt-field">
-                <span className="vt-field-label">提示词</span>
-                <Paragraph className="vt-prompt">{detail.prompt || '——'}</Paragraph>
+              <div className="vt-field" style={{ marginTop: 12 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                  <span className="vt-field-label" style={{ margin: 0 }}>提示词</span>
+                  {detail.prompt && (
+                    <Button
+                      type="link"
+                      size="small"
+                      icon={<CopyOutlined />}
+                      style={{ padding: 0, height: 'auto' }}
+                      onClick={() => {
+                        navigator.clipboard?.writeText(detail.prompt);
+                        message.success('已复制提示词');
+                      }}
+                    >
+                      复制
+                    </Button>
+                  )}
+                </div>
+                <Paragraph className="vt-prompt" style={{ marginBottom: 0 }}>{detail.prompt || '—'}</Paragraph>
               </div>
 
               <div className="vt-field">
