@@ -517,6 +517,10 @@ class VideoGenerator {
 
       let confirmed = false;
       try {
+        // 同机出站串行节流：避免刚发生后台养号/巡检紧接着同一毫秒提交视频
+        if (this.clusterManager && this.clusterManager.paceOutboundRequest) {
+          await this.clusterManager.paceOutboundRequest(1200);
+        }
         // 链路顺序（2026-12-06 用户要求）：画布优先，失败再用对话兜底。
         // 画布额度按账号极小（实测 1 条/天量级），对话链路额度独立，
         // 所以画布失败不应直接放弃 —— 同一账号立刻换对话链路再试一次。
@@ -606,15 +610,21 @@ class VideoGenerator {
 
         lastError = result.error || '未知错误';
         failureCodes.push(String(result.code || 'error'));
+        const priorTried = Array.isArray(task.triedAccounts) ? task.triedAccounts.length : 0;
+        const isPromptSuspectedRisk = result.code === 'risk' && priorTried >= 2;
         let riskStreak = 0;
         if (this.healthTracker) {
           await this.healthTracker.recordOutcome(acc.id, false).catch(() => {});
-          if (result.code === 'risk') {
+          if (result.code === 'risk' && !isPromptSuspectedRisk) {
             riskStreak = await this.healthTracker.recordRisk(acc.id).catch(() => 1);
           }
         }
-        if (result.code === 'risk' && this.clusterManager && acc.boundNodeId) {
+        // 同一任务已在 >=2 个不同号触发风控 → 高度疑似提示词自身问题，不计入节点 IP 熔断（防误伤正常节点）
+        if (result.code === 'risk' && this.clusterManager && acc.boundNodeId && !isPromptSuspectedRisk) {
           await this.clusterManager.recordNodeRisk(acc.boundNodeId, acc.id).catch(() => {});
+        }
+        if (isPromptSuspectedRisk) {
+          this.log(`[video-gen] ⚠️ ${task.taskKey} 已连续 ${priorTried + 1} 个不同号触发风控，高度疑似提示词/素材问题，不记节点 IP 熔断`);
         }
         // 每次失败落盘：完整请求 + 失败原因 + 命中特征，供补充分支路径。
         await this.#logFailure(store, task, acc, result, attempt);
@@ -727,10 +737,15 @@ class VideoGenerator {
         }
         // 集群故障秒级换号：账号级异常（风控/额度/过期/渲染拒绝）不判任务失败，
         // 立即退回「待分配」并唤醒 Leader 调度器，1~2 秒内秒切集群内下一个健康号（支持跨机）！
+        // 若同一任务已连续 >=3 个不同健康号触发风控，判定为提示词问题，停止消耗号池。
         if (this.clusterManager && this.clusterManager.config.autoReassignOnFailure && !options.forceAccountId) {
           const fresh = await store.get(id);
           const triedCount = Array.isArray(fresh?.triedAccounts) ? fresh.triedAccounts.length : 0;
           const maxSwitches = Math.max(1, Number(this.clusterManager.config.maxAccountSwitches) || 5);
+          if (result.code === 'risk' && triedCount >= 2) {
+            await store.fail(id, `连续 ${triedCount + 1} 个不同健康号均触发风控（疑似提示词或素材本身触发网关风控），已止损不再消耗号池`);
+            return;
+          }
           if (triedCount + 1 < maxSwitches) {
             await store.returnToUnassigned(id, {
               reason: `账号 ${acc.name || acc.id} 触发 ${result.code}（${String(lastError).slice(0, 80)}）`,

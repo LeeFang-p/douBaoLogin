@@ -80,15 +80,26 @@ class AccountHealthTracker {
   async init() {
     if (this.db) {
       try {
-        const saved = await this.db.getSetting(HEALTH_STATS_KEY, {});
-        if (saved && typeof saved === 'object') this.stats = { ...saved };
+        const { healthStats } = await this.db.loadAccountRuntimeStates();
+        if (healthStats && typeof healthStats === 'object') this.stats = { ...healthStats };
       } catch { /* ignore */ }
     }
     return this.stats;
   }
 
-  async #save() {
-    if (this.db) await this.db.setSetting(HEALTH_STATS_KEY, this.stats).catch(() => {});
+  async reloadFromDb() {
+    if (!this.db) return this.stats;
+    try {
+      const { healthStats } = await this.db.loadAccountRuntimeStates();
+      if (healthStats && typeof healthStats === 'object') this.stats = { ...healthStats };
+    } catch { /* ignore */ }
+    return this.stats;
+  }
+
+  async #saveAccount(accId) {
+    if (this.db && accId) {
+      await this.db.upsertAccountRuntimeField(accId, 'health', this.stats[String(accId)] || {}).catch(() => {});
+    }
   }
 
   #ensure(accId) {
@@ -106,7 +117,7 @@ class AccountHealthTracker {
     st.outcomes = [...(st.outcomes || []), ok ? 1 : 0].slice(-10);
     st.lastVideoAt = Date.now();
     if (ok) st.riskStreak = 0; // 成功出片立刻清零连续风控计数
-    await this.#save();
+    await this.#saveAccount(accId);
   }
 
   async recordRisk(accId, at = Date.now()) {
@@ -116,7 +127,7 @@ class AccountHealthTracker {
     st.risks = [...(st.risks || []).filter((t) => Number(t) > cut), at].slice(-10);
     st.lastVideoAt = at;
     st.riskStreak = Number(st.riskStreak || 0) + 1;
-    await this.#save();
+    await this.#saveAccount(accId);
     return st.riskStreak;
   }
 
@@ -132,7 +143,7 @@ class AccountHealthTracker {
     const st = this.#ensure(accId);
     if (!st) return;
     st.rebindProtectUntil = Number(untilTs || 0);
-    await this.#save();
+    await this.#saveAccount(accId);
   }
 
   getRebindProtectUntil(accId) {
@@ -261,7 +272,9 @@ class AccountHealthTracker {
         pruned += 1;
       }
     }
-    if (pruned > 0) await this.#save();
+    if (pruned > 0 && this.db && activeIds && activeIds.size > 0) {
+      await this.db.deleteOrphanAccountRuntimeStates(activeIds).catch(() => {});
+    }
     return pruned;
   }
 

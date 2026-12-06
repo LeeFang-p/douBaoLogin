@@ -116,13 +116,38 @@ class AccountNurtureService {
       try {
         const cfg = await this.db.getSetting(CONFIG_KEY, null);
         if (cfg && typeof cfg === 'object') this.config = { ...DEFAULT_CONFIG, ...cfg };
-        const st = await this.db.getSetting(STATE_KEY, null);
-        if (st && typeof st === 'object') this.state = { ...st };
+        const { nurtureStates } = await this.db.loadAccountRuntimeStates();
+        if (nurtureStates && typeof nurtureStates === 'object') this.state = { ...nurtureStates };
       } catch (e) {
         this.log(`[养号] 读取配置/状态失败：${e.message}`);
       }
     }
+    // 重启后从 dl_video_quota_blocks 恢复待复检列表，避免重启丢失风控复检计时
+    await this.syncRiskWatchFromQuota().catch(() => {});
     return this.getStatus();
+  }
+
+  async reloadFromDb() {
+    if (!this.db) return this.state;
+    try {
+      const { nurtureStates } = await this.db.loadAccountRuntimeStates();
+      if (nurtureStates && typeof nurtureStates === 'object') this.state = { ...nurtureStates };
+    } catch { /* ignore */ }
+    return this.state;
+  }
+
+  async syncRiskWatchFromQuota(now = Date.now()) {
+    if (!this.accountStore || !this.videoQuota) return;
+    const blocks = await this.videoQuota.doubaoBlocks(now).catch(() => ({}));
+    for (const acc of this.accountStore.accounts || []) {
+      if (!acc || acc.invalid) continue;
+      if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) continue;
+      const key = String(acc.accId || acc.userId || acc.id);
+      const blk = blocks[key];
+      if (blk && Number(blk.blockedUntil || 0) > now && /风控|710022004|冷却/.test(String(blk.reason || ''))) {
+        this.riskWatch.set(String(acc.id), Number(blk.blockedUntil));
+      }
+    }
   }
 
   async updateConfig(patch = {}) {
@@ -188,7 +213,7 @@ class AccountNurtureService {
       warmupChatsDone: 0,
       warmupSchedule: schedule,
     };
-    await this.#saveState();
+    await this.#saveAccountState(acc.id, this.state[acc.id]);
     this.log(
       `[新号冷启动] ${acc.name || acc.id} 已进入 ${warmMin} 分钟冷却期，计划随机闲聊 ${target} 次（解禁时间 ${new Date(until).toLocaleTimeString('zh-CN')}）`,
     );
@@ -208,7 +233,7 @@ class AccountNurtureService {
     const until = Number(st.warmupUntil || 0);
     if (now >= until && done >= target) {
       st.warmedUp = true;
-      this.#saveState().catch(() => {});
+      this.#saveAccountState(acc.id, st).catch(() => {});
       return { warmingUp: false, warmedUp: true, chatsDone: done, chatsTarget: target, warmupUntil: until, remainingMin: 0 };
     }
     const remainingMin = Math.max(0, Math.ceil((until - now) / 60_000));
@@ -226,8 +251,10 @@ class AccountNurtureService {
     return this.getWarmupInfo(acc, now).warmingUp;
   }
 
-  async #saveState() {
-    if (this.db) await this.db.setSetting(STATE_KEY, this.state).catch(() => {});
+  async #saveAccountState(accId, stateObj) {
+    if (this.db && accId) {
+      await this.db.upsertAccountRuntimeField(accId, 'nurture', stateObj || {}).catch(() => {});
+    }
   }
 
   getAccountState(accountId) {
@@ -251,6 +278,9 @@ class AccountNurtureService {
   async nurtureAccount(acc, { reason = 'daily', prompt = '' } = {}) {
     if (!acc || !acc.cookies || !acc.cookies.sessionid) {
       return { id: acc?.id || '', ok: false, risk: false, error: '账号缺少 sessionid' };
+    }
+    if (this.clusterManager && this.clusterManager.paceOutboundRequest) {
+      await this.clusterManager.paceOutboundRequest(1500);
     }
     const ckPath = await this.#ensureCookieFile(acc);
     const prev = this.state[acc.id] || {};
@@ -307,7 +337,7 @@ class AccountNurtureService {
       next.lastRiskRecheckOk = Boolean(res.ok && !res.risk);
     }
     this.state[acc.id] = next;
-    await this.#saveState();
+    await this.#saveAccountState(acc.id, next);
 
     // 若闲聊触发风控（710022004/710022002），自动续冷 30 分钟并计入健康度
     if (res.risk && this.healthTracker) {

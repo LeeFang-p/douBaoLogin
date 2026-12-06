@@ -559,17 +559,20 @@ class AccountStore {
 
   /** 批量补设：对所有未完成的账号应用设置，小并发防风控。 */
   async setupWatermarkAll({ onlyPending = true, concurrency = 3 } = {}) {
-    // 已失效的号不再批量探（会话都死了，探一次必然 expired，纯浪费时间与风控次数）
+    // 已失效的号与非本机绑定的号不再本地直接发包（保证单号单 IP）
     const targets = this.accounts.filter(
-      (a) => !a.invalid && (!onlyPending || a.watermarkStatus !== 'done'),
+      (a) => !a.invalid
+        && (!onlyPending || a.watermarkStatus !== 'done')
+        && (!this.clusterManager || this.clusterManager.isAccountOwnedBySelf(a)),
     );
     const results = [];
-    for (let i = 0; i < targets.length; i += concurrency) {
-      const batch = targets.slice(i, i + concurrency);
-      const part = await Promise.all(
-        batch.map((a) => this.setupWatermark(a.id).catch((err) => ({ id: a.id, ok: false, status: 'failed', error: err.message }))),
-      );
-      results.push(...part);
+    for (let i = 0; i < targets.length; i += 1) {
+      if (this.clusterManager && this.clusterManager.paceOutboundRequest) {
+        await this.clusterManager.paceOutboundRequest(1200);
+      }
+      const r = await this.setupWatermark(targets[i].id).catch((err) => ({ id: targets[i].id, ok: false, status: 'failed', error: err.message }));
+      results.push(r);
+      if (i < targets.length - 1) await new Promise((res) => setTimeout(res, 800 + Math.floor(Math.random() * 800)));
     }
     return {
       total: targets.length,

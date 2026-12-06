@@ -621,6 +621,24 @@ const clusterManager = new ClusterManager({
 clusterManager.setBindingSyncHandler({
   getLocalBoundCount: (nodeId) => (accountStore.accounts || []).filter((a) => !a.invalid && String(a.boundNodeId || '') === String(nodeId)).length,
   syncAccounts: () => accountStore.load(),
+  syncRuntime: async () => {
+    await Promise.all([
+      accountInspector.reloadFromDb().catch(() => {}),
+      accountNurture.reloadFromDb().catch(() => {}),
+      healthTracker.reloadFromDb().catch(() => {}),
+    ]);
+  },
+});
+clusterManager.setIpChangeHandler(async ({ oldIp, newIp }) => {
+  const protectMin = Math.max(5, Number(clusterManager.config?.rebindProtectMinutes) || 30);
+  const until = Date.now() + protectMin * 60_000;
+  for (const acc of accountStore.accounts || []) {
+    if (!acc || acc.invalid) continue;
+    if (String(acc.boundNodeId || '') === String(clusterManager.nodeId)) {
+      await healthTracker.setRebindProtect(acc.id, until).catch(() => {});
+    }
+  }
+  console.warn(`[集群安全] 本机出口 IP 从 ${oldIp} 变为 ${newIp}，已自动将本机绑定账号静默保护 ${protectMin} 分钟`);
 });
 accountStore.setClusterManager(clusterManager);
 
@@ -679,8 +697,27 @@ clusterManager.setCommandHandler(async (cmd) => {
   if (cmd.action === 'watermark') {
     return accountStore.setupWatermark(acc.id, { check: Boolean(cmd.payload?.check) });
   }
+  if (cmd.action === 'keepalive') {
+    const logs = [];
+    const res = await accountStore.keepalive(acc.id, { log: (line) => logs.push(line) });
+    return { ...res, logs };
+  }
   throw new Error(`不支持的跨机指令：${cmd.action}`);
 });
+
+/** 跨机行为路由辅助：绑定在远端机器的账号绝不从本机 IP 发包，统一通过 dl_node_commands 下发目标机器执行。 */
+async function executeOnBoundNode(acc, action, payload, localFn) {
+  if (!acc) throw new Error('账号不存在');
+  if (clusterManager.config.strictNodeBinding && acc.boundNodeId && String(acc.boundNodeId) !== String(clusterManager.nodeId)) {
+    return clusterManager.dispatchRemoteCommand({
+      targetNodeId: acc.boundNodeId,
+      accountId: acc.id,
+      action,
+      payload,
+    });
+  }
+  return localFn(acc);
+}
 
 // 初始化集群、画像、养号与防膨胀清理
 clusterManager.init()
@@ -716,6 +753,11 @@ async function drivePendingVideoTasks() {
     let n = 0;
     const now = Date.now();
     for (const t of tasks) {
+      // 待分配任务交由 Leader 统一调度器分配，自动编排轮询绝不抢跑
+      if (t.status === 'unassigned' || t.stage === 'unassigned') continue;
+      // 集群隔离：已分配给其他机器的任务本机不碰；旧未标节点的 waiting 任务仅由 Leader 处理（或退回待分配）
+      if (t.assignedNodeId && String(t.assignedNodeId) !== String(clusterManager.nodeId)) continue;
+      if (!t.assignedNodeId && !clusterManager.isLeader) continue;
       const waiting = t.status === 'waiting' || t.stage === 'waiting';
       if (waiting) {
         if (t.nextRetryAt && t.nextRetryAt > now) continue;
@@ -878,28 +920,47 @@ app.post(
   asyncRoute(async (req, res) => {
     const { id, all = false, check = false } = req.body || {};
     if (all) {
-      const result = await accountStore.setupWatermarkAll({ onlyPending: !req.body.includeDone });
-      return res.json({ ok: true, ...result });
+      const targets = (accountStore.accounts || []).filter(
+        (a) => !a.invalid && (req.body.includeDone || a.watermarkStatus !== 'done'),
+      );
+      const results = [];
+      for (const a of targets) {
+        try {
+          const r = await executeOnBoundNode(a, 'watermark', { check }, () => accountStore.setupWatermark(a.id, { check }));
+          results.push(r || { id: a.id, ok: true });
+        } catch (err) {
+          results.push({ id: a.id, ok: false, status: 'failed', error: err.message });
+        }
+      }
+      return res.json({
+        ok: true,
+        total: targets.length,
+        done: results.filter((r) => r.ok).length,
+        failed: results.filter((r) => !r.ok).length,
+        results,
+      });
     }
     if (!id) return res.status(400).json({ ok: false, error: '缺少 id 或 all=true' });
-    const result = await accountStore.setupWatermark(id, { check });
+    const acc = (accountStore.accounts || []).find((a) => String(a.id) === String(id));
+    if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
+    const result = await executeOnBoundNode(acc, 'watermark', { check }, () => accountStore.setupWatermark(id, { check }));
     // 顶层 ok:true 表示接口调用成功；业务成败单独放 bizOk/status，避免前端 callApi 误抛错
-    return res.json({ ok: true, bizOk: result.ok, status: result.status, error: result.error, detail: result.detail, id: result.id });
+    return res.json({ ok: true, bizOk: result.ok, status: result.status, error: result.error, detail: result.detail, id: result.id || acc.id });
   }),
 );
 
 app.post(
   '/api/watermark/check-all',
   asyncRoute(async (_req, res) => {
-    // 失效号会话已经死了，再探必然 expired：直接排除，只标注在结果里
-    const accounts = accountStore.list();
+    // 失效号会话已经死了，再探必然 expired：直接排除，只标注在结果里；跨机账号转发绑定机执行
+    const accounts = accountStore.accounts || [];
     const live = accounts.filter((a) => !a.invalid);
     const skipped = accounts.length - live.length;
     const results = [];
     for (const a of live) {
       try {
-        const r = await accountStore.setupWatermark(a.id, { check: true });
-        results.push(r);
+        const r = await executeOnBoundNode(a, 'watermark', { check: true }, () => accountStore.setupWatermark(a.id, { check: true }));
+        results.push(r || { id: a.id, ok: true });
       } catch (err) {
         results.push({ id: a.id, ok: false, status: 'failed', error: err.message });
       }
@@ -927,15 +988,19 @@ app.post(
   '/api/accounts/keepalive',
   asyncRoute(async (req, res) => {
     const { id } = req.body || {};
+    const acc = (accountStore.accounts || []).find((a) => String(a.id) === String(id));
+    if (!acc) throw new LoginError(`账号不存在：${id}`, 'NO_ACCOUNT');
     const logs = [];
     res.locals.logs = logs;
-    const result = await accountStore.keepalive(id, {
-      log: (line) => {
-        logs.push(line);
-        console.log(`[accounts] ${line}`);
-      },
-    });
-    res.json({ ok: true, ...result, logs });
+    const result = await executeOnBoundNode(acc, 'keepalive', {}, () =>
+      accountStore.keepalive(id, {
+        log: (line) => {
+          logs.push(line);
+          console.log(`[accounts] ${line}`);
+        },
+      }),
+    );
+    res.json({ ok: true, ...result, logs: result.logs || logs });
   }),
 );
 
@@ -1702,23 +1767,28 @@ app.get(
   }),
 );
 
-// 分页接口（职责单一）：只返回指定页数据列表 + 分页游标，不含汇总统计。
+// 分页接口（职责单一）：只返回指定页数据列表 + 分页游标，并附带待分配原因提示。
 app.get(
   '/api/video-tasks',
   asyncRoute(async (req, res) => {
     const { status, stage, submitter, q, viewStatus, limit, offset } = req.query;
-    res.json({
-      ok: true,
-      ...(await videoTasks.list({
-        status: status ? String(status) : '',
-        stage: stage ? String(stage) : '',
-        submitter: submitter ? String(submitter) : '',
-        q: q ? String(q) : '',
-        viewStatus: viewStatus ? String(viewStatus) : '',
-        limit,
-        offset,
-      })),
+    const data = await videoTasks.list({
+      status: status ? String(status) : '',
+      stage: stage ? String(stage) : '',
+      submitter: submitter ? String(submitter) : '',
+      q: q ? String(q) : '',
+      viewStatus: viewStatus ? String(viewStatus) : '',
+      limit,
+      offset,
     });
+    const tasks = (data.tasks || []).map((t) => {
+      if (t.status === 'unassigned' || t.stage === 'unassigned') {
+        const reason = clusterScheduler.getUnassignedReason(t.id);
+        return reason ? { ...t, unassignedReason: reason } : t;
+      }
+      return t;
+    });
+    res.json({ ok: true, ...data, tasks });
   }),
 );
 
@@ -1971,13 +2041,15 @@ app.post(
     for (const acc of targets) {
       const logs = [];
       try {
-        const status = await accountStore.keepalive(acc.id, {
-          log: (line) => logs.push(line),
-        });
+        const status = await executeOnBoundNode(acc, 'keepalive', {}, () =>
+          accountStore.keepalive(acc.id, {
+            log: (line) => logs.push(line),
+          }),
+        );
         results.push({
           id: acc.id, name: acc.name, ok: true,
           statusText: status?.sessionValid ? '[OK]' : '[失效]',
-          sessionIdTail: status?.sessionIdTail || '', logs: logs.slice(-20),
+          sessionIdTail: status?.sessionIdTail || '', logs: (status?.logs || logs).slice(-20),
         });
       } catch (err) {
         results.push({
@@ -2201,6 +2273,13 @@ app.get('/api/system/alerts', asyncRoute(async (_req, res) => {
   if (circuitNodes.length > 0) {
     const names = circuitNodes.map((n) => `${n.nodeName}(剩${n.circuitRemainingMin || 0}分)`).join('、');
     alerts.push({ level: 'error', code: 'node_circuit_open', message: `节点 IP 熔断中，已暂停派单：${names}` });
+  }
+  if (clusterManager.ipDriftAlert && Date.now() - clusterManager.ipDriftAlert.at < 2 * 3600_000) {
+    alerts.push({
+      level: 'warn',
+      code: 'ip_drift',
+      message: `节点 ${clusterManager.nodeName} 出口 IP 发生变化（${clusterManager.ipDriftAlert.oldIp} → ${clusterManager.ipDriftAlert.newIp}），已自动进入新 IP 静默保护`,
+    });
   }
   res.json({ ok: true, alerts, deadCount, discountCount: discounts.length, expiringVipCount: expiringVips.length });
 }));
@@ -2521,18 +2600,22 @@ app.post('/api/accounts/inspect-all', asyncRoute(async (_req, res) => {
   for (let i = 0; i < list.length; i += 1) {
     const acc = list[i];
     try {
-      const profile = await accountInspector.inspectAccount(acc);
-      if (profile.accountKind === 'doubao') doubaoCount += 1;
-      else if (profile.accountKind === 'lark') larkCount += 1;
-      if (profile.isVip) vipCount += 1;
-      if (profile.hasDiscount) discountCount += 1;
+      const out = await executeOnBoundNode(acc, 'inspect', {}, async () => ({
+        profile: await accountInspector.inspectAccount(acc),
+      }));
+      const profile = out?.profile || accountInspector.getProfile(acc.id);
+      if (profile?.accountKind === 'doubao') doubaoCount += 1;
+      else if (profile?.accountKind === 'lark') larkCount += 1;
+      if (profile?.isVip) vipCount += 1;
+      if (profile?.hasDiscount) discountCount += 1;
       results.push({ id: acc.id, name: acc.name, ok: true, profile });
     } catch (e) {
       failedCount += 1;
       results.push({ id: acc.id, name: acc.name, ok: false, error: e.message });
     }
-    if (i < list.length - 1) await new Promise((r) => setTimeout(r, 400));
+    if (i < list.length - 1) await new Promise((r) => setTimeout(r, 800 + Math.floor(Math.random() * 800)));
   }
+  _accountsQuotaCache.at = 0;
   res.json({
     ok: true,
     summary: { total: list.length, doubaoCount, larkCount, vipCount, discountCount, failedCount },
@@ -2565,7 +2648,9 @@ app.post('/api/nurture/run-now', asyncRoute(async (req, res) => {
   if (id) {
     const acc = (accountStore.accounts || []).find((a) => String(a.id) === String(id));
     if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
-    const result = await accountNurture.nurtureAccount(acc, { reason: 'manual', prompt });
+    const result = await executeOnBoundNode(acc, 'nurture', { prompt }, () =>
+      accountNurture.nurtureAccount(acc, { reason: 'manual', prompt }),
+    );
     return res.json({ ok: true, result, status: accountNurture.getStatus() });
   }
   const round = await accountNurture.runDailyRound({ force: true, limit: Number(limit) || 5 });
@@ -2660,6 +2745,13 @@ app.get('/api/system/health', asyncRoute(async (_req, res) => {
   if (circuitNodes.length > 0) {
     const names = circuitNodes.map((n) => `${n.nodeName}(剩${n.circuitRemainingMin || 0}分)`).join('、');
     alerts.push({ level: 'error', code: 'node_circuit_open', message: `节点 IP 熔断中，已暂停派单：${names}` });
+  }
+  if (clusterManager.ipDriftAlert && Date.now() - clusterManager.ipDriftAlert.at < 2 * 3600_000) {
+    alerts.push({
+      level: 'warn',
+      code: 'ip_drift',
+      message: `节点 ${clusterManager.nodeName} 出口 IP 发生变化（${clusterManager.ipDriftAlert.oldIp} → ${clusterManager.ipDriftAlert.newIp}），已自动进入新 IP 静默保护`,
+    });
   }
 
   const overallOk = execPool.ok && signServer.ok;

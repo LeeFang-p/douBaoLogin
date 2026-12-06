@@ -248,13 +248,22 @@ class AccountInspector {
   async init() {
     if (this.db) {
       try {
-        const saved = await this.db.getSetting(SETTINGS_KEY, {});
-        if (saved && typeof saved === 'object') this.profiles = { ...saved };
+        const { profiles } = await this.db.loadAccountRuntimeStates();
+        if (profiles && typeof profiles === 'object') this.profiles = { ...profiles };
       } catch (e) {
         this.log(`[账号画像] 读取缓存失败：${e.message}`);
       }
     }
     this.loaded = true;
+    return this.profiles;
+  }
+
+  async reloadFromDb() {
+    if (!this.db) return this.profiles;
+    try {
+      const { profiles } = await this.db.loadAccountRuntimeStates();
+      if (profiles && typeof profiles === 'object') this.profiles = { ...profiles };
+    } catch { /* ignore */ }
     return this.profiles;
   }
 
@@ -268,7 +277,7 @@ class AccountInspector {
     if (!id) return null;
     this.profiles[id] = profile;
     if (this.db) {
-      await this.db.setSetting(SETTINGS_KEY, this.profiles).catch(() => {});
+      await this.db.upsertAccountRuntimeField(id, 'profile', profile).catch(() => {});
     }
     return profile;
   }
@@ -470,6 +479,9 @@ class AccountInspector {
       const minMs = Math.max(1, Number(clusterManager?.config?.inspectDelayMinSec) || 2) * 1000;
       const maxMs = Math.max(minMs, Number(clusterManager?.config?.inspectDelayMaxSec || 6) * 1000);
       for (let i = 0; i < list.length; i += 1) {
+        if (clusterManager && clusterManager.paceOutboundRequest) {
+          await clusterManager.paceOutboundRequest(1500);
+        }
         await this.syncMembershipOne(list[i]).catch(() => null);
         if (i < list.length - 1) {
           await new Promise((r) => setTimeout(r, minMs + Math.floor(Math.random() * (maxMs - minMs + 1))));
@@ -567,6 +579,9 @@ class AccountInspector {
       if (!list.length) return;
       this.sweeping = true;
       try {
+        if (clusterManager && clusterManager.paceOutboundRequest) {
+          await clusterManager.paceOutboundRequest(2000);
+        }
         const minDelayMs = Math.max(1, Number(clusterManager?.config?.inspectDelayMinSec) || 3) * 1000;
         const maxDelayMs = Math.max(minDelayMs, Number(clusterManager?.config?.inspectDelayMaxSec || 6) * 1000);
         const { summary } = await this.inspectBatch(list, { onlyUnchecked, minDelayMs, maxDelayMs });
