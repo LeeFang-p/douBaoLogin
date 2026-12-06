@@ -1,0 +1,335 @@
+'use strict';
+
+/**
+ * 自动养号 & 风控冷却后自动闲聊复检调度器（纯 HTTP，不开浏览器）：
+ *   1. 日常养号：在非夜间时段，每天给每个活跃原生号低频发送 1~2 条生活类闲聊（通过 chat_nurture_cli.py），
+ *      保持账号自然交互活跃度，降低直接生视频触发风控的概率。
+ *   2. 风控冷却自动复检：当账号因风控进入 30 分钟冷却，到期后自动发一条日常闲聊复检：
+ *      - 未弹风控 → 记录复检通过，可立刻正常接单；
+ *      - 仍弹 710022004 → 自动再续 30 分钟冷却，避免拿正式视频提示词硬撞。
+ *
+ * 配置与状态持久化到 PostgreSQL dl_settings（nurture_config / nurture_state）。
+ */
+
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { execFile } = require('node:child_process');
+
+const CONFIG_KEY = 'nurture_config';
+const STATE_KEY = 'nurture_state';
+
+const DEFAULT_CONFIG = {
+  enabled: true,
+  dailyTargetPerAccount: 1,
+  minIntervalHours: 10,
+  quietStartHour: 0,
+  quietEndHour: 7,
+  maxPerRound: 3,
+  cooldownMinutes: 30,
+};
+
+function todayKey(now = Date.now()) {
+  const d = new Date(now + 8 * 3600 * 1000); // Asia/Shanghai
+  return d.toISOString().slice(0, 10);
+}
+
+function cnHour(now = Date.now()) {
+  const d = new Date(now + 8 * 3600 * 1000);
+  return d.getUTCHours();
+}
+
+function runPythonNurture({ pythonBin, cliPath, cookiesPath, prompt = '', timeoutMs = 45_000 }) {
+  return new Promise((resolve) => {
+    const args = [cliPath, '--cookies', cookiesPath, '--timeout', '30'];
+    if (prompt) args.push('--prompt', prompt);
+    execFile(
+      pythonBin,
+      args,
+      {
+        timeout: timeoutMs,
+        maxBuffer: 1024 * 1024,
+        windowsHide: true,
+        env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
+      },
+      (err, stdout, stderr) => {
+        const text = String(stdout || '').trim();
+        const lines = text.split(/\r?\n/).filter(Boolean);
+        for (let i = lines.length - 1; i >= 0; i--) {
+          try {
+            const parsed = JSON.parse(lines[i]);
+            if (parsed && typeof parsed === 'object' && 'ok' in parsed) {
+              return resolve(parsed);
+            }
+          } catch { /* 继续往上找 */ }
+        }
+        resolve({
+          ok: false,
+          risk: false,
+          question: prompt,
+          reply: '',
+          error: (err && err.message) || String(stderr || '').trim().slice(0, 200) || '养号脚本无有效输出',
+        });
+      },
+    );
+  });
+}
+
+class AccountNurtureService {
+  constructor({
+    db,
+    accountStore,
+    videoQuota,
+    cookieDir,
+    pythonBin = process.env.DOUBAO_PYTHON || 'python',
+    cliPath,
+    logger = () => {},
+  } = {}) {
+    this.db = db || null;
+    this.accountStore = accountStore || null;
+    this.videoQuota = videoQuota || null;
+    this.cookieDir = cookieDir || '';
+    this.pythonBin = pythonBin;
+    this.cliPath = cliPath || '';
+    this.log = typeof logger === 'function' ? logger : () => {};
+    this.config = { ...DEFAULT_CONFIG };
+    this.state = {}; // accountId -> { lastNurtureAt, lastNurtureOk, lastQuestion, lastReply, lastError, dayKey, dayCount, ... }
+    this.riskWatch = new Map(); // accountId -> blockedUntil (用于检测冷却刚到期时自动复检)
+    this.running = false;
+    this.nurtureTimer = null;
+    this.recheckTimer = null;
+  }
+
+  async init() {
+    if (this.db) {
+      try {
+        const cfg = await this.db.getSetting(CONFIG_KEY, null);
+        if (cfg && typeof cfg === 'object') this.config = { ...DEFAULT_CONFIG, ...cfg };
+        const st = await this.db.getSetting(STATE_KEY, null);
+        if (st && typeof st === 'object') this.state = { ...st };
+      } catch (e) {
+        this.log(`[养号] 读取配置/状态失败：${e.message}`);
+      }
+    }
+    return this.getStatus();
+  }
+
+  async updateConfig(patch = {}) {
+    const next = { ...this.config };
+    if (typeof patch.enabled === 'boolean') next.enabled = patch.enabled;
+    if (Number.isFinite(Number(patch.dailyTargetPerAccount))) {
+      next.dailyTargetPerAccount = Math.max(0, Math.min(5, Math.round(Number(patch.dailyTargetPerAccount))));
+    }
+    if (Number.isFinite(Number(patch.minIntervalHours))) {
+      next.minIntervalHours = Math.max(1, Math.min(48, Number(patch.minIntervalHours)));
+    }
+    if (Number.isFinite(Number(patch.maxPerRound))) {
+      next.maxPerRound = Math.max(1, Math.min(20, Math.round(Number(patch.maxPerRound))));
+    }
+    this.config = next;
+    if (this.db) await this.db.setSetting(CONFIG_KEY, this.config).catch(() => {});
+    return this.config;
+  }
+
+  async #saveState() {
+    if (this.db) await this.db.setSetting(STATE_KEY, this.state).catch(() => {});
+  }
+
+  getAccountState(accountId) {
+    return this.state[String(accountId || '')] || null;
+  }
+
+  async #ensureCookieFile(acc) {
+    const fname = path.basename(acc.cookieFile || `doubao_${acc.id}.json`);
+    const full = path.join(this.cookieDir, fname);
+    try {
+      await fs.access(full);
+      return full;
+    } catch {
+      await fs.mkdir(this.cookieDir, { recursive: true });
+      await fs.writeFile(full, `${JSON.stringify(acc.cookies || {}, null, 2)}\n`, 'utf8');
+      return full;
+    }
+  }
+
+  /** 对单个账号发一条日常闲聊（用于日常养号或风控冷却后自动复检）。 */
+  async nurtureAccount(acc, { reason = 'daily', prompt = '' } = {}) {
+    if (!acc || !acc.cookies || !acc.cookies.sessionid) {
+      return { id: acc?.id || '', ok: false, risk: false, error: '账号缺少 sessionid' };
+    }
+    const ckPath = await this.#ensureCookieFile(acc);
+    const res = await runPythonNurture({
+      pythonBin: this.pythonBin,
+      cliPath: this.cliPath,
+      cookiesPath: ckPath,
+      prompt,
+    });
+
+    const now = Date.now();
+    const today = todayKey(now);
+    const prev = this.state[acc.id] || {};
+    const prevCount = prev.dayKey === today ? Number(prev.dayCount || 0) : 0;
+
+    const next = {
+      ...prev,
+      lastNurtureAt: now,
+      lastNurtureOk: Boolean(res.ok),
+      lastReason: reason,
+      lastQuestion: res.question || '',
+      lastReply: res.reply || '',
+      lastError: res.error || '',
+      dayKey: today,
+      dayCount: res.ok ? prevCount + 1 : prevCount,
+    };
+    if (reason === 'risk-recheck') {
+      next.lastRiskRecheckAt = now;
+      next.lastRiskRecheckOk = Boolean(res.ok && !res.risk);
+    }
+    this.state[acc.id] = next;
+    await this.#saveState();
+
+    // 若闲聊触发风控（710022004/710022002），自动续冷 30 分钟
+    if (res.risk && this.videoQuota) {
+      const coolMs = Math.max(5, Number(this.config.cooldownMinutes) || 30) * 60 * 1000;
+      const until = now + coolMs;
+      await this.videoQuota.recordDoubaoBlock(acc, {
+        reason: `${reason === 'risk-recheck' ? '风控冷却复检仍受限' : '日常养号触发风控'}，冷却 ${Math.round(coolMs / 60000)} 分钟`,
+        blockedUntil: until,
+      }).catch(() => {});
+      this.riskWatch.set(String(acc.id), until);
+      this.log(`[养号] ${acc.name || acc.id}（${reason}）命中风控，已冷却 ${Math.round(coolMs / 60000)} 分钟`);
+    } else if (res.ok) {
+      this.log(`[养号] ${acc.name || acc.id}（${reason}）成功：问「${res.question}」→ 复「${(res.reply || '').slice(0, 30)}」`);
+    } else {
+      this.log(`[养号] ${acc.name || acc.id}（${reason}）失败：${res.error}`);
+    }
+
+    return { id: acc.id, name: acc.name || acc.id, ...res, state: next };
+  }
+
+  /** 手动或定时批量养号。 */
+  async runDailyRound({ force = false, limit = 0 } = {}) {
+    if (this.running || !this.accountStore) return { skipped: true, reason: 'busy', results: [] };
+    const now = Date.now();
+    if (!force) {
+      if (!this.config.enabled) return { skipped: true, reason: 'disabled', results: [] };
+      const h = cnHour(now);
+      if (h >= this.config.quietStartHour && h < this.config.quietEndHour) {
+        return { skipped: true, reason: 'quiet_hours', results: [] };
+      }
+    }
+
+    this.running = true;
+    try {
+      const today = todayKey(now);
+      const minGapMs = Math.max(1, Number(this.config.minIntervalHours) || 10) * 3600 * 1000;
+      const target = Math.max(1, Number(this.config.dailyTargetPerAccount) || 1);
+      const cap = limit > 0 ? limit : (force ? 10 : this.config.maxPerRound);
+
+      // 避开当前处于风控/额度封锁中的账号
+      const blocks = this.videoQuota ? await this.videoQuota.doubaoBlocks(now).catch(() => ({})) : {};
+      const accounts = (this.accountStore.accounts || []).filter((a) => {
+        if (!a || a.invalid || !a.cookies?.sessionid) return false;
+        const blk = blocks[String(a.accId || a.userId || a.id)];
+        if (blk && Number(blk.blockedUntil || 0) > now) return false;
+        if (force) return true;
+        const st = this.state[a.id];
+        if (!st) return true;
+        const cnt = st.dayKey === today ? Number(st.dayCount || 0) : 0;
+        if (cnt >= target) return false;
+        if (now - Number(st.lastNurtureAt || 0) < minGapMs) return false;
+        return true;
+      });
+
+      const picked = accounts.slice(0, cap);
+      const results = [];
+      for (const acc of picked) {
+        results.push(await this.nurtureAccount(acc, { reason: force ? 'manual' : 'daily' }));
+        // 账号间错峰 2~4 秒
+        if (picked.length > 1) {
+          await new Promise((r) => setTimeout(r, 2000 + Math.floor(Math.random() * 2000)));
+        }
+      }
+      return {
+        skipped: false,
+        total: results.length,
+        okCount: results.filter((r) => r.ok).length,
+        riskCount: results.filter((r) => r.risk).length,
+        results,
+      };
+    } finally {
+      this.running = false;
+    }
+  }
+
+  /** 风控冷却到期自动复检：记录被风控封锁的账号，一旦到点立刻发一条闲聊确认是否解封。 */
+  async checkExpiredRiskBlocks() {
+    if (this.running || !this.accountStore || !this.videoQuota) return;
+    const now = Date.now();
+    try {
+      const blocks = await this.videoQuota.doubaoBlocks(now).catch(() => ({}));
+      // 1) 记录正在风控冷却的账号
+      for (const acc of this.accountStore.accounts || []) {
+        if (!acc || acc.invalid) continue;
+        const key = String(acc.accId || acc.userId || acc.id);
+        const blk = blocks[key];
+        if (blk && Number(blk.blockedUntil || 0) > now && /风控|710022004|冷却/.test(String(blk.reason || ''))) {
+          this.riskWatch.set(String(acc.id), Number(blk.blockedUntil));
+        }
+      }
+      // 2) 检查刚到期的风控账号 → 自动闲聊复检
+      const dueIds = [];
+      for (const [accId, until] of this.riskWatch.entries()) {
+        if (until <= now) dueIds.push(accId);
+      }
+      for (const accId of dueIds) {
+        this.riskWatch.delete(accId);
+        const acc = (this.accountStore.accounts || []).find((a) => String(a.id) === accId);
+        if (!acc || acc.invalid || !acc.cookies?.sessionid) continue;
+        this.running = true;
+        try {
+          await this.nurtureAccount(acc, { reason: 'risk-recheck' });
+        } finally {
+          this.running = false;
+        }
+      }
+    } catch (e) {
+      this.log(`[养号复检] 巡检异常：${e.message}`);
+    }
+  }
+
+  start() {
+    if (this.nurtureTimer) clearInterval(this.nurtureTimer);
+    if (this.recheckTimer) clearInterval(this.recheckTimer);
+    // 每 30 分钟检查一次日常养号
+    this.nurtureTimer = setInterval(() => {
+      this.runDailyRound({ force: false }).catch((e) => this.log(`[养号] 定时任务异常：${e.message}`));
+    }, 30 * 60 * 1000);
+    if (typeof this.nurtureTimer.unref === 'function') this.nurtureTimer.unref();
+
+    // 每 3 分钟巡检一次是否有风控冷却刚到期需要闲聊复检
+    this.recheckTimer = setInterval(() => {
+      this.checkExpiredRiskBlocks().catch(() => {});
+    }, 3 * 60 * 1000);
+    if (typeof this.recheckTimer.unref === 'function') this.recheckTimer.unref();
+    this.log('[养号] 自动养号与风控到期自动复检调度器已启动');
+  }
+
+  getStatus() {
+    const today = todayKey();
+    const accounts = this.accountStore?.accounts || [];
+    const nurturedToday = accounts.filter((a) => {
+      const st = this.state[a.id];
+      return st && st.dayKey === today && Number(st.dayCount || 0) > 0;
+    }).length;
+    return {
+      config: this.config,
+      running: this.running,
+      today,
+      nurturedToday,
+      watchingRiskCount: this.riskWatch.size,
+      totalAccounts: accounts.filter((a) => !a.invalid).length,
+    };
+  }
+}
+
+module.exports = { AccountNurtureService, DEFAULT_CONFIG };

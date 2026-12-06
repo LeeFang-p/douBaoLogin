@@ -36,6 +36,7 @@ const { Db } = require('./db');
 const { ProxyPool } = require('./proxy-pool');
 const { startLocalProxyRelay } = require('./local-proxy-relay');
 const { AccountInspector } = require('./account-inspector');
+const { AccountNurtureService } = require('./account-nurture');
 const { ReauthJob } = require('./reauth-job');
 const { BatchRunner, parseBatchText } = require('./batch-runner');
 const { VideoTaskStore } = require('./video-tasks');
@@ -424,12 +425,14 @@ const videoTasks = new VideoTaskStore({
   logger: (line) => console.log(line),
 });
 
-// 账号画像与订阅特惠检测器（原生豆包号/飞书号 + 会员状态 + 低于¥68特惠检测）
+// 账号画像与订阅特惠检测器（原生豆包号/飞书号 + 会员状态 + 低于¥68特惠检测 + 每日定时巡检）
 const accountInspector = new AccountInspector({
   db,
   logger: (line) => console.log(line),
 });
-accountInspector.init().catch((err) => console.error('[账号画像] 初始化失败：', err.message));
+accountInspector.init()
+  .then(() => accountInspector.startDailySweep({ accountStore }))
+  .catch((err) => console.error('[账号画像] 初始化失败：', err.message));
 accountStore.setInspector(accountInspector);
 
 // seedance 2.0 Fast 生成配额：原生豆包号每天 2 条、飞书号每周 1 条
@@ -438,6 +441,19 @@ const videoQuota = new VideoQuotaService({
   inspector: accountInspector,
   logger: (line) => console.log(line),
 });
+
+// 自动养号与风控冷却到期自动闲聊复检调度器
+const accountNurture = new AccountNurtureService({
+  db,
+  accountStore,
+  videoQuota,
+  cookieDir: COOKIE_DIR,
+  cliPath: path.join(PROJECT_ROOT, 'doubao-web-mcp', 'chat_nurture_cli.py'),
+  logger: (line) => console.log(line),
+});
+accountNurture.init()
+  .then(() => accountNurture.start())
+  .catch((err) => console.error('[养号] 初始化失败：', err.message));
 
 // 真实渲染管线桥：任务进入「生成中」自动提交 Seedance，成功后自动流转到完成
 const videoGenerator = new VideoGenerator({
@@ -1827,6 +1843,55 @@ app.post('/api/accounts/inspect-all', asyncRoute(async (_req, res) => {
   });
 }));
 
+app.get('/api/accounts/discounts', asyncRoute(async (_req, res) => {
+  const accounts = accountStore.accounts || [];
+  res.json({
+    ok: true,
+    discounts: accountInspector.getDiscountAccounts(accounts),
+    expiringVips: accountInspector.getExpiringVipAccounts(accounts, 3),
+    sweep: accountInspector.getSweepStatus(),
+  });
+}));
+
+// ---------------- 自动养号 & 风控冷却自动复检 ----------------
+app.get('/api/nurture/status', asyncRoute(async (_req, res) => {
+  res.json({ ok: true, ...accountNurture.getStatus() });
+}));
+
+app.post('/api/nurture/config', asyncRoute(async (req, res) => {
+  const config = await accountNurture.updateConfig(req.body || {});
+  res.json({ ok: true, config, status: accountNurture.getStatus() });
+}));
+
+app.post('/api/nurture/run-now', asyncRoute(async (req, res) => {
+  const { id, limit = 5, prompt = '' } = req.body || {};
+  if (id) {
+    const acc = (accountStore.accounts || []).find((a) => String(a.id) === String(id));
+    if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
+    const result = await accountNurture.nurtureAccount(acc, { reason: 'manual', prompt });
+    return res.json({ ok: true, result, status: accountNurture.getStatus() });
+  }
+  const round = await accountNurture.runDailyRound({ force: true, limit: Number(limit) || 5 });
+  res.json({ ok: true, ...round, status: accountNurture.getStatus() });
+}));
+
+// ---------------- 清理执行池死信任务 ----------------
+app.post('/api/system/clear-dead', asyncRoute(async (_req, res) => {
+  const deadDir = path.join(PROJECT_ROOT, 'doubao_output', '.gen', 'queue', '_dead');
+  let removed = 0;
+  try {
+    const entries = await fsp.readdir(deadDir);
+    for (const name of entries) {
+      const full = path.join(deadDir, name);
+      try {
+        await fsp.unlink(full);
+        removed += 1;
+      } catch { /* ignore */ }
+    }
+  } catch { /* 目录不存在则视为 0 */ }
+  res.json({ ok: true, removed });
+}));
+
 // ---------------- 系统统一健康检查（主服务 / 执行器 / 签名服务 / 代理池 / 配额） ----------------
 app.get('/api/system/health', asyncRoute(async (_req, res) => {
   const net = require('node:net');
@@ -1876,6 +1941,24 @@ app.get('/api/system/health', asyncRoute(async (_req, res) => {
     };
   } catch { /* ignore */ }
 
+  const accounts = accountStore.accounts || [];
+  const discounts = accountInspector.getDiscountAccounts(accounts);
+  const expiringVips = accountInspector.getExpiringVipAccounts(accounts, 3);
+  const nurtureStatus = accountNurture.getStatus();
+  const alerts = [];
+  if (!signServer.ok) alerts.push({ level: 'error', code: 'sign_down', message: `签名服务（3009）离线：${signServer.error || '不可达'}` });
+  if (!execPool.ok) alerts.push({ level: 'error', code: 'exec_pool_down', message: `视频执行池异常：${execPool.reason || '心跳超时'}` });
+  if (quotaSummary && quotaSummary.totalAccounts > 0 && quotaSummary.blockedCount >= quotaSummary.totalAccounts) {
+    alerts.push({ level: 'warn', code: 'all_blocked', message: '号池内所有账号均处于风控/额度冷却中，冷却到期将自动复检' });
+  }
+  if (discounts.length > 0) {
+    const minPrice = discounts[0].lowestPriceYuan;
+    alerts.push({ level: 'promo', code: 'discounts_found', message: `发现 ${discounts.length} 个特惠降价账号（最低 ¥${minPrice}），可筛选导出后充值开 Seedance 2.5` });
+  }
+  if (expiringVips.length > 0) {
+    alerts.push({ level: 'warn', code: 'vip_expiring', message: `有 ${expiringVips.length} 个会员账号将在 3 天内到期，请注意续费或换号` });
+  }
+
   const overallOk = execPool.ok && signServer.ok;
   res.json({
     ok: true,
@@ -1886,6 +1969,11 @@ app.get('/api/system/health', asyncRoute(async (_req, res) => {
     signServer,
     proxyPool: proxyDiag,
     quota: quotaSummary,
+    discounts,
+    expiringVips,
+    sweep: accountInspector.getSweepStatus(),
+    nurture: nurtureStatus,
+    alerts,
   });
 }));
 
@@ -2129,6 +2217,20 @@ app.get(
       if (r && r.platform && r.userId) loginMap.set(`${r.platform}:${r.userId}`, r);
     }
     const now = Date.now();
+    // 统计今日各账号 Seedance 2.5 成功出片数（供会员账本展示）
+    const v25TodayByAcc = new Map();
+    try {
+      const cnTodayStart = new Date(new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10) + 'T00:00:00+08:00').getTime();
+      const recent = await videoTasks.list({ limit: 300 });
+      for (const t of recent.tasks || []) {
+        if (!t || !/2\.5/.test(String(t.model || ''))) continue;
+        if (!['done', 'success'].includes(String(t.status || ''))) continue;
+        const ts = Number(t.completedAt || t.updatedAt || t.createdAt || 0);
+        if (ts < cnTodayStart) continue;
+        const aid = String(t.accountId || '');
+        if (aid) v25TodayByAcc.set(aid, (v25TodayByAcc.get(aid) || 0) + 1);
+      }
+    } catch { /* ignore */ }
 
     const ledgerRows = rows.map((row) => {
       const login = loginMap.get(`${row.platform}:${row.user_id}`) || null;
@@ -2184,6 +2286,7 @@ app.get(
           }
         : { has: false };
       const prof = accountInspector.getProfile(row.acc_id || '');
+      const nst = accountNurture.getAccountState(row.acc_id || '');
       const accountKind = (prof && (prof.accountKind === 'doubao' || prof.accountKind === 'lark'))
         ? prof.accountKind
         : (lark.has ? 'lark' : 'doubao');
@@ -2201,11 +2304,20 @@ app.get(
           canSeedance25: Boolean(prof.canSeedance25),
           tierName: prof.tierName || '免费体验',
           expiresAt: prof.expiresAt || 0,
+          vipDaysLeft: prof.vipDaysLeft ?? null,
+          vipExpiringSoon: Boolean(prof.vipExpiringSoon),
+          v25UsedToday: v25TodayByAcc.get(String(row.acc_id || '')) || 0,
           stdMonthlyYuan: prof.stdMonthlyYuan || 68,
           lowestPriceYuan: prof.lowestPriceYuan || 68,
           hasDiscount: Boolean(prof.hasDiscount),
           discountLabel: prof.discountLabel || '',
           checkedAt: prof.checkedAt || 0,
+        } : null,
+        nurture: nst ? {
+          lastNurtureAt: nst.lastNurtureAt || 0,
+          lastNurtureOk: Boolean(nst.lastNurtureOk),
+          dayCount: nst.dayKey === new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10) ? Number(nst.dayCount || 0) : 0,
+          lastQuestion: nst.lastQuestion || '',
         } : null,
         com: row.com || '',
         sessionValid,

@@ -156,12 +156,55 @@ async function fetchJsonWithRetry(url, options = {}, retries = 2) {
   throw lastErr;
 }
 
+function enrichProfile(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const now = Date.now();
+  const expiresAt = Number(raw.expiresAt || 0);
+  let isVip = Boolean(raw.isVip);
+  let canSeedance25 = Boolean(raw.canSeedance25);
+  let tierName = raw.tierName || '免费体验';
+  let discountLabel = raw.discountLabel || '原价 ¥68';
+  let vipDaysLeft = null;
+  let vipExpiringSoon = false;
+  let vipExpired = false;
+
+  if (isVip && expiresAt > 0) {
+    if (expiresAt <= now) {
+      // 套餐已过到期时间：自动降级出 Seedance 2.5 会员池
+      isVip = false;
+      canSeedance25 = false;
+      vipExpired = true;
+      tierName = '会员已过期';
+      discountLabel = '会员已过期';
+      vipDaysLeft = 0;
+    } else {
+      vipDaysLeft = Math.max(1, Math.ceil((expiresAt - now) / 86_400_000));
+      vipExpiringSoon = vipDaysLeft <= 3;
+    }
+  }
+  return {
+    ...raw,
+    isVip,
+    canSeedance25,
+    tierName,
+    discountLabel,
+    vipDaysLeft,
+    vipExpiringSoon,
+    vipExpired,
+  };
+}
+
 class AccountInspector {
   constructor({ db, logger = () => {} } = {}) {
     this.db = db || null;
     this.log = typeof logger === 'function' ? logger : () => {};
     this.profiles = {}; // accountId -> profile object
     this.loaded = false;
+    this.sweepTimer = null;
+    this.initSweepTimer = null;
+    this.sweeping = false;
+    this.lastSweepAt = 0;
+    this.lastSweepSummary = null;
   }
 
   async init() {
@@ -178,7 +221,8 @@ class AccountInspector {
   }
 
   getProfile(accountId) {
-    return this.profiles[String(accountId || '')] || null;
+    const raw = this.profiles[String(accountId || '')];
+    return raw ? enrichProfile(raw) : null;
   }
 
   async setProfile(accountId, profile) {
@@ -303,8 +347,122 @@ class AccountInspector {
     };
 
     await this.setProfile(acc.id, profile);
-    return profile;
+    return enrichProfile(profile);
+  }
+
+  /** 批量检测（低并发防风控），支持仅检测未检测过的账号。 */
+  async inspectBatch(accounts, { concurrency = 2, onlyUnchecked = false } = {}) {
+    const valid = (Array.isArray(accounts) ? accounts : []).filter(
+      (a) => a && !a.invalid && a.cookies && a.cookies.sessionid
+        && (!onlyUnchecked || !this.profiles[String(a.id)]),
+    );
+    const results = [];
+    for (let i = 0; i < valid.length; i += concurrency) {
+      const chunk = valid.slice(i, i + concurrency);
+      const part = await Promise.all(
+        chunk.map(async (acc) => {
+          try {
+            const profile = await this.inspectAccount(acc);
+            return { id: acc.id, name: acc.name || acc.id, ok: true, profile };
+          } catch (e) {
+            return { id: acc.id, name: acc.name || acc.id, ok: false, error: e.message };
+          }
+        }),
+      );
+      results.push(...part);
+    }
+    const summary = {
+      total: results.length,
+      doubaoCount: results.filter((r) => r.profile?.accountKind === 'doubao').length,
+      larkCount: results.filter((r) => r.profile?.accountKind === 'lark').length,
+      vipCount: results.filter((r) => r.profile?.isVip).length,
+      discountCount: results.filter((r) => r.profile?.hasDiscount).length,
+      failedCount: results.filter((r) => !r.ok).length,
+    };
+    return { summary, results };
+  }
+
+  /** 获取当前池内所有特惠降价账号（价格 < ¥68 且未开通会员）。 */
+  getDiscountAccounts(accounts = []) {
+    const out = [];
+    for (const acc of accounts) {
+      if (!acc || acc.invalid) continue;
+      const p = this.getProfile(acc.id);
+      if (p && p.hasDiscount && !p.isVip) {
+        out.push({
+          id: acc.id,
+          name: acc.name || acc.id,
+          phone: acc.phone || '',
+          doubaoMobile: p.doubaoMobile || '',
+          accountKind: p.accountKind || 'unknown',
+          lowestPriceYuan: p.lowestPriceYuan,
+          stdMonthlyYuan: p.stdMonthlyYuan || 68,
+          lowestLabel: p.lowestLabel || '连续包月',
+          discountLabel: p.discountLabel,
+          checkedAt: p.checkedAt || 0,
+        });
+      }
+    }
+    return out.sort((a, b) => (a.lowestPriceYuan || 999) - (b.lowestPriceYuan || 999));
+  }
+
+  /** 获取即将到期的会员账号（默认 3 天内）。 */
+  getExpiringVipAccounts(accounts = [], days = 3) {
+    const out = [];
+    for (const acc of accounts) {
+      if (!acc || acc.invalid) continue;
+      const p = this.getProfile(acc.id);
+      if (p && p.isVip && p.vipDaysLeft !== null && p.vipDaysLeft <= days) {
+        out.push({
+          id: acc.id,
+          name: acc.name || acc.id,
+          phone: acc.phone || '',
+          tierName: p.tierName,
+          expiresAt: p.expiresAt,
+          vipDaysLeft: p.vipDaysLeft,
+        });
+      }
+    }
+    return out.sort((a, b) => (a.vipDaysLeft || 99) - (b.vipDaysLeft || 99));
+  }
+
+  /** 启动定时特惠巡检（启动 90s 后先补检未检测账号，之后每 12 小时全池轻扫一次）。 */
+  startDailySweep({ accountStore, intervalMs = 12 * 3600 * 1000 } = {}) {
+    if (this.sweepTimer) clearInterval(this.sweepTimer);
+    if (this.initSweepTimer) clearTimeout(this.initSweepTimer);
+    const runSweep = async (onlyUnchecked) => {
+      if (this.sweeping || !accountStore) return;
+      const list = accountStore.accounts || [];
+      if (!list.length) return;
+      this.sweeping = true;
+      try {
+        const { summary } = await this.inspectBatch(list, { concurrency: 2, onlyUnchecked });
+        if (summary.total > 0) {
+          this.lastSweepAt = Date.now();
+          this.lastSweepSummary = summary;
+          this.log(
+            `[特惠巡检] 完成（${onlyUnchecked ? '补检新号' : '定时全扫'}）：共 ${summary.total}，原生 ${summary.doubaoCount}，飞书 ${summary.larkCount}，会员 ${summary.vipCount}，特惠 ${summary.discountCount}`,
+          );
+        }
+      } catch (e) {
+        this.log(`[特惠巡检] 异常：${e.message}`);
+      } finally {
+        this.sweeping = false;
+      }
+    };
+    this.initSweepTimer = setTimeout(() => runSweep(true), 90_000);
+    if (typeof this.initSweepTimer.unref === 'function') this.initSweepTimer.unref();
+    this.sweepTimer = setInterval(() => runSweep(false), Math.max(30 * 60 * 1000, intervalMs));
+    if (typeof this.sweepTimer.unref === 'function') this.sweepTimer.unref();
+  }
+
+  getSweepStatus() {
+    return {
+      sweeping: this.sweeping,
+      lastSweepAt: this.lastSweepAt,
+      lastSweepSummary: this.lastSweepSummary,
+    };
   }
 }
 
-module.exports = { AccountInspector, parseWebsitePlans, STD_MONTHLY_NORMAL_FEN };
+module.exports = { AccountInspector, parseWebsitePlans, enrichProfile, STD_MONTHLY_NORMAL_FEN };

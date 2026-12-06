@@ -1621,6 +1621,9 @@ export default function App() {
   const [ledgerSession, setLedgerSession] = useState(''); // '' = 全部 | valid | invalid
   const [ledgerKindFilter, setLedgerKindFilter] = useState(''); // '' = 全部 | doubao | lark | discount | vip
   const [inspectBusy, setInspectBusy] = useState(false);
+  const [nurtureBusy, setNurtureBusy] = useState(false);
+  const [deadClearBusy, setDeadClearBusy] = useState(false);
+  const [sysHealth, setSysHealth] = useState(null);
   const [ledgerSource, setLedgerSource] = useState(''); // '' = 全部
   const [ledgerFoldSamePhone, setLedgerFoldSamePhone] = useState(false);
   const [ledgerExpandedPhones, setLedgerExpandedPhones] = useState([]);
@@ -1631,6 +1634,81 @@ export default function App() {
   const [ledgerTick, setLedgerTick] = useState(0);
   const refreshLedger = () => setLedgerTick((n) => n + 1);
   const ledgerKw = ledgerSearch.trim().toLowerCase();
+
+  const loadSysHealth = async () => {
+    try {
+      const res = await fetch('/api/system/health');
+      const data = await res.json();
+      if (data && data.ok) setSysHealth(data);
+    } catch { /* ignore */ }
+  };
+
+  useEffect(() => {
+    loadSysHealth();
+    const t = setInterval(loadSysHealth, 60_000);
+    return () => clearInterval(t);
+  }, []);
+
+  const onRunNurtureAll = async () => {
+    setNurtureBusy(true);
+    try {
+      const res = await fetch('/api/nurture/run-now', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ limit: 5 }),
+      });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || '养号失败');
+      if (data.skipped) {
+        message.info(`本轮养号已跳过（${data.reason}）`);
+      } else {
+        message.success(`养号完成：共 ${data.total || 0} 个，成功 ${data.okCount || 0} 个，命中风控 ${data.riskCount || 0} 个`);
+      }
+      loadSysHealth();
+      loadLedger();
+    } catch (e) {
+      message.error(`养号失败：${e.message}`);
+    } finally {
+      setNurtureBusy(false);
+    }
+  };
+
+  const onClearDeadTasks = async () => {
+    setDeadClearBusy(true);
+    try {
+      const res = await fetch('/api/system/clear-dead', { method: 'POST' });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || '清理失败');
+      message.success(`已清理 ${data.removed || 0} 个执行池死信任务`);
+      loadSysHealth();
+    } catch (e) {
+      message.error(`清理死信失败：${e.message}`);
+    } finally {
+      setDeadClearBusy(false);
+    }
+  };
+
+  const onExportDiscounts = () => {
+    const list = sysHealth?.discounts || [];
+    if (!list.length) {
+      message.info('当前暂无特惠降价账号');
+      return;
+    }
+    const header = '账号ID,昵称,手机号,豆包脱敏号,号型,特惠价(元),原价(元),标签';
+    const lines = list.map((d) =>
+      [d.id, d.name, d.phone, d.doubaoMobile, d.accountKind, d.lowestPriceYuan, d.stdMonthlyYuan, d.discountLabel]
+        .map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`)
+        .join(','),
+    );
+    const blob = new Blob(['\uFEFF' + [header, ...lines].join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `doubao_discounts_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    message.success(`已导出 ${list.length} 个特惠账号清单`);
+  };
 
   const onInspectAllAccounts = async () => {
     setInspectBusy(true);
@@ -1644,6 +1722,7 @@ export default function App() {
       );
       loadLedger();
       loadAccounts();
+      loadSysHealth();
     } catch (e) {
       message.error(`检测失败：${e.message}`);
     } finally {
@@ -2405,6 +2484,43 @@ export default function App() {
             </div>
           ) : view === 'batch' ? (
             <div className="view-enter" key="view-batch">
+              {sysHealth && ((sysHealth.alerts || []).length > 0 || (sysHealth.execPool?.deadCount || 0) > 0) && (
+                <Space direction="vertical" size={8} style={{ width: '100%', marginBottom: 12 }}>
+                  {(sysHealth.alerts || []).map((al) => (
+                    <Alert
+                      key={al.code}
+                      showIcon
+                      type={al.level === 'error' ? 'error' : al.level === 'promo' ? 'info' : 'warning'}
+                      message={al.message}
+                      action={
+                        al.code === 'discounts_found' ? (
+                          <Space size={6}>
+                            <Button size="small" type="primary" onClick={() => setLedgerKindFilter('discount')}>
+                              只看特惠号
+                            </Button>
+                            <Button size="small" icon={<DownloadOutlined />} onClick={onExportDiscounts}>
+                              导出特惠清单
+                            </Button>
+                          </Space>
+                        ) : null
+                      }
+                    />
+                  ))}
+                  {(sysHealth.execPool?.deadCount || 0) > 0 && (
+                    <Alert
+                      showIcon
+                      type="warning"
+                      message={`视频执行池存在 ${sysHealth.execPool.deadCount} 条历史死信任务记录`}
+                      action={
+                        <Button size="small" loading={deadClearBusy} icon={<DeleteOutlined />} onClick={onClearDeadTasks}>
+                          一键清理死信
+                        </Button>
+                      }
+                    />
+                  )}
+                </Space>
+              )}
+
               <StatsRow
                 items={[
                   { value: batchStatus?.total || 0, label: '任务总数' },
@@ -2892,6 +3008,43 @@ export default function App() {
             </div>
           ) : (
             <div className="view-enter" key="view-accounts">
+              {sysHealth && ((sysHealth.alerts || []).length > 0 || (sysHealth.execPool?.deadCount || 0) > 0) && (
+                <Space direction="vertical" size={8} style={{ width: '100%', marginBottom: 12 }}>
+                  {(sysHealth.alerts || []).map((al) => (
+                    <Alert
+                      key={al.code}
+                      showIcon
+                      type={al.level === 'error' ? 'error' : al.level === 'promo' ? 'info' : 'warning'}
+                      message={al.message}
+                      action={
+                        al.code === 'discounts_found' ? (
+                          <Space size={6}>
+                            <Button size="small" type="primary" onClick={() => setLedgerKindFilter('discount')}>
+                              只看特惠号
+                            </Button>
+                            <Button size="small" icon={<DownloadOutlined />} onClick={onExportDiscounts}>
+                              导出特惠清单
+                            </Button>
+                          </Space>
+                        ) : null
+                      }
+                    />
+                  ))}
+                  {(sysHealth.execPool?.deadCount || 0) > 0 && (
+                    <Alert
+                      showIcon
+                      type="warning"
+                      message={`视频执行池存在 ${sysHealth.execPool.deadCount} 条历史死信任务记录`}
+                      action={
+                        <Button size="small" loading={deadClearBusy} icon={<DeleteOutlined />} onClick={onClearDeadTasks}>
+                          一键清理死信
+                        </Button>
+                      }
+                    />
+                  )}
+                </Space>
+              )}
+
               <StatsRow
                 items={[
                   { value: acctStats?.doubaoTotal ?? 0, label: '账号总数' },
@@ -2907,13 +3060,24 @@ export default function App() {
                   desc="额度为 Seedance 2.0 Fast 生成额度，每天 0 点重置；只有成功出片才扣减"
                   action={
                     <Space size={8}>
+                      <Tooltip
+                        title={
+                          sysHealth?.nurture
+                            ? `今日已养号 ${sysHealth.nurture.nurturedToday}/${sysHealth.nurture.totalAccounts}；风控冷却监听中 ${sysHealth.nurture.watchingRiskCount} 个`
+                            : '向活跃账号发一条日常闲聊，保持活跃并检测风控状态'
+                        }
+                      >
+                        <Button loading={nurtureBusy} icon={<ThunderboltOutlined />} onClick={onRunNurtureAll}>
+                          立即养号{sysHealth?.nurture ? ` (${sysHealth.nurture.nurturedToday}/${sysHealth.nurture.totalAccounts})` : ''}
+                        </Button>
+                      </Tooltip>
                       <Button type="primary" ghost loading={inspectBusy} onClick={onInspectAllAccounts}>
                         检测号型/特惠
                       </Button>
                       <Button icon={<ImportOutlined />} onClick={() => setCkImportOpen(true)}>
                         导入 CK
                       </Button>
-                      <Button icon={<SyncOutlined />} onClick={() => { loadLedger(); loadAccountMeta(); }}>
+                      <Button icon={<SyncOutlined />} onClick={() => { loadLedger(); loadAccountMeta(); loadSysHealth(); }}>
                         刷新
                       </Button>
                     </Space>
@@ -3135,11 +3299,21 @@ export default function App() {
                             if (sub.isVip) {
                               return (
                                 <div className="cell-expiry">
-                                  <Tag color="success" className="count-tag">
-                                    💎 {sub.tierName || '会员'} · 2.5
-                                  </Tag>
+                                  <Space size={4} wrap>
+                                    <Tag color="success" className="count-tag">
+                                      💎 {sub.tierName || '会员'} · 2.5
+                                    </Tag>
+                                    {sub.vipExpiringSoon && (
+                                      <Tag color="warning" className="count-tag">
+                                        剩 {sub.vipDaysLeft} 天
+                                      </Tag>
+                                    )}
+                                  </Space>
                                   <span className="row-sub">
-                                    {sub.expiresAt ? `至 ${new Date(sub.expiresAt).toLocaleDateString('zh-CN')}` : '支持 Seedance 2.5'}
+                                    {sub.expiresAt
+                                      ? `至 ${new Date(sub.expiresAt).toLocaleDateString('zh-CN')}${sub.vipDaysLeft != null ? `（剩${sub.vipDaysLeft}天）` : ''}`
+                                      : '支持 Seedance 2.5'}
+                                    {` · 2.5今日 ${sub.v25UsedToday || 0} 条`}
                                   </span>
                                 </div>
                               );

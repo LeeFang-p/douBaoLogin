@@ -365,6 +365,19 @@ class AccountStore {
       .catch((err) => this.log(`[去水印] 自动设置异常：${err.message}`));
   }
 
+  /** 登录入池后自动检测号型（原生/飞书）、会员状态与特惠价（非阻塞）。 */
+  autoInspect(acc) {
+    if (!this.inspector || !acc || !acc.cookies?.sessionid) return;
+    Promise.resolve()
+      .then(() => this.inspector.inspectAccount(acc))
+      .then((p) => {
+        if (p) {
+          this.log(`[账号画像] 入池自动检测 ${acc.name || acc.id}：${p.accountKind} | ${p.discountLabel}`);
+        }
+      })
+      .catch((err) => this.log(`[账号画像] 入池自动检测异常：${err.message}`));
+  }
+
   /**
    * 视频生成前置检查（2026-12-03）：确保账号已「确认内容生成」和「去水印」。
    * 先读后写：checkStatus 未全达成时 applySetup 自动补齐（写接口 3 步），
@@ -599,6 +612,8 @@ class AccountStore {
     this.log(`[账号] 已登记账号：${acc.name || acc.id}（${this.accounts.length} 个）`);
     // 登录成功后自动设置"源头去水印 + 合规承诺"（非阻塞，避免拖慢登录）
     if (!meta.skipWatermark) this.autoSetupWatermark(acc);
+    // 登录成功后自动检测号型（豆包原生/飞书）、会员与特惠价（非阻塞）
+    this.autoInspect(acc);
     return acc.id;
   }
 
@@ -695,6 +710,8 @@ class AccountStore {
         tierName: prof.tierName || '免费体验',
         skuKey: prof.skuKey || '',
         expiresAt: prof.expiresAt || 0,
+        vipDaysLeft: prof.vipDaysLeft ?? null,
+        vipExpiringSoon: Boolean(prof.vipExpiringSoon),
         stdMonthlyYuan: prof.stdMonthlyYuan || 68,
         lowestPriceYuan: prof.lowestPriceYuan || 68,
         hasDiscount: Boolean(prof.hasDiscount),
