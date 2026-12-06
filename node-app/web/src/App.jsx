@@ -154,6 +154,14 @@ const VIEW_TITLE = {
 /* ---------------- 批量接码：阶段定义与子组件 ---------------- */
 
 const BATCH_STAGES = [
+  ['doubao_send_code', '发码'],
+  ['doubao_recv_code', '接码'],
+  ['doubao_verify', '校验'],
+  ['doubao_saved', '验真入池'],
+  ['done', '完成'],
+];
+
+const FEISHU_BATCH_STAGES = [
   ['send_code', '发码'],
   ['recv_code', '接码'],
   ['verify', '校验'],
@@ -195,9 +203,11 @@ function ProgressRing({ percent, size = 92, stroke = 9, tone }) {
   );
 }
 
-/** 单任务行（桌面版 MainForm 明细风格）：COM/号码 + 阶段流水 + 时间与产出 + 日志。 */
-function TaskCard({ task, selected, onSelect, onDelete }) {
-  const stageIndex = BATCH_STAGES.findIndex(([key]) => key === task.stage);
+/** 单任务行：COM/号码 + 纯豆包/飞书阶段流水 + 1/1 产出 + 首次验真与售后日志。 */
+function TaskCard({ task, selected, onSelect, onDelete, onlyDoubao = true }) {
+  const stages = onlyDoubao ? BATCH_STAGES : FEISHU_BATCH_STAGES;
+  const effectiveStage = task.status === 'success' ? 'done' : task.stage;
+  const stageIndex = stages.findIndex(([key]) => key === effectiveStage);
   const statusMeta = {
     pending: { icon: <ClockCircleOutlined />, cls: 'pending', text: '排队中' },
     running: { icon: <SyncOutlined spin />, cls: 'running', text: '执行中' },
@@ -254,8 +264,8 @@ function TaskCard({ task, selected, onSelect, onDelete }) {
         className="batch-steps"
         size="small"
         current={stageIndex < 0 ? 0 : stageIndex}
-        status={task.status === 'success' ? 'finish' : task.status === 'failed' ? 'error' : 'process'}
-        items={BATCH_STAGES.map(([key, label]) => ({
+        status={task.status === 'success' ? 'finish' : (task.status === 'failed' || task.status === 'non_fresh') ? 'error' : 'process'}
+        items={stages.map(([key, label]) => ({
           title: (
             <Tooltip title={stageTime(key) ? `${label} @ ${stageTime(key)}` : `${label}（未到）`}>
               <span className="batch-step-label">{label}</span>
@@ -265,22 +275,28 @@ function TaskCard({ task, selected, onSelect, onDelete }) {
         }))}
       />
       <div className="batch-bars">
+        {!onlyDoubao && (
+          <div className="batch-bar-row">
+            <span className="batch-bar-label">飞书 {task.feishuSaved || 0}/{task.feishuTarget || 29}{task.feishuName ? ` · ${task.feishuName}` : ''}</span>
+            <Progress
+              size={['100%', 5]}
+              showInfo={false}
+              strokeColor="#7177ea"
+              percent={Math.min(100, Math.round(((task.feishuSaved || 0) / (task.feishuTarget || 29)) * 100)) || 0}
+            />
+          </div>
+        )}
         <div className="batch-bar-row">
-          <span className="batch-bar-label">飞书 {task.feishuSaved || 0}/{task.feishuTarget || 29}{task.feishuName ? ` · ${task.feishuName}` : ''}</span>
+          <span className="batch-bar-label">
+            豆包 {task.doubaoSaved || 0}/{onlyDoubao ? 1 : (task.doubaoTarget || 1)}{task.doubaoName ? ` · ${task.doubaoName}` : ''}
+          </span>
           <Progress
             size={['100%', 5]}
             showInfo={false}
-            strokeColor="#7177ea"
-            percent={Math.min(100, Math.round(((task.feishuSaved || 0) / (task.feishuTarget || 29)) * 100)) || 0}
-          />
-        </div>
-        <div className="batch-bar-row">
-          <span className="batch-bar-label">豆包 {task.doubaoSaved || 0}/{task.doubaoTarget || task.feishuTarget || 29}{task.doubaoName ? ` · ${task.doubaoName}` : ''}</span>
-          <Progress
-            size={['100%', 5]}
-            showInfo={false}
-            strokeColor="#555dce"
-            percent={Math.min(100, Math.round(((task.doubaoSaved || 0) / (task.doubaoTarget || task.feishuTarget || 29)) * 100)) || 0}
+            strokeColor={task.status === 'non_fresh' ? '#faad14' : '#555dce'}
+            percent={onlyDoubao
+              ? (task.status === 'success' || (task.doubaoSaved || 0) >= 1 ? 100 : 0)
+              : (Math.min(100, Math.round(((task.doubaoSaved || 0) / (task.doubaoTarget || 1)) * 100)) || 0)}
           />
         </div>
       </div>
@@ -2681,9 +2697,7 @@ function MainWorkspace({ authUser, onLogout }) {
                     <div className="batch-summary">
                       <span className={`batch-chip ${batchSummary.phones ? 'on' : ''}`}>手机号 {batchSummary.phones}</span>
                       <span className={`batch-chip ${batchSummary.links ? 'on' : ''}`}>接码链接 {batchSummary.links}</span>
-                      {flowSettings.registerFeishu && (
-                        <span className={`batch-chip ${batchSummary.target ? 'on' : ''}`}>目标飞书号 {batchSummary.target}</span>
-                      )}
+                      <span className={`batch-chip ${batchSummary.phones ? 'on' : ''}`}>目标豆包号 {batchSummary.phones}</span>
                       <span className="batch-chip on batch-conc-chip">
                         并发
                         <Select
@@ -2693,41 +2707,13 @@ function MainWorkspace({ authUser, onLogout }) {
                           style={{ width: 64 }}
                           value={batchStatus?.concurrency || 3}
                           onChange={batchSetConcurrency}
-                          options={[1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 30].map((n) => ({ value: n, label: `${n} 路` }))}
+                          options={[1, 2, 3, 4, 6].map((n) => ({ value: n, label: `${n} 路` }))}
                         />
                       </span>
                     </div>
                     <div className="batch-flow-switches" style={{ display: 'flex', flexWrap: 'wrap', gap: 16, alignItems: 'center', margin: '4px 0 10px' }}>
-                      <Tooltip title="开启后每个手机号先注册豆包（验证码首登即注册）并提取豆包 CK，成功后才进入飞书注册；失败则任务直接失败">
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                          <span style={{ fontSize: 13 }}>先豆包后飞书</span>
-                          <Switch
-                            size="small"
-                            checked={flowSettings.doubaoFirst}
-                            disabled={!flowSettings.registerDoubao}
-                            onChange={(v) => updateFlowSetting('doubaoFirst', v)}
-                          />
-                        </span>
-                      </Tooltip>
-                      <Tooltip title="开启后每个手机号先用验证码注册/登录豆包并提取 CK（原生手机号豆包号）">
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                          <span style={{ fontSize: 13 }}>注册豆包</span>
-                          <Switch
-                            size="small"
-                            checked={flowSettings.registerDoubao}
-                            onChange={(v) => updateFlowSetting('registerDoubao', v)}
-                          />
-                        </span>
-                      </Tooltip>
-                      <Tooltip title="关闭后跳过飞书登录/注册与豆包授权（仅配合「注册豆包」提取原生 CK）">
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                          <span style={{ fontSize: 13 }}>注册飞书</span>
-                          <Switch
-                            size="small"
-                            checked={flowSettings.registerFeishu}
-                            onChange={(v) => updateFlowSetting('registerFeishu', v)}
-                          />
-                        </span>
+                      <Tooltip title="每个手机号通过验证码首登/注册原生豆包（1/1），已停用飞书通道">
+                        <Tag color="blue" style={{ margin: 0 }}>仅原生豆包（1/1）</Tag>
                       </Tooltip>
                       <Tooltip title="开启后核验账号注册时间与历史绑定：若非本次首次注册新号（老号/多账号）直接拦截不入池，并留证方便售后">
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
@@ -2829,6 +2815,7 @@ function MainWorkspace({ authUser, onLogout }) {
                       <TaskCard
                         task={t}
                         key={t.id}
+                        onlyDoubao={!flowSettings.registerFeishu}
                         selected={selectedTaskIds.includes(t.id)}
                         onSelect={toggleTaskSelect}
                         onDelete={batchDeleteTasks}

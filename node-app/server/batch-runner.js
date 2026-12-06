@@ -181,7 +181,7 @@ class BatchRunner extends EventEmitter {
         createdAt: Date.now(), startedAt: 0, finishedAt: 0, stageTimes: {},
         feishuUserId: '', feishuName: '', doubaoUserId: '', doubaoName: '',
         cookieFile: '', cookieCount: 0,
-        feishuSaved: 0, feishuTarget: FEISHU_TARGET, doubaoSaved: 0, round: 0, extra: {},
+        feishuSaved: 0, feishuTarget: FEISHU_TARGET, doubaoSaved: 0, doubaoTarget: 1, round: 0, extra: {},
       };
       this.queue.push(task);
       await this.db.updateTask(id, { status: 'pending' });
@@ -345,7 +345,7 @@ class BatchRunner extends EventEmitter {
       doubaoUserId: t.doubaoUserId || '', doubaoName: t.doubaoName || '',
       cookieFile: t.cookieFile || '', cookieCount: t.cookieCount || 0,
       feishuSaved: t.feishuSaved || 0, feishuTarget: t.feishuTarget || FEISHU_TARGET,
-      doubaoSaved: t.doubaoSaved || 0, doubaoTarget: t.doubaoTarget || t.feishuTarget || FEISHU_TARGET,
+      doubaoSaved: t.doubaoSaved || 0, doubaoTarget: t.doubaoTarget || 1,
       round: t.round || 0,
       retries: t.retries || 0,
       extra: t.extra || {},
