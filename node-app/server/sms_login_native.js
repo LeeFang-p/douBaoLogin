@@ -247,7 +247,43 @@ async function saveAndRegister(client, result) {
   } catch (e) {
     console.log('[warn] fetchAccountInfo 失败（不阻断）:', e.message);
   }
+  // 登录后顺带访问一次 www.doubao.com/chat/，刷新网页端 ttwid/odin_tt 并提取真实 fp/device_id/web_id 三元组
+  let webTriplet = {};
+  try {
+    if (client.transport && typeof client.transport.navigateAny === 'function') {
+      await client.transport.navigateAny('https://www.doubao.com/chat/', 8000);
+      await sleep(3000);
+      const extracted = await client.transport.evalJs(`(() => {
+        const out = {};
+        try {
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i) || '';
+            if (k.includes('__tea_cache_tokens')) {
+              const obj = JSON.parse(localStorage.getItem(k) || '{}');
+              if (obj.web_id) out.web_id = String(obj.web_id);
+              if (obj.user_unique_id && !out.device_id) out.device_id = String(obj.user_unique_id);
+            }
+          }
+        } catch {}
+        return out;
+      })()`).catch(() => ({}));
+      if (extracted && typeof extracted === 'object') webTriplet = extracted;
+    }
+  } catch (e) {
+    console.log('[warn] 网页三元组预热失败（不阻断）:', e.message);
+  }
   await client.saveCookies(finalCookieFile);
+  // 把 fp(=s_v_web_id) 与提取到的 device_id/web_id 合并落盘，避免对话通道随机生成假三元组触发 710022004
+  try {
+    const savedJar = await loadSavedCookies(finalCookieFile);
+    if (savedJar) {
+      if (savedJar.s_v_web_id && !savedJar.fp) savedJar.fp = String(savedJar.s_v_web_id);
+      if (webTriplet.web_id) savedJar.web_id = String(webTriplet.web_id);
+      if (webTriplet.device_id) savedJar.device_id = String(webTriplet.device_id);
+      else if (webTriplet.web_id && !savedJar.device_id) savedJar.device_id = String(webTriplet.web_id);
+      await fs.writeFile(finalCookieFile, JSON.stringify(savedJar, null, 2), 'utf8');
+    }
+  } catch { /* ignore */ }
   console.log('=== LOGIN OK ===');
   console.log('[user]', JSON.stringify(info ? { name: info.name, user_id: info.user_id_str || info.user_id } : result.user && { name: result.user.name, user_id: result.user.user_id_str }));
   console.log('[done] 登录态已保存:', finalCookieFile);

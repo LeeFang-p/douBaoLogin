@@ -18,7 +18,7 @@ const SETTING_KEY = 'video_pipeline';
 const DEFAULTS = Object.freeze({
   maxSwitchAttempts: 3,       // 生成失败后最多换几个号尝试
   resourceWaitMinutes: 20,    // 没有可用资源时进入「待调度」等待多久再试
-  accountCooldownMinutes: 60, // 限流/风控类错误的账号冷却时长
+  accountCooldownMinutes: 30, // 限流/风控类错误的账号冷却时长（默认 30 分钟，冷却后对话通道先做轻量复检再接单）
   quotaCooldownMinutes: 15,   // 豆包回「额度已用完」时的冷却时长（额度以每天 2 条免费为准，不采信原文里的恢复时间）
   conciseLogs: true,          // true = 只记关键日志；false = 记录每次阶段流转与进度
   logLimit: 60,               // 单任务日志保留条数上限

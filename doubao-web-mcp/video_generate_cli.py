@@ -270,6 +270,8 @@ async def main():
     ap.add_argument("--fp", default="")
     ap.add_argument("--ms-token", default="")
     ap.add_argument("--fp-svid", action="store_true", help="用 cookie.s_v_web_id 作为 fp（兼容老账号）")
+    ap.add_argument("--no-precheck", action="store_true",
+                    help="跳过对话通道生成前的轻量风控复检")
     ap.add_argument("--allow-panel-dl", action="store_true",
                     help="下载兜底允许开无头浏览器面板（默认关闭，全链路纯 HTTP）")
     # 雨云 OSS（S3 兼容）托管：成品上传后返回 7 天签名直链，前端直接可下载
@@ -383,6 +385,36 @@ async def main():
                     return
                 # res 已就绪 → 跳过下方提交阶段，让公共「取成品→下载→OSS→写回」逻辑继续处理
             else:
+                # 2026-12-06 风控复检：发正式视频提示词前，先发一句日常小问题探测是否仍处 710022004 风控期。
+                # 若复检命中风控则立即退出（由调度器冷却 30 分钟后再复检），不直接拿视频提示词硬撞。
+                if not args.no_precheck:
+                    import random as _rand
+                    probe_q = _rand.choice([
+                        "今天天气怎么样？",
+                        "帮我推荐一道简单的家常菜",
+                        "晚上吃什么比较清淡？",
+                        "给我一句轻松的问候吧",
+                        "饭后散步多久比较合适？",
+                    ])
+                    progress.update("submitting", note=f"风控复检中（{probe_q}）")
+                    try:
+                        probe_payload = c._build_ability_payload(probe_q, 0, {}, "%s")
+                        probe_raw = await c._post_ability(probe_payload, 30)
+                        if "710022004" in probe_raw or "710022002" in probe_raw:
+                            msg = "风控复检未通过（710022004），暂停接单并继续冷却 30 分钟"
+                            append_failure_record(args.result, args, "risk", msg, probe_raw[:500], "", wm)
+                            result.write({
+                                "ok": False, "code": "risk", "error": msg,
+                                "conversationId": "", "reply": msg,
+                                "features": {"risk": ["710022004", "风控复检未通过"]},
+                            })
+                            progress.update("failed", note=msg)
+                            return
+                        log(f"[precheck] 风控复检通过（问：{probe_q}），开始提交视频")
+                        progress.update("submitting", note="风控复检通过，开始提交视频")
+                    except Exception as _pe:
+                        log(f"[precheck] 复检异常（不阻断，继续提交）：{_pe}")
+
                 # 外层硬超时兜底：豆包偶发接受 POST 后 SSE 半开（连接保持、零星心跳，
                 # 但不返回完整响应），aiohttp 的 sock_read/total 在此场景可能都不触发。
                 # 用 wait_for 强切，超时写 server_busy（纳入换号+1h冷却），避免任务永久挂 submitting。
