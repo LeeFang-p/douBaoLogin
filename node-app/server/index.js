@@ -2193,6 +2193,12 @@ app.get('/api/system/alerts', asyncRoute(async (_req, res) => {
   if (expiringVips.length > 0) {
     alerts.push({ level: 'warn', code: 'vip_expiring', message: `有 ${expiringVips.length} 个付费会员将在 3 天内到期` });
   }
+  const clusterNodes = await clusterManager.listNodesEnriched().catch(() => []);
+  const circuitNodes = clusterNodes.filter((n) => n.displayStatus === 'circuit_open');
+  if (circuitNodes.length > 0) {
+    const names = circuitNodes.map((n) => `${n.nodeName}(剩${n.circuitRemainingMin || 0}分)`).join('、');
+    alerts.push({ level: 'error', code: 'node_circuit_open', message: `节点 IP 熔断中，已暂停派单：${names}` });
+  }
   res.json({ ok: true, alerts, deadCount, discountCount: discounts.length, expiringVipCount: expiringVips.length });
 }));
 
@@ -2425,6 +2431,13 @@ app.delete('/api/cluster/nodes/:nodeId', asyncRoute(async (req, res) => {
   res.json({ ok: true, deleted });
 }));
 
+app.post('/api/cluster/nodes/:nodeId/clear-circuit', asyncRoute(async (req, res) => {
+  const nodeId = String(req.params.nodeId || '').trim();
+  if (!nodeId) return res.status(400).json({ ok: false, error: '缺少节点 ID' });
+  await clusterManager.clearNodeCircuit(nodeId);
+  res.json({ ok: true, nodeId });
+}));
+
 app.post('/api/accounts/:id/bind-node', asyncRoute(async (req, res) => {
   const id = String(req.params.id || '').trim();
   const targetNodeId = String(req.body?.nodeId || '').trim();
@@ -2433,6 +2446,7 @@ app.post('/api/accounts/:id/bind-node', asyncRoute(async (req, res) => {
   if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
   // 严格准入与单机上限校验：未启用或达上限的目标机拒绝迁入
   const info = await clusterManager.assertCanBindAccount(targetNodeId, { existingAccId: acc.id });
+  const prevNode = String(acc.boundNodeId || '');
   await db.setDoubaoAccountNode(acc.id, info.nodeId, info.nodeName, { isFailover: false });
   acc.boundNodeId = info.nodeId;
   acc.boundNodeName = info.nodeName;
@@ -2440,6 +2454,10 @@ app.post('/api/accounts/:id/bind-node', asyncRoute(async (req, res) => {
   acc.homeNodeId = info.nodeId;
   acc.homeNodeName = info.nodeName;
   acc.failoverActive = false;
+  const protectMin = Number(clusterManager.config?.rebindProtectMinutes ?? 30);
+  if (prevNode && prevNode !== info.nodeId && protectMin > 0) {
+    await healthTracker.setRebindProtect(acc.id, Date.now() + protectMin * 60_000);
+  }
   res.json({ ok: true, accountId: acc.id, boundNodeId: info.nodeId, boundNodeName: info.nodeName });
 }));
 
@@ -2464,7 +2482,9 @@ app.post('/api/accounts/batch-bind-node', asyncRoute(async (req, res) => {
     });
   }
   const now = Date.now();
+  const protectMin = Number(clusterManager.config?.rebindProtectMinutes ?? 30);
   for (const acc of targets) {
+    const prevNode = String(acc.boundNodeId || '');
     await db.setDoubaoAccountNode(acc.id, node.nodeId, node.nodeName, { isFailover: false });
     acc.boundNodeId = node.nodeId;
     acc.boundNodeName = node.nodeName;
@@ -2472,6 +2492,9 @@ app.post('/api/accounts/batch-bind-node', asyncRoute(async (req, res) => {
     acc.homeNodeId = node.nodeId;
     acc.homeNodeName = node.nodeName;
     acc.failoverActive = false;
+    if (prevNode && prevNode !== node.nodeId && protectMin > 0) {
+      await healthTracker.setRebindProtect(acc.id, now + protectMin * 60_000);
+    }
   }
   _accountsQuotaCache.at = 0;
   res.json({ ok: true, updated: targets.length, nodeId: node.nodeId, nodeName: node.nodeName });
@@ -2621,6 +2644,12 @@ app.get('/api/system/health', asyncRoute(async (_req, res) => {
   }
   if (expiringVips.length > 0) {
     alerts.push({ level: 'warn', code: 'vip_expiring', message: `有 ${expiringVips.length} 个会员账号将在 3 天内到期，请注意续费或换号` });
+  }
+  const clusterNodes = await clusterManager.listNodesEnriched().catch(() => []);
+  const circuitNodes = clusterNodes.filter((n) => n.displayStatus === 'circuit_open');
+  if (circuitNodes.length > 0) {
+    const names = circuitNodes.map((n) => `${n.nodeName}(剩${n.circuitRemainingMin || 0}分)`).join('、');
+    alerts.push({ level: 'error', code: 'node_circuit_open', message: `节点 IP 熔断中，已暂停派单：${names}` });
   }
 
   const overallOk = execPool.ok && signServer.ok;

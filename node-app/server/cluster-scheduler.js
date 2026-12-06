@@ -107,7 +107,8 @@ class ClusterScheduler {
       const slotMap = new Map();
       for (const n of nodes) {
         nodeMap.set(n.nodeId, n);
-        if (n.online && n.enabled && n.status !== 'draining') {
+        // 跳过未启用、离线、排空中、或正处于 IP 风控熔断中的节点
+        if (n.online && n.enabled && n.status !== 'draining' && !(n.circuitUntil > now)) {
           const cap = Math.max(1, Number(n.maxConcurrency || this.cluster.config.defaultMaxConcurrency || 1));
           const free = Math.max(0, cap - Number(n.runningCount || 0));
           slotMap.set(n.nodeId, { node: n, free, cap, used: Number(n.runningCount || 0) });
@@ -144,11 +145,19 @@ class ClusterScheduler {
         }
 
         const is25 = /2\.?5|v2\.?5/i.test(String(task.model || ''));
-        // 筛选绑定在「在线+已启用+有空闲并发槽位」节点上的健康账号
+        const minGapMs = Math.max(0, Number(this.cluster.config.perAccountMinGapSec) || 0) * 1000;
+        // 筛选绑定在「在线+已启用+未熔断+有空闲并发槽位」节点上的健康账号
         let pool = allAccounts.filter((acc) => {
           if (tried.has(String(acc.id))) return false;
           if (busyAccIds.has(String(acc.id))) return false;
           if (this.nurture && this.nurture.isWarmingUp(acc, now)) return false;
+          if (this.health) {
+            if (this.health.getRebindProtectUntil(acc.id) > now) return false;
+            if (minGapMs > 0) {
+              const lastV = this.health.getLastVideoAt(acc.id);
+              if (lastV > 0 && (now - lastV) < minGapMs) return false;
+            }
+          }
           const bNodeId = String(acc.boundNodeId || '');
           const slot = slotMap.get(bNodeId);
           if (!slot || slot.free <= 0) return false;

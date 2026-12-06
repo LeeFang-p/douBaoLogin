@@ -283,6 +283,15 @@ class VideoGenerator {
       if (this.nurture && !options.forceAccountId && this.nurture.isWarmingUp(a)) {
         return false;
       }
+      if (this.healthTracker && !options.forceAccountId) {
+        const now = Date.now();
+        if (this.healthTracker.getRebindProtectUntil(a.id) > now) return false;
+        const minGapMs = Math.max(0, Number(this.clusterManager?.config?.perAccountMinGapSec) || 0) * 1000;
+        if (minGapMs > 0) {
+          const lastV = this.healthTracker.getLastVideoAt(a.id);
+          if (lastV > 0 && (now - lastV) < minGapMs) return false;
+        }
+      }
       return true;
     });
     const forceId = String(options.forceAccountId || '').trim();
@@ -306,9 +315,19 @@ class VideoGenerator {
     if (this.running.has(id)) return;
     const guard = { any: true };
     this.running.set(id, guard);
+    // 长任务租约自动续期：每 60s 刷新一次 lease_until，避免渲染期间被 Leader 误判超时回收
+    let leaseTimer = null;
+    if (this.clusterManager && store?.db?.renewTaskLease) {
+      leaseTimer = setInterval(() => {
+        const leaseMs = Math.max(5, Number(this.clusterManager.config?.leaseTimeoutMin) || 20) * 60_000;
+        store.db.renewTaskLease(id, this.clusterManager.nodeId, Date.now() + leaseMs).catch(() => {});
+      }, 60_000);
+      if (typeof leaseTimer.unref === 'function') leaseTimer.unref();
+    }
     try {
       await this.#runWithRotation(store, id, options);
     } finally {
+      if (leaseTimer) clearInterval(leaseTimer);
       this.running.delete(id);
     }
   }
@@ -553,6 +572,9 @@ class VideoGenerator {
         }
 
         if (result.ok) {
+          if (this.healthTracker) {
+            await this.healthTracker.recordOutcome(acc.id, true).catch(() => {});
+          }
           if (this.quota && reservation && reservation.id) {
             await this.quota.confirm(reservation.id, {
               model: task.model,
@@ -584,9 +606,15 @@ class VideoGenerator {
 
         lastError = result.error || '未知错误';
         failureCodes.push(String(result.code || 'error'));
+        let riskStreak = 0;
         if (this.healthTracker) {
           await this.healthTracker.recordOutcome(acc.id, false).catch(() => {});
-          if (result.code === 'risk') await this.healthTracker.recordRisk(acc.id).catch(() => {});
+          if (result.code === 'risk') {
+            riskStreak = await this.healthTracker.recordRisk(acc.id).catch(() => 1);
+          }
+        }
+        if (result.code === 'risk' && this.clusterManager && acc.boundNodeId) {
+          await this.clusterManager.recordNodeRisk(acc.boundNodeId, acc.id).catch(() => {});
         }
         // 每次失败落盘：完整请求 + 失败原因 + 命中特征，供补充分支路径。
         await this.#logFailure(store, task, acc, result, attempt);
@@ -618,13 +646,21 @@ class VideoGenerator {
           : `${Math.round(cooldownMs / 60000)} 分钟`;
         const COOLDOWN_CODES = ['server_busy', 'risk'];
         if (COOLDOWN_CODES.includes(result.code) && this.quota && this.quota.blockDoubaoQuota) {
-          const until = Date.now() + cooldownMs;
+          // 连续多次风控阶梯冷却：第 1~2 次按配置(30m)，第 3 次 120m，第 4 次起 240m
+          let actualCoolMs = cooldownMs;
+          if (result.code === 'risk' && this.clusterManager?.config?.riskEscalationEnabled && riskStreak >= 3) {
+            actualCoolMs = riskStreak === 3 ? 120 * 60_000 : 240 * 60_000;
+          }
+          const actualLabel = actualCoolMs >= 60 * 60_000
+            ? `${Math.round(actualCoolMs / (60 * 60_000))} 小时`
+            : `${Math.round(actualCoolMs / 60_000)} 分钟`;
+          const until = Date.now() + actualCoolMs;
           await this.quota.blockDoubaoQuota(acc, {
             resetAt: until,
-            reason: `[cooldown-${cooldownLabel}] ${result.code}: ${(result.reply || result.error || '').slice(0, 120)}`,
+            reason: `[cooldown-${actualLabel}${riskStreak >= 3 ? `-x${riskStreak}` : ''}] ${result.code}: ${(result.reply || result.error || '').slice(0, 120)}`,
             reply: String(result.reply || '').slice(0, 500),
           }, Date.now()).catch((e) => this.log(`[video-quota] 记录账号冷却失败：${e.message}`));
-          this.log(`[video-gen] 账号 ${acc.name || acc.id} 冷却 ${cooldownLabel} 至 ${new Date(until).toLocaleString('zh-CN')}（${result.code}）`);
+          this.log(`[video-gen] 账号 ${acc.name || acc.id} 冷却 ${actualLabel} 至 ${new Date(until).toLocaleString('zh-CN')}（${result.code}${riskStreak >= 2 ? ` 连续第${riskStreak}次` : ''}）`);
         }
 
         // 🔴 2026-12-05 render_failed 升级冷却（实证：号池被标记账号每次提交都

@@ -166,6 +166,7 @@ export default function ClusterSettings({ mode = 'all' }) {
         const map = {
           online: { color: 'success', text: '在线 · 接单中' },
           pending_enable: { color: 'warning', text: '新入库 · 待启用' },
+          circuit_open: { color: 'error', text: n.circuitRemainingMin ? `IP 熔断 · 剩${n.circuitRemainingMin}分` : 'IP 熔断' },
           draining: { color: 'purple', text: '排空中' },
           offline: { color: 'default', text: '离线' },
         };
@@ -252,9 +253,27 @@ export default function ClusterSettings({ mode = 'all' }) {
     {
       title: '操作',
       key: 'actions',
-      width: 135,
+      width: 175,
       render: (_, n) => (
-        <Space size={6}>
+        <Space size={6} wrap>
+          {n.displayStatus === 'circuit_open' && (
+            <Button
+              size="small"
+              type="primary"
+              danger
+              onClick={async () => {
+                try {
+                  await api(`/api/cluster/nodes/${encodeURIComponent(n.nodeId)}/clear-circuit`, { method: 'POST' });
+                  message.success(`已解除「${n.nodeName}」IP 熔断`);
+                  load();
+                } catch (e) {
+                  message.error(e.message || '解除熔断失败');
+                }
+              }}
+            >
+              解除熔断
+            </Button>
+          )}
           {n.online && n.enabled && (
             <Button
               size="small"
@@ -399,6 +418,50 @@ export default function ClusterSettings({ mode = 'all' }) {
             </Form.Item>
             <Form.Item name="inspectDelayMaxSec" label="巡检错峰最大间隔（秒）">
               <InputNumber min={2} max={60} style={{ width: '100%' }} />
+            </Form.Item>
+
+            <Form.Item
+              name="perAccountMinGapSec"
+              label="同号视频最小间隔（秒，0=关闭）"
+              tooltip="同一账号连续两次提交视频生成之间的最小间隔秒数，防止高频连发触发风控"
+            >
+              <InputNumber min={0} max={3600} style={{ width: '100%' }} />
+            </Form.Item>
+            <Form.Item
+              name="nodeCircuitWindowMin"
+              label="节点熔断统计窗口（分钟）"
+              tooltip="在该时间窗口内，同一机器节点触发风控的不同账号数达到阈值时自动熔断暂停派单"
+            >
+              <InputNumber min={1} max={120} style={{ width: '100%' }} />
+            </Form.Item>
+            <Form.Item
+              name="nodeCircuitRiskThreshold"
+              label="节点熔断触发风控次数（0=关闭）"
+              tooltip="统计窗口内同一节点出现多少个不同账号风控后触发节点 IP 熔断"
+            >
+              <InputNumber min={0} max={50} style={{ width: '100%' }} />
+            </Form.Item>
+            <Form.Item
+              name="nodeCircuitCooldownMin"
+              label="节点熔断暂停时长（分钟）"
+              tooltip="节点触发 IP 熔断后暂停向该节点派发新任务的冷却时长（也可手动解除）"
+            >
+              <InputNumber min={1} max={240} style={{ width: '100%' }} />
+            </Form.Item>
+            <Form.Item
+              name="rebindProtectMinutes"
+              label="跨机换绑保护冷却（分钟，0=关闭）"
+              tooltip="账号换绑到其他服务器后，等待该时长再从新 IP 派发视频单，避免新旧 IP 瞬间切换"
+            >
+              <InputNumber min={0} max={240} style={{ width: '100%' }} />
+            </Form.Item>
+            <Form.Item
+              name="riskEscalationEnabled"
+              label="连续风控阶梯拉长冷却"
+              valuePropName="checked"
+              tooltip="开启后连续触发风控冷却时长递增：第1-2次 30分，第3次 120分，第4次及以上 240分；成功出片自动清零"
+            >
+              <Switch checkedChildren="阶梯加长" unCheckedChildren="固定冷却" />
             </Form.Item>
           </div>
 

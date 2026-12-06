@@ -65,7 +65,7 @@ class AccountHealthTracker {
     const id = String(accId || '');
     if (!id) return null;
     if (!this.stats[id] || typeof this.stats[id] !== 'object') {
-      this.stats[id] = { outcomes: [], risks: [] };
+      this.stats[id] = { outcomes: [], risks: [], riskStreak: 0, lastVideoAt: 0, rebindProtectUntil: 0 };
     }
     return this.stats[id];
   }
@@ -74,15 +74,39 @@ class AccountHealthTracker {
     const st = this.#ensure(accId);
     if (!st) return;
     st.outcomes = [...(st.outcomes || []), ok ? 1 : 0].slice(-10);
+    st.lastVideoAt = Date.now();
+    if (ok) st.riskStreak = 0; // 成功出片立刻清零连续风控计数
     await this.#save();
   }
 
   async recordRisk(accId, at = Date.now()) {
     const st = this.#ensure(accId);
-    if (!st) return;
+    if (!st) return 0;
     const cut = at - SEVEN_DAYS_MS;
     st.risks = [...(st.risks || []).filter((t) => Number(t) > cut), at].slice(-10);
+    st.lastVideoAt = at;
+    st.riskStreak = Number(st.riskStreak || 0) + 1;
     await this.#save();
+    return st.riskStreak;
+  }
+
+  getRiskStreak(accId) {
+    return Number(this.stats[String(accId || '')]?.riskStreak || 0);
+  }
+
+  getLastVideoAt(accId) {
+    return Number(this.stats[String(accId || '')]?.lastVideoAt || 0);
+  }
+
+  async setRebindProtect(accId, untilTs) {
+    const st = this.#ensure(accId);
+    if (!st) return;
+    st.rebindProtectUntil = Number(untilTs || 0);
+    await this.#save();
+  }
+
+  getRebindProtectUntil(accId) {
+    return Number(this.stats[String(accId || '')]?.rebindProtectUntil || 0);
   }
 
   /**

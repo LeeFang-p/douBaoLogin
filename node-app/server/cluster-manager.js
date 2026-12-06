@@ -15,6 +15,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const CLUSTER_CONFIG_KEY = 'cluster_config';
+const NODE_CIRCUIT_KEY = 'cluster_node_circuits';
 
 const DEFAULT_CLUSTER_CONFIG = {
   enabled: true, // 是否启用集群统一调度
@@ -34,6 +35,13 @@ const DEFAULT_CLUSTER_CONFIG = {
   strictNodeBinding: true, // 严格账号-机器绑定（不跨机操作）
   autoReassignOnFailure: true, // 风控/额度/过期失败自动秒退回待分配换号
   maxAccountSwitches: 5, // 单任务最大自动换号次数
+  // 风控与账号安全保护（热更新）
+  perAccountMinGapSec: 300, // 同账号两次生视频最小间隔（秒），默认 5 分钟防连击
+  nodeCircuitWindowMin: 10, // 节点 IP 熔断统计窗口（分钟）
+  nodeCircuitRiskThreshold: 3, // 窗口内连续不同账号风控阈值（0=关闭熔断）
+  nodeCircuitCooldownMin: 20, // 节点熔断暂停派单时长（分钟）
+  riskEscalationEnabled: true, // 连续多次风控阶梯冷却（30m → 30m → 2h → 4h）
+  rebindProtectMinutes: 30, // 跨机换绑服务器后的新 IP 静默保护（分钟）
   // 拟人化后台巡检间隔（秒）
   nurtureDelayMinSec: 5,
   nurtureDelayMaxSec: 15,
@@ -98,6 +106,55 @@ class ClusterManager {
     this.commandHandler = fn;
   }
 
+  async #loadCircuits() {
+    if (!this.db) return this.circuits || {};
+    try {
+      const saved = await this.db.getSetting(NODE_CIRCUIT_KEY, {});
+      if (saved && typeof saved === 'object') this.circuits = { ...saved };
+    } catch { /* ignore */ }
+    return this.circuits || {};
+  }
+
+  async #saveCircuits() {
+    if (this.db) await this.db.setSetting(NODE_CIRCUIT_KEY, this.circuits || {}).catch(() => {});
+  }
+
+  async recordNodeRisk(nodeId, accId, now = Date.now()) {
+    const nid = String(nodeId || this.nodeId);
+    const threshold = Number(this.config.nodeCircuitRiskThreshold) || 0;
+    if (!nid || threshold <= 0) return { tripped: false, circuitUntil: 0 };
+    await this.#loadCircuits();
+    const winMs = Math.max(1, Number(this.config.nodeCircuitWindowMin) || 10) * 60_000;
+    const coolMs = Math.max(1, Number(this.config.nodeCircuitCooldownMin) || 20) * 60_000;
+    const cur = (this.circuits && this.circuits[nid]) || { events: [], circuitUntil: 0 };
+    const events = [...(cur.events || []).filter((e) => now - Number(e.at || 0) <= winMs), { accId: String(accId), at: now }].slice(-20);
+    const distinctAccs = new Set(events.map((e) => e.accId).filter(Boolean)).size;
+    let circuitUntil = Number(cur.circuitUntil || 0);
+    let tripped = false;
+    if (distinctAccs >= threshold && circuitUntil <= now) {
+      circuitUntil = now + coolMs;
+      tripped = true;
+      this.log(`[节点熔断] 节点 ${nid} 在 ${this.config.nodeCircuitWindowMin} 分钟内有 ${distinctAccs} 个不同账号触发风控，暂停派单 ${this.config.nodeCircuitCooldownMin} 分钟`);
+    }
+    this.circuits = { ...(this.circuits || {}), [nid]: { events, circuitUntil } };
+    await this.#saveCircuits();
+    return { tripped, circuitUntil, distinctAccs };
+  }
+
+  async clearNodeCircuit(nodeId) {
+    const nid = String(nodeId || '');
+    if (!nid) return;
+    await this.#loadCircuits();
+    this.circuits = { ...(this.circuits || {}), [nid]: { events: [], circuitUntil: 0 } };
+    await this.#saveCircuits();
+    this.log(`[节点熔断] 已手动解除节点 ${nid} 的 IP 熔断`);
+  }
+
+  getNodeCircuitUntil(nodeId, now = Date.now()) {
+    const until = Number((this.circuits && this.circuits[String(nodeId || '')]?.circuitUntil) || 0);
+    return until > now ? until : 0;
+  }
+
   onLeaderChange(fn) {
     this._onLeaderChange = fn;
   }
@@ -143,7 +200,7 @@ class ClusterManager {
 
   async updateConfig(patch = {}) {
     const next = { ...this.config };
-    const boolKeys = ['enabled', 'autoEnableNewNode', 'strictNodeBinding', 'autoReassignOnFailure', 'autoRestoreHomeNode'];
+    const boolKeys = ['enabled', 'autoEnableNewNode', 'strictNodeBinding', 'autoReassignOnFailure', 'autoRestoreHomeNode', 'riskEscalationEnabled'];
     const numRanges = {
       defaultMaxConcurrency: [1, 10],
       defaultMaxAccounts: [1, 500],
@@ -156,6 +213,11 @@ class ClusterManager {
       leaseTimeoutMin: [5, 120],
       offlineFailoverHours: [0, 720],
       maxAccountSwitches: [1, 20],
+      perAccountMinGapSec: [0, 3600],
+      nodeCircuitWindowMin: [1, 60],
+      nodeCircuitRiskThreshold: [0, 20],
+      nodeCircuitCooldownMin: [1, 180],
+      rebindProtectMinutes: [0, 240],
       nurtureDelayMinSec: [1, 60],
       nurtureDelayMaxSec: [2, 120],
       inspectDelayMinSec: [1, 30],
@@ -350,6 +412,7 @@ class ClusterManager {
   }
 
   async listNodesEnriched() {
+    await this.#loadCircuits();
     const [nodes, counts] = await Promise.all([
       this.db.listClusterNodes(),
       this.db.countBoundAccountsByNode().catch(() => ({})),
@@ -359,12 +422,17 @@ class ClusterManager {
     return nodes.map((n) => {
       const ageSec = n.lastHeartbeatAt ? Math.max(0, Math.round((now - n.lastHeartbeatAt) / 1000)) : 9999;
       const online = n.lastHeartbeatAt > 0 && (now - n.lastHeartbeatAt) <= timeoutMs;
+      const circuitUntil = this.getNodeCircuitUntil(n.nodeId, now);
       return {
         ...n,
         isSelf: n.nodeId === this.nodeId,
         online,
         heartbeatAgeSec: ageSec,
-        displayStatus: !online ? 'offline' : (!n.enabled ? 'pending_enable' : (n.status === 'draining' ? 'draining' : 'online')),
+        circuitUntil,
+        circuitRemainingMin: circuitUntil > now ? Math.max(1, Math.ceil((circuitUntil - now) / 60_000)) : 0,
+        displayStatus: !online
+          ? 'offline'
+          : (!n.enabled ? 'pending_enable' : (circuitUntil > now ? 'circuit_open' : (n.status === 'draining' ? 'draining' : 'online'))),
         boundAccountCount: counts[n.nodeId] ?? n.boundAccountCount ?? 0,
       };
     });
