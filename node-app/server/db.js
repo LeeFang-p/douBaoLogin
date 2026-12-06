@@ -247,6 +247,7 @@ class Db {
       CREATE INDEX IF NOT EXISTS idx_dl_video_tasks_status ON dl_video_tasks(status);
       CREATE INDEX IF NOT EXISTS idx_dl_video_tasks_stage ON dl_video_tasks(stage);
       CREATE INDEX IF NOT EXISTS idx_dl_video_tasks_created ON dl_video_tasks(created_at);
+      CREATE INDEX IF NOT EXISTS idx_dl_video_tasks_stats_cover ON dl_video_tasks(status, stage, created_at);
       -- 视频生成配额台账：预留（reserved）→ 成功（success）/ 释放（released）。
       -- 同时存 day_key / week_key，使登录方式变更后旧记录仍能按新口径计入对应周期，
       -- 避免「换一种登录方式就多拿一份额度」的配额混用。
@@ -1193,6 +1194,7 @@ class Db {
       VALUES (@com, @phone, @sms_base, @sms_token, 'pending', @now, @now)
       RETURNING id
     `, { com: t.com, phone: t.phone, sms_base: t.smsBase, sms_token: t.smsToken, now });
+    this._videoStatsCache = null;
     return r.rows[0].id;
   }
 
@@ -1332,6 +1334,7 @@ class Db {
       created_at: t.createdAt || now,
       updated_at: now,
     });
+    this._videoStatsCache = null;
     return r.rows[0].id;
   }
 
@@ -1375,6 +1378,7 @@ class Db {
     const r = await this.#query(
       `UPDATE dl_video_tasks SET ${sets.join(', ')}, updated_at = @updated_at WHERE id = @id`, vals,
     );
+    if (r.rowCount > 0) this._videoStatsCache = null;
     return r.rowCount > 0;
   }
 
@@ -1405,18 +1409,21 @@ class Db {
       vals.q = `%${q}%`;
     }
     const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
-    const total = (await this.#query(`SELECT COUNT(*) AS n FROM dl_video_tasks ${clause}`, vals)).rows[0].n;
     // 列表只取摘要列：prompt / materials / logs / stage_history / error 属于「展开后才需要」的详情，
     // 不进列表响应，避免未展开时传输冗余字段（详情按需走 getVideoTask → GET /api/video-tasks/:id）。
     // 注意 q 筛选仍在 WHERE 里用 prompt ILIKE，列裁剪不影响搜索。
     const listColumns = 'id, task_key, title, status, stage, progress, submitter, account_id, '
       + 'model, params, estimated_seconds, actual_seconds, output_url, thumbnail_url, resolution, '
       + 'duration_seconds, retry_count, max_retries, started_at, finished_at, created_at, updated_at';
-    const { rows } = await this.#query(
-      `SELECT ${listColumns} FROM dl_video_tasks ${clause} ORDER BY created_at DESC, id DESC LIMIT @limit OFFSET @offset`,
-      { ...vals, limit: Number(limit) || 100, offset: Number(offset) || 0 },
-    );
-    return { total, tasks: rows.map((r) => rowToVideoTask(r, { summary: true })) };
+    const [countRes, listRes] = await Promise.all([
+      this.#query(`SELECT COUNT(*)::int AS n FROM dl_video_tasks ${clause}`, vals),
+      this.#query(
+        `SELECT ${listColumns} FROM dl_video_tasks ${clause} ORDER BY created_at DESC, id DESC LIMIT @limit OFFSET @offset`,
+        { ...vals, limit: Number(limit) || 100, offset: Number(offset) || 0 },
+      ),
+    ]);
+    const total = Number(countRes.rows[0]?.n || 0);
+    return { total, tasks: listRes.rows.map((r) => rowToVideoTask(r, { summary: true })) };
   }
 
   /** 轻量取提交人去选项，避免 meta 接口把整张任务表读进内存。 */
@@ -1440,6 +1447,7 @@ class Db {
   async deleteVideoTask(id) {
     await this.ready;
     const r = await this.#query('DELETE FROM dl_video_tasks WHERE id = $1', [Number(id)]);
+    if (r.rowCount > 0) this._videoStatsCache = null;
     return r.rowCount > 0;
   }
 
@@ -1463,31 +1471,60 @@ class Db {
   async clearVideoTasks() {
     await this.ready;
     const r = await this.#query('DELETE FROM dl_video_tasks');
+    this._videoStatsCache = null;
     return Number(r.rowCount) || 0;
   }
 
   async videoTaskStats() {
     await this.ready;
-    const [byStatus, byStage, byViewStatus, today, total] = await Promise.all([
-      this.#query('SELECT status, COUNT(*) AS n FROM dl_video_tasks GROUP BY status'),
-      this.#query('SELECT stage, COUNT(*) AS n FROM dl_video_tasks GROUP BY stage'),
-      this.#query(`SELECT (${VIEW_STATUS_CASE}) AS view_status, COUNT(*) AS n FROM dl_video_tasks GROUP BY view_status`),
-      this.#query('SELECT COUNT(*) AS n FROM dl_video_tasks WHERE created_at >= $1', [startOfToday()]),
-      this.#query('SELECT COUNT(*) AS n FROM dl_video_tasks'),
-    ]);
-    const view = Object.fromEntries(byViewStatus.rows.map((x) => [x.view_status, Number(x.n)]));
-    const byViewStatusCount = Object.fromEntries(VIEW_STATUS_KEYS.map((k) => [k, view[k] || 0]));
-    const totalCount = Number(total.rows[0].n);
-    return {
+    const now = Date.now();
+    const todayTs = startOfToday();
+    // 5 秒写失效短缓存（任何增删改立刻清缓存，自动刷新轮询零 DB 往返）
+    if (this._videoStatsCache && this._videoStatsCache.todayTs === todayTs && (now - this._videoStatsCache.at) < 5000) {
+      return this._videoStatsCache.data;
+    }
+    // 单条聚合 SQL + 复合覆盖索引 (status, stage, created_at)：
+    // 一次索引扫描替代原来的 5 次全表扫描与 5 次远程 PG 往返。
+    const { rows } = await this.#query(
+      `SELECT
+         status,
+         stage,
+         (${VIEW_STATUS_CASE}) AS view_status,
+         COUNT(*)::int AS n,
+         COUNT(*) FILTER (WHERE created_at >= $1)::int AS today_n
+       FROM dl_video_tasks
+       GROUP BY status, stage, (${VIEW_STATUS_CASE})`,
+      [todayTs],
+    );
+
+    const byStatus = {};
+    const byStage = {};
+    const byViewStatus = Object.fromEntries(VIEW_STATUS_KEYS.map((k) => [k, 0]));
+    let totalCount = 0;
+    let todayCount = 0;
+
+    for (const r of rows) {
+      const n = Number(r.n) || 0;
+      const tn = Number(r.today_n) || 0;
+      totalCount += n;
+      todayCount += tn;
+      if (r.status) byStatus[r.status] = (byStatus[r.status] || 0) + n;
+      if (r.stage) byStage[r.stage] = (byStage[r.stage] || 0) + n;
+      if (r.view_status && r.view_status in byViewStatus) {
+        byViewStatus[r.view_status] += n;
+      }
+    }
+
+    const data = {
       total: totalCount,
-      today: Number(today.rows[0].n),
-      // 对外六状态计数：前端统计卡只取 total / success / failed，进行中 = total - success - failed。
-      byViewStatus: byViewStatusCount,
-      inProgress: totalCount - (byViewStatusCount.success || 0) - (byViewStatusCount.failed || 0),
-      // 以下为兼容字段，保留给尚未迁移的调用方。
-      byStatus: Object.fromEntries(byStatus.rows.map((x) => [x.status, Number(x.n)])),
-      byStage: Object.fromEntries(byStage.rows.map((x) => [x.stage, Number(x.n)])),
+      today: todayCount,
+      byViewStatus,
+      inProgress: totalCount - (byViewStatus.success || 0) - (byViewStatus.failed || 0),
+      byStatus,
+      byStage,
     };
+    this._videoStatsCache = { at: now, todayTs, data };
+    return data;
   }
 
   // ---------- 视频生成配额台账 ----------
@@ -1536,6 +1573,7 @@ class Db {
       reason: String(row.reason || ''),
       at,
     });
+    this._videoStatsCache = null;
     return r.rows[0].id;
   }
 

@@ -506,16 +506,13 @@ export default function VideoTasksView() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
   const [stats, setStats] = useState({ total: 0, today: 0, byStatus: {}, byStage: {}, byViewStatus: {} });
-  const [quota, setQuota] = useState(null);
   const [stages, setStages] = useState([]);
-  const [submitters, setSubmitters] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [q, setQ] = useState('');
   const [debouncedQ, setDebouncedQ] = useState('');
   const [status, setStatus] = useState('all');
   const [stage, setStage] = useState('all');
-  const [submitter, setSubmitter] = useState('all');
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [busy, setBusy] = useState('');
   const [detailId, setDetailId] = useState(null);
@@ -531,13 +528,12 @@ export default function VideoTasksView() {
   const stageMeta = useMemo(() => new Map(stages.map((s) => [s.key, s])), [stages]);
 
   // 筛选已下沉到服务端，不再对已加载的窗口做二次过滤（否则翻页结果会错位）。
-  const filterActive = Boolean(debouncedQ) || status !== 'all' || stage !== 'all' || submitter !== 'all';
+  const filterActive = Boolean(debouncedQ) || status !== 'all' || stage !== 'all';
   const resetFilters = () => {
     setQ('');
     setDebouncedQ('');
     setStatus('all');
     setStage('all');
-    setSubmitter('all');
   };
 
   useEffect(() => {
@@ -556,11 +552,17 @@ export default function VideoTasksView() {
       // 直接当内部 status 列过滤会匹配不到 material/pending 这类派生状态。
       if (status !== 'all') params.set('viewStatus', status);
       if (stage !== 'all') params.set('stage', stage);
-      if (submitter !== 'all') params.set('submitter', submitter);
       return `/api/video-tasks?${params.toString()}`;
     },
-    [debouncedQ, status, stage, submitter],
+    [debouncedQ, status, stage],
   );
+
+  // 阶段元数据只在首次进入页面拉取一次，避免每次自动刷新重复查库
+  useEffect(() => {
+    api('/api/video-tasks/meta')
+      .then((meta) => { if (meta?.stages) setStages(meta.stages); })
+      .catch(() => {});
+  }, []);
 
   /** 加载当前页（筛选、翻页、手动刷新、操作后重载都走这里）。 */
   const load = useCallback(
@@ -569,19 +571,14 @@ export default function VideoTasksView() {
       if (!silent) setLoading(true);
       setError('');
       try {
-        const [list, meta, quotaInfo, statsInfo] = await Promise.all([
+        const [list, statsInfo] = await Promise.all([
           api(queryUrl(page, pageSize)),
-          api('/api/video-tasks/meta'),
-          api('/api/video-quota/status').catch(() => null), // 配额展示失败不影响任务列表
-          api('/api/video-tasks/stats').catch(() => null), // 统计走独立接口，失败时保留旧值
+          api('/api/video-tasks/stats').catch(() => null), // 统计走单条聚合 SQL + 短缓存
         ]);
         if (seq !== requestSeq.current) return;
-        setQuota(quotaInfo || null);
         setTasks(list.tasks || []);
         setTotal(Number(list.total) || 0);
         if (statsInfo) setStats(statsInfo);
-        setStages(meta.stages || []);
-        setSubmitters(meta.submitters || []);
       } catch (err) {
         if (seq === requestSeq.current) setError(err.message);
       } finally {
@@ -594,7 +591,7 @@ export default function VideoTasksView() {
   /** 筛选变化时回到第一页，避免停留在越界页。 */
   useEffect(() => {
     setPage(1);
-  }, [debouncedQ, status, stage, submitter]);
+  }, [debouncedQ, status, stage]);
 
   useEffect(() => {
     load();
@@ -721,7 +718,6 @@ export default function VideoTasksView() {
         method: 'POST',
         body: {
           title: values.title,
-          submitter: values.submitter,
           prompt: values.prompt,
           model: values.model,
           params: {
@@ -883,10 +879,12 @@ export default function VideoTasksView() {
             <span className="vt-cell-title" title={task.title}>
               {task.title}
             </span>
-            <span className="vt-cell-sub mono">
-              {task.submitter || '—'}
-              {task.retryCount ? ` · 重试 ${task.retryCount}` : ''}
-            </span>
+            {(task.model || task.retryCount > 0) && (
+              <span className="vt-cell-sub mono">
+                {task.model || ''}
+                {task.retryCount ? `${task.model ? ' · ' : ''}重试 ${task.retryCount}` : ''}
+              </span>
+            )}
           </div>
         </div>
       ),
@@ -1045,39 +1043,14 @@ export default function VideoTasksView() {
     <div className="view-enter" key="view-video-tasks">
       <StatsRow
         items={[
-          { value: totalCount, label: '任务总数' },
-          { value: inProgressCount, label: '进行中' },
+          { value: totalCount, label: '任务总数', tone: 'accent' },
+          { value: inProgressCount, label: '进行中', tone: inProgressCount > 0 ? 'busy' : '' },
           { value: pendingCount, label: '待调度', warn: pendingCount > 0 },
-          { value: successCount, label: '成功' },
-          { value: failedCount, label: '失败', warn: failedCount > 0 },
-          { value: stats.today || 0, label: '今日新增' },
+          { value: successCount, label: '成功', tone: 'ok' },
+          { value: failedCount, label: '失败', tone: failedCount > 0 ? 'bad' : '' },
+          { value: stats.today || 0, label: '今日新增', tone: 'info' },
         ]}
       />
-
-      {quota?.rules?.length ? (
-        <div className="vt-quota-bar" style={{ marginBottom: 12 }}>
-          <Space size={[8, 8]} wrap>
-            <Text type="secondary" className="small">Seedance 2.0 Fast 配额</Text>
-            {quota.rules.map((rule) => {
-              const g = (quota.summary || []).find((s) => s.quotaClass === rule.quotaClass);
-              const total = g?.limit ?? rule.limit;
-              const remain = g?.remaining ?? rule.limit;
-              const used = g?.used ?? 0;
-              const inFlight = g?.inFlight ?? 0;
-              return (
-                <Tooltip
-                  key={rule.quotaClass}
-                  title={`${rule.period === 'week' ? '每自然周（周一 0 点重置）' : '每自然日（每天 0 点重置）'}上限 ${total} 条；当前 ${g?.accounts || 0} 个账号，成功出片已扣 ${used} 条，渲染中 ${inFlight} 条（未出片不扣额度），${g?.paused || 0} 个已满额暂停调度`}
-                >
-                  <Tag color={(g?.paused || 0) > 0 ? 'orange' : 'blue'} style={{ margin: 0 }}>
-                    {rule.label}：剩余 {remain}/{total}
-                  </Tag>
-                </Tooltip>
-              );
-            })}
-          </Space>
-        </div>
-      ) : null}
 
       {error ? (
         <Alert
@@ -1120,7 +1093,7 @@ export default function VideoTasksView() {
           <Input.Search
             allowClear
             className="vt-search"
-            placeholder="搜索标题 / 任务ID / 提示词 / 提交人"
+            placeholder="搜索标题 / 任务ID / 提示词"
             value={q}
             onChange={(e) => setQ(e.target.value)}
           />
@@ -1131,12 +1104,6 @@ export default function VideoTasksView() {
               { label: '全部', value: 'all' },
               ...Object.entries(STATUS_META).map(([key, meta]) => ({ label: meta.text, value: key })),
             ]}
-          />
-          <Select
-            className="vt-filter"
-            value={submitter}
-            onChange={setSubmitter}
-            options={[{ label: '全部提交人', value: 'all' }, ...submitters.map((s) => ({ label: s, value: s }))]}
           />
           <span className="vt-count">
             {loading ? '加载中…' : `共 ${total} 个任务`}
@@ -1227,7 +1194,7 @@ export default function VideoTasksView() {
                 strokeColor={STAGE_TONE[detail.stage]}
               />
               <div className="vt-hero-meta mono">
-                提交人 {detail.submitter} · 创建 {fmtFull(detail.createdAt)} · 耗时{' '}
+                创建 {fmtFull(detail.createdAt)} · 耗时{' '}
                 {fmtDuration(detail.actualSeconds || detail.elapsedSeconds)}
               </div>
             </div>
@@ -1443,7 +1410,6 @@ export default function VideoTasksView() {
           form={form}
           layout="vertical"
           initialValues={{
-            submitter: '王倩',
             model: 'seedance_v2.0',
             ratio: '16:9',
             duration: 15,
@@ -1455,21 +1421,16 @@ export default function VideoTasksView() {
           <Form.Item name="title" label="任务标题" rules={[{ required: true, message: '请填写任务标题' }]}>
             <Input placeholder="例如：橘猫窗台伸懒腰 · 15s 电影感" maxLength={120} showCount />
           </Form.Item>
-          <Space size={12} style={{ display: 'flex' }}>
-            <Form.Item name="submitter" label="提交人" style={{ flex: 1 }}>
-              <Input placeholder="谁提的需求" />
-            </Form.Item>
-            <Form.Item name="model" label="模型" style={{ flex: 1 }}>
-              <Select
-                options={[
-                  { label: 'Seedance 2.0 Mini', value: 'seedance_v2.0_mini' },
-                  { label: 'Seedance 2.0 Fast', value: 'seedance_v2.0' },
-                  { label: 'Seedance 2.0', value: 'seedance_v2.0_std' },
-                  { label: 'Seedance 2.5', value: 'seedance_v2.5' },
-                ]}
-              />
-            </Form.Item>
-          </Space>
+          <Form.Item name="model" label="模型">
+            <Select
+              options={[
+                { label: 'Seedance 2.0 Mini', value: 'seedance_v2.0_mini' },
+                { label: 'Seedance 2.0 Fast', value: 'seedance_v2.0' },
+                { label: 'Seedance 2.0', value: 'seedance_v2.0_std' },
+                { label: 'Seedance 2.5', value: 'seedance_v2.5' },
+              ]}
+            />
+          </Form.Item>
           <Form.Item name="prompt" label="输入提示词" rules={[{ required: true, message: '请填写提示词' }]}>
             <Input.TextArea rows={3} placeholder="描述画面、运镜、光线、时长要求；三素材任务请写明各自作用" />
           </Form.Item>

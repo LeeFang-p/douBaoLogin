@@ -60,12 +60,24 @@ export function StatsRow({ items }) {
               value={item.value ?? 0}
               title={item.label}
               valueStyle={{
-                fontSize: 24,
+                fontSize: 28,
                 fontWeight: 700,
-                letterSpacing: '-.5px',
+                letterSpacing: '-0.6px',
                 fontVariantNumeric: 'tabular-nums',
                 lineHeight: 1.15,
-                color: item.warn ? 'var(--warn)' : item.tone === 'ok' ? 'var(--ok)' : item.tone === 'bad' ? 'var(--bad)' : 'var(--ink)',
+                color: item.warn
+                  ? '#d97706'
+                  : item.tone === 'ok'
+                    ? '#16a34a'
+                    : item.tone === 'bad'
+                      ? '#dc2626'
+                      : item.tone === 'busy'
+                        ? '#2563eb'
+                        : item.tone === 'info'
+                          ? '#7c3aed'
+                          : item.tone === 'accent'
+                            ? '#4f46e5'
+                            : 'var(--ink)',
               }}
             />
           </div>
