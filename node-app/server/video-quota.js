@@ -265,6 +265,16 @@ class VideoQuotaService {
       const used = key ? (usageMap[key] || 0) : 0;
       const occupied = key ? (activeMap[key] || 0) : 0;
       const status = this.#buildStatus(acc, now, cls, keys, used, Math.max(0, occupied - used));
+      // 已开通付费会员的账号（不含免费体验套餐）专供 Seedance 2.5，不参与 2.0 Fast 调度与额度统计
+      const prof = this.inspector && rawAcc && rawAcc.id ? this.inspector.getProfile(rawAcc.id) : null;
+      if (prof && prof.canSeedance25) {
+        status.dedicatedTo25 = true;
+        status.paused = true;
+        status.remaining = 0;
+        status.quotaLabel = `${prof.tierName || '付费会员'}（专供 2.5）`;
+      } else {
+        status.dedicatedTo25 = false;
+      }
       const block = key ? blocks[key] : null;
       // 封锁时间一律以库里的 blockedUntil 为准，读取时不再截断。
       // 历史实现把「额度类封锁」强制收敛到次日 0 点（当时是为了兜住被误解析的

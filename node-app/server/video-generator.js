@@ -306,15 +306,26 @@ class VideoGenerator {
     // 最多等 180s 再判失败
     const all = await this.#waitAccounts(180000);
     let candidates = this.#filterCandidates(task, all, options);
-    // Seedance 2.5 专属会员路由：只调度已开通豆包付费会员（canSeedance25=true）的账号
+    // 账号分层隔离（严格口径，免费体验套餐不计入付费会员）：
+    //   1) Seedance 2.5：仅调度已开通付费会员（canSeedance25=true）的账号
+    //   2) Seedance 2.0 Fast / 非 2.5 模型：排除已开通付费会员的账号，专供 2.5 不浪费
     const is25 = /2\.?5|v2\.?5/i.test(String(task.model || ''));
-    if (is25 && !options.forceAccountId && this.inspector) {
-      const vipCandidates = candidates.filter((a) => Boolean(this.inspector.getProfile(a.id)?.canSeedance25));
-      if (!vipCandidates.length) {
-        await this.#defer(store, id, '没有已开通豆包会员的账号可用于 Seedance 2.5（请先在账号台账检测会员/特惠并开通会员）');
-        return;
+    if (!options.forceAccountId && this.inspector) {
+      if (is25) {
+        const vipCandidates = candidates.filter((a) => Boolean(this.inspector.getProfile(a.id)?.canSeedance25));
+        if (!vipCandidates.length) {
+          await this.#defer(store, id, '没有已开通豆包付费会员的账号可用于 Seedance 2.5（请先在账号台账检测会员/特惠并开通会员）');
+          return;
+        }
+        candidates = vipCandidates;
+      } else {
+        const nonVipCandidates = candidates.filter((a) => !this.inspector.getProfile(a.id)?.canSeedance25);
+        if (!nonVipCandidates.length && candidates.length > 0) {
+          await this.#defer(store, id, '当前账号均为付费会员号（专供 Seedance 2.5），没有可用于 2.0 Fast 的普通免费账号');
+          return;
+        }
+        candidates = nonVipCandidates;
       }
-      candidates = vipCandidates;
     }
     if (!candidates.length) {
       if (options.forceAccountId) {
