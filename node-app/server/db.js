@@ -1477,13 +1477,19 @@ class Db {
       return this._videoListCache.data;
     }
     const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
-    const listColumns = 'id, task_key, title, status, stage, progress, submitter, account_id, '
-      + 'assigned_node_id, assigned_at, lease_until, tried_accounts, '
-      + 'model, params, estimated_seconds, actual_seconds, output_url, thumbnail_url, resolution, '
-      + 'duration_seconds, retry_count, max_retries, started_at, finished_at, created_at, updated_at, '
+    const listColumns = 't.id, t.task_key, t.title, t.status, t.stage, t.progress, t.submitter, t.account_id, '
+      + 't.assigned_node_id, t.assigned_at, t.lease_until, t.tried_accounts, '
+      + 't.model, t.params, t.estimated_seconds, t.actual_seconds, t.output_url, t.thumbnail_url, t.resolution, '
+      + 't.duration_seconds, t.retry_count, t.max_retries, t.started_at, t.finished_at, t.created_at, t.updated_at, '
+      + "COALESCE(a.name, '') AS join_account_name, COALESCE(NULLIF(a.phone, ''), a.mobile, '') AS join_account_phone, "
+      + '(a.acc_id IS NOT NULL) AS join_account_found, '
       + 'COUNT(*) OVER()::int AS __total';
     const listRes = await this.#query(
-      `SELECT ${listColumns} FROM dl_video_tasks ${clause} ORDER BY created_at DESC, id DESC LIMIT @limit OFFSET @offset`,
+      `SELECT ${listColumns}
+       FROM dl_video_tasks t
+       LEFT JOIN dl_doubao_accounts a ON a.acc_id = t.account_id
+       ${clause.replace(/\b(status|stage|submitter|title|task_key|prompt)\b/g, 't.$1')}
+       ORDER BY t.created_at DESC, t.id DESC LIMIT @limit OFFSET @offset`,
       { ...vals, limit: lim, offset: off },
     );
     const total = listRes.rows.length > 0 ? Number(listRes.rows[0].__total || 0) : 0;
@@ -2200,6 +2206,9 @@ function rowToVideoTask(row, { summary = false } = {}) {
     progress: row.progress,
     submitter: row.submitter,
     accountId: row.account_id,
+    accountName: row.join_account_name || '',
+    accountPhone: row.join_account_phone || '',
+    accountFound: Boolean(row.join_account_found),
     assignedNodeId: row.assigned_node_id || '',
     assignedAt: Number(row.assigned_at || 0),
     leaseUntil: Number(row.lease_until || 0),

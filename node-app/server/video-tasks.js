@@ -439,8 +439,13 @@ class VideoTaskStore {
     });
     // 分页接口只负责当前页数据 + 分页游标；汇总统计走独立 GET /api/video-tasks/stats，
     // 避免每次翻页都重复跑一遍全量 GROUP BY 聚合（职责单一、互不依赖）。
-    const decorated = tasks.map((t) => this.#decorate(t));
-    await this.#attachAccounts(decorated);
+    const decorated = tasks.map((t) => {
+      const d = this.#decorate(t);
+      const snap = (d.params && d.params.extra && d.params.extra.account) || null;
+      if (!d.accountName && snap?.name) d.accountName = String(snap.name);
+      if (!d.accountPhone && snap?.phone) d.accountPhone = String(snap.phone);
+      return d;
+    });
     return {
       total,
       tasks: decorated,
