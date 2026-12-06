@@ -1,56 +1,72 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
-import { App as AntApp, ConfigProvider } from 'antd';
+import { App as AntApp, ConfigProvider, theme } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import App from './App.jsx';
 import './styles.css';
 
-/* 设计令牌对齐 catcup/website 控制台：主色 #555dce 靛蓝家族，Modern tool 风格 */
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 10_000,
+      refetchOnWindowFocus: false,
+      retry: 1,
+    },
+  },
+});
+
+/* 统一高密度运维控制台视觉体系：AntD 5 compactAlgorithm + Indigo/Slate 设计令牌 */
 ReactDOM.createRoot(document.getElementById('root')).render(
   <React.StrictMode>
-    <ConfigProvider
-      locale={zhCN}
-      theme={{
-        token: {
-          colorPrimary: '#555dce',
-          colorInfo: '#555dce',
-          colorSuccess: '#43a56c',
-          colorWarning: '#e0a458',
-          colorError: '#d7382f',
-          colorLink: '#555dce',
-          colorTextBase: '#1e2233',
-          colorBgLayout: '#f4f5f9',
-          borderRadius: 7,
-          fontSize: 13,
-          fontFamily:
-            'Inter, "Microsoft YaHei UI", "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif',
-        },
-        components: {
-          Table: {
-            headerBg: '#f8f9fd',
-            headerColor: '#5a6274',
-            headerSplitColor: 'transparent',
-            rowHoverBg: '#fafbff',
-            cellPaddingBlockSM: 6,
-            cellPaddingInlineSM: 10,
+    <QueryClientProvider client={queryClient}>
+      <ConfigProvider
+        locale={zhCN}
+        theme={{
+          algorithm: theme.compactAlgorithm,
+          token: {
+            colorPrimary: '#4f46e5',
+            colorInfo: '#4f46e5',
+            colorSuccess: '#16a34a',
+            colorWarning: '#d97706',
+            colorError: '#dc2626',
+            colorLink: '#4f46e5',
+            colorTextBase: '#0f172a',
+            colorBgLayout: '#f5f7fb',
+            borderRadius: 8,
+            fontSize: 13,
+            fontFamily:
+              'Inter, "Microsoft YaHei UI", "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif',
           },
-          Menu: {
-            itemBg: 'transparent',
-            groupTitleFontSize: 11,
-            itemMarginInline: 10,
-            itemBorderRadius: 8,
+          components: {
+            Table: {
+              headerBg: '#f8fafc',
+              headerColor: '#475569',
+              headerSplitColor: 'transparent',
+              rowHoverBg: '#f8faff',
+              cellPaddingBlockSM: 5,
+              cellPaddingInlineSM: 8,
+            },
+            Menu: {
+              itemBg: 'transparent',
+              subMenuItemBg: 'rgba(255,255,255,0.03)',
+              groupTitleFontSize: 11,
+              itemMarginInline: 8,
+              itemBorderRadius: 8,
+              itemHeight: 36,
+            },
+            Card: { paddingLG: 14 },
+            Button: { fontWeight: 500, primaryShadow: 'none', defaultShadow: 'none' },
+            Collapse: { headerPadding: '4px 0' },
+            Descriptions: { padding: 8 },
+            Statistic: { contentFontSize: 22 },
           },
-          Card: { paddingLG: 16 },
-          Button: { fontWeight: 500, primaryShadow: 'none', defaultShadow: 'none' },
-          Collapse: { headerPadding: '4px 0' },
-          Descriptions: { padding: 10 },
-          Statistic: { contentFontSize: 22 },
-        },
-      }}
-    >
-      <AntApp>
-        <App />
-      </AntApp>
-    </ConfigProvider>
+        }}
+      >
+        <AntApp>
+          <App />
+        </AntApp>
+      </ConfigProvider>
+    </QueryClientProvider>
   </React.StrictMode>,
 );

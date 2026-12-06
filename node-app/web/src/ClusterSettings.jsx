@@ -22,7 +22,7 @@ import {
 } from '@ant-design/icons';
 import { SectionHeader } from './ui.jsx';
 
-export default function ClusterSettings() {
+export default function ClusterSettings({ mode = 'all' }) {
   const { message } = AntApp.useApp();
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -32,11 +32,16 @@ export default function ClusterSettings() {
   const load = async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/cluster/overview');
-      const data = await res.json();
-      if (!data.ok) throw new Error(data.error || '加载失败');
-      setOverview(data);
-      if (data.config) form.setFieldsValue(data.config);
+      const [nodesData, cfgData] = await Promise.all([
+        mode === 'config' ? Promise.resolve(null) : fetch('/api/cluster/nodes').then((r) => r.json()),
+        mode === 'nodes' ? Promise.resolve(null) : fetch('/api/cluster/config').then((r) => r.json()),
+      ]);
+      setOverview((prev) => ({
+        ...(prev || {}),
+        ...(nodesData || {}),
+        config: cfgData?.config || prev?.config,
+      }));
+      if (cfgData?.config) form.setFieldsValue(cfgData.config);
     } catch (e) {
       message.error(`加载集群信息失败：${e.message}`);
     } finally {
@@ -258,8 +263,8 @@ export default function ClusterSettings() {
   ];
 
   return (
-    <div className="view-enter" key="view-settings-cluster">
-      {pendingCount > 0 && (
+    <div className="view-enter" key={`view-settings-cluster-${mode}`}>
+      {mode !== 'config' && pendingCount > 0 && (
         <Alert
           showIcon
           type="warning"
@@ -268,6 +273,7 @@ export default function ClusterSettings() {
         />
       )}
 
+      {mode !== 'config' && (
       <section className="card" style={{ marginBottom: 16 }}>
         <SectionHeader
           icon={<ClusterOutlined />}
@@ -289,7 +295,9 @@ export default function ClusterSettings() {
           scroll={{ x: 960 }}
         />
       </section>
+      )}
 
+      {mode !== 'nodes' && (
       <section className="card">
         <SectionHeader
           icon={<SettingOutlined />}
@@ -362,6 +370,7 @@ export default function ClusterSettings() {
           </Button>
         </Form>
       </section>
+      )}
     </div>
   );
 }

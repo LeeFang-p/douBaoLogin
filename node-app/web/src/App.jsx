@@ -1,6 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import VideoTasksView from './VideoTasks.jsx';
 import ClusterSettings from './ClusterSettings.jsx';
+import DashboardPage from './pages/DashboardPage.jsx';
+import AccountsPage from './pages/AccountsPage.jsx';
+import SubscriptionsPage from './pages/SubscriptionsPage.jsx';
+import NurturePage from './pages/NurturePage.jsx';
+import ClusterCommandsPage from './pages/ClusterCommandsPage.jsx';
 import { StatsRow, SectionHeader, MetricGrid, EmptyHint } from './ui.jsx';
 import {
   Alert,
@@ -32,9 +37,13 @@ import {
 import {
   CheckCircleFilled,
   ClockCircleOutlined,
+  ClusterOutlined,
   CopyOutlined,
+  CrownOutlined,
+  DashboardOutlined,
   DeleteOutlined,
   DownloadOutlined,
+  HeartOutlined,
   KeyOutlined,
   LinkOutlined,
   LoginOutlined,
@@ -124,12 +133,17 @@ function methodText(method) {
 
 /** 顶部纯色导航栏：视图标题映射 */
 const VIEW_TITLE = {
-  login: '登录会话',
+  dashboard: '总览看板',
   'video-tasks': '视频任务',
-  accounts: '账号列表',
+  accounts: '账号台账',
+  subscriptions: '会员与特惠',
+  nurture: '养号与风控',
+  login: '账号入池',
+  'cluster-nodes': '节点管理',
+  'cluster-commands': '跨机指令',
+  'settings-cluster': '集群与调度',
+  settings: '视频管线',
   proxy: '代理设置',
-  settings: '视频管线设置',
-  'settings-cluster': '集群与调度设置',
 };
 
 /* ---------------- 批量接码：阶段定义与子组件 ---------------- */
@@ -320,7 +334,11 @@ export default function App() {
     const hash = window.location.hash.replace('#', '');
     // 旧书签 #records 已并入账号台账，直接落到 accounts
     if (hash === 'records') return 'accounts';
-    return ['login', 'batch', 'video-tasks', 'accounts', 'proxy', 'settings', 'settings-cluster'].includes(hash) ? hash : 'login';
+    return [
+      'dashboard', 'video-tasks', 'accounts', 'subscriptions', 'nurture',
+      'login', 'batch', 'cluster-nodes', 'cluster-commands',
+      'settings-cluster', 'settings', 'proxy',
+    ].includes(hash) ? hash : 'dashboard';
   });
 
   useEffect(() => {
@@ -1888,32 +1906,45 @@ export default function App() {
           mode="inline"
           selectedKeys={[view]}
           onClick={({ key }) => setView(key)}
+          defaultOpenKeys={['group-dispatch', 'group-pool', 'group-cluster', 'group-settings']}
           items={[
             {
-              type: 'group',
-              label: '登录',
+              key: 'group-dispatch',
+              icon: <DashboardOutlined />,
+              label: <span className="mi">调度中心</span>,
               children: [
-                { key: 'login', icon: <LoginOutlined />, label: <span className="mi">登录会话</span> },
-                // 批量接码入口已下线（飞书链路），需要时恢复此行：
-                // { key: 'batch', icon: <ThunderboltOutlined />, label: <span className="mi">批量接码</span> },
+                { key: 'dashboard', label: '总览看板' },
+                { key: 'video-tasks', label: '视频任务' },
               ],
             },
             {
-              type: 'group',
-              label: '管理',
+              key: 'group-pool',
+              icon: <TeamOutlined />,
+              label: <span className="mi">号池管理</span>,
               children: [
-                { key: 'video-tasks', icon: <VideoCameraOutlined />, label: <span className="mi">视频任务</span> },
-                { key: 'accounts', icon: <TeamOutlined />, label: <span className="mi">账号列表</span> },
-                { key: 'proxy', icon: <ApiOutlined />, label: <span className="mi">代理设置</span> },
-                {
-                  key: 'settings-group',
-                  icon: <SettingOutlined />,
-                  label: <span className="mi">系统设置</span>,
-                  children: [
-                    { key: 'settings', label: '视频管线设置' },
-                    { key: 'settings-cluster', label: '集群与调度设置' },
-                  ],
-                },
+                { key: 'accounts', label: '账号台账' },
+                { key: 'subscriptions', label: '会员与特惠' },
+                { key: 'nurture', label: '养号与风控' },
+                { key: 'login', label: '账号入池' },
+              ],
+            },
+            {
+              key: 'group-cluster',
+              icon: <ClusterOutlined />,
+              label: <span className="mi">集群节点</span>,
+              children: [
+                { key: 'cluster-nodes', label: '节点管理' },
+                { key: 'cluster-commands', label: '跨机指令' },
+              ],
+            },
+            {
+              key: 'group-settings',
+              icon: <SettingOutlined />,
+              label: <span className="mi">系统设置</span>,
+              children: [
+                { key: 'settings-cluster', label: '集群与调度' },
+                { key: 'settings', label: '视频管线' },
+                { key: 'proxy', label: '代理设置' },
               ],
             },
           ]}
@@ -2827,8 +2858,20 @@ export default function App() {
                 )}
               </section>
             </div>
+          ) : view === 'dashboard' ? (
+            <DashboardPage onNavigate={setView} />
+          ) : view === 'subscriptions' ? (
+            <SubscriptionsPage />
+          ) : view === 'nurture' ? (
+            <NurturePage />
+          ) : view === 'cluster-nodes' ? (
+            <ClusterSettings mode="nodes" />
+          ) : view === 'cluster-commands' ? (
+            <ClusterCommandsPage />
           ) : view === 'settings-cluster' ? (
-            <ClusterSettings />
+            <ClusterSettings mode="config" />
+          ) : view === 'accounts' ? (
+            <AccountsPage onOpenImport={() => setCkImportOpen(true)} />
           ) : view === 'settings' ? (
             <div className="view-enter" key="view-settings">
               <section className="card span-2">

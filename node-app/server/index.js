@@ -7,6 +7,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
+const zlib = require('node:zlib');
 const express = require('express');
 const cors = require('cors');
 
@@ -82,6 +83,25 @@ if (fs.existsSync(KEEPALIVE_PAUSE_FLAG)) {
 app.disable('x-powered-by');
 app.use(cors());
 app.use(express.json({ limit: '64kb' }));
+// 轻量内置 Gzip 压缩：对 >1KB 的 JSON 响应自动压缩，降低带宽占用
+app.use((req, res, next) => {
+  const ae = String(req.headers['accept-encoding'] || '');
+  if (!ae.includes('gzip')) return next();
+  const origJson = res.json.bind(res);
+  res.json = (body) => {
+    const raw = Buffer.from(JSON.stringify(body));
+    if (raw.length < 1024) return origJson(body);
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Vary', 'Accept-Encoding');
+    zlib.gzip(raw, (err, gz) => {
+      if (err) return origJson(body);
+      res.end(gz);
+    });
+    return res;
+  };
+  next();
+});
 
 const asyncRoute = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
@@ -1893,6 +1913,247 @@ app.post('/api/accounts/:id/inspect', asyncRoute(async (req, res) => {
 }));
 
 // ---------------- 集群节点管理与动态调度配置 API ----------------
+app.get('/api/cluster/nodes', asyncRoute(async (_req, res) => {
+  const nodes = await clusterManager.listNodesEnriched();
+  res.json({
+    ok: true,
+    selfNodeId: clusterManager.nodeId,
+    isLeader: clusterManager.isLeader,
+    nodes,
+  });
+}));
+
+app.get('/api/cluster/config', asyncRoute(async (_req, res) => {
+  res.json({ ok: true, config: clusterManager.config });
+}));
+
+app.get('/api/cluster/commands', asyncRoute(async (req, res) => {
+  const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 30));
+  const r = await db.pool.query(
+    'SELECT id, target_node_id, account_id, action, status, error, created_at, finished_at FROM dl_node_commands ORDER BY id DESC LIMIT $1',
+    [limit],
+  );
+  res.json({
+    ok: true,
+    commands: r.rows.map((x) => ({
+      id: x.id,
+      targetNodeId: x.target_node_id,
+      accountId: x.account_id,
+      action: x.action,
+      status: x.status,
+      error: x.error || '',
+      createdAt: Number(x.created_at || 0),
+      finishedAt: Number(x.finished_at || 0),
+    })),
+  });
+}));
+
+// ---------------- 单一职责精简接口（字段白名单，杜绝冗余带宽） ----------------
+app.get('/api/system/services', asyncRoute(async (_req, res) => {
+  const net = require('node:net');
+  const hbPath = path.join(PROJECT_ROOT, 'doubao_output', '.gen', 'exec-pool-heartbeat.json');
+  let execPool = { ok: false, ageMs: -1, runningCount: 0, deadCount: 0 };
+  try {
+    const hb = JSON.parse(fs.readFileSync(hbPath, 'utf8'));
+    const ageMs = Date.now() - Number(hb.at || 0);
+    execPool = {
+      ok: ageMs < 20_000 && hb.selfTest?.ok !== false,
+      ageMs,
+      runningCount: Number(hb.runningCount || 0),
+      pendingCount: Number(hb.pendingCount || 0),
+      deadCount: Number(hb.deadCount || 0),
+    };
+  } catch { /* ignore */ }
+  const signServer = await new Promise((resolve) => {
+    const t0 = Date.now();
+    const sock = net.createConnection({ host: '127.0.0.1', port: 3009 });
+    let doneFlag = false;
+    const finish = (ok, error = '') => {
+      if (doneFlag) return;
+      doneFlag = true;
+      sock.destroy();
+      resolve({ ok, port: 3009, latencyMs: Date.now() - t0, error });
+    };
+    sock.setTimeout(1500);
+    sock.once('connect', () => finish(true));
+    sock.once('timeout', () => finish(false, 'timeout'));
+    sock.once('error', (e) => finish(false, e.code || e.message));
+  });
+  res.json({
+    ok: true,
+    healthy: execPool.ok && signServer.ok,
+    server: { ok: true, pid: process.pid, uptimeSec: Math.round(process.uptime()) },
+    execPool,
+    signServer,
+  });
+}));
+
+app.get('/api/system/alerts', asyncRoute(async (_req, res) => {
+  const accounts = accountStore.accounts || [];
+  const discounts = accountInspector.getDiscountAccounts(accounts);
+  const expiringVips = accountInspector.getExpiringVipAccounts(accounts, 3);
+  const hbPath = path.join(PROJECT_ROOT, 'doubao_output', '.gen', 'exec-pool-heartbeat.json');
+  let deadCount = 0;
+  let execOk = false;
+  try {
+    const hb = JSON.parse(fs.readFileSync(hbPath, 'utf8'));
+    deadCount = Number(hb.deadCount || 0);
+    execOk = (Date.now() - Number(hb.at || 0)) < 20_000 && hb.selfTest?.ok !== false;
+  } catch { /* ignore */ }
+  const alerts = [];
+  if (!execOk) alerts.push({ level: 'error', code: 'exec_pool_down', message: '视频执行池心跳异常，请检查 DoubaoPoolKeeper' });
+  if (discounts.length > 0) {
+    alerts.push({ level: 'promo', code: 'discounts_found', message: `发现 ${discounts.length} 个特惠降价账号（最低 ¥${discounts[0].lowestPriceYuan}）` });
+  }
+  if (expiringVips.length > 0) {
+    alerts.push({ level: 'warn', code: 'vip_expiring', message: `有 ${expiringVips.length} 个付费会员将在 3 天内到期` });
+  }
+  res.json({ ok: true, alerts, deadCount, discountCount: discounts.length, expiringVipCount: expiringVips.length });
+}));
+
+app.get('/api/accounts/list', asyncRoute(async (req, res) => {
+  const now = Date.now();
+  const page = Math.max(1, Number(req.query.page) || 1);
+  const pageSize = Math.min(50, Math.max(5, Number(req.query.pageSize) || 20));
+  const kw = String(req.query.q || '').trim().toLowerCase();
+  const kind = String(req.query.kind || '').trim(); // doubao | lark | vip | discount
+  const session = String(req.query.session || '').trim(); // valid | invalid
+  const nodeId = String(req.query.nodeId || '').trim();
+
+  const all = accountStore.accounts || [];
+  const [quotaList, blocks] = await Promise.all([
+    videoQuota.describeMany(all, now).catch(() => []),
+    videoQuota.doubaoBlocks(now).catch(() => ({})),
+  ]);
+  const quotaById = new Map(quotaList.map((q) => [String(q.accountId), q]));
+  const today = new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10);
+
+  let items = all.map((acc) => {
+    const prof = accountInspector.getProfile(acc.id);
+    const nst = accountNurture.getAccountState(acc.id);
+    const guard = parseSidGuard(acc.cookies?.sid_guard);
+    const remMs = guard ? guard.expiresAt - now : null;
+    const remDays = remMs === null ? null : Math.max(0, Math.round((remMs / 86_400_000) * 10) / 10);
+    const sessionValid = remMs === null ? !acc.invalid : (remMs > 0 && !acc.invalid);
+    const q = quotaById.get(String(acc.accId || acc.userId || acc.id)) || null;
+    const blk = blocks[String(acc.accId || acc.userId || acc.id)] || null;
+    const h = healthTracker.compute({ acc, nurtureState: nst, doubaoBlock: blk, sessionRemainingDays: remDays });
+    const accountKind = (prof && (prof.accountKind === 'doubao' || prof.accountKind === 'lark')) ? prof.accountKind : 'doubao';
+    return {
+      id: acc.id,
+      name: acc.name || '未命名',
+      phone: acc.phone || '',
+      doubaoMobile: prof?.doubaoMobile || '',
+      accountKind,
+      pool: prof?.pool || 'seedance_2.0_fast',
+      boundNodeId: acc.boundNodeId || '',
+      boundNodeName: acc.boundNodeName || '',
+      sessionValid,
+      sessionRemainingDays: remDays,
+      quotaUsed: q ? q.used : 0,
+      quotaLimit: q ? q.limit : 2,
+      quotaRemaining: q ? q.remaining : 2,
+      dedicatedTo25: Boolean(q?.dedicatedTo25 || prof?.canSeedance25),
+      isVip: Boolean(prof?.isVip),
+      tierName: prof?.tierName || '免费体验',
+      expiresAtText: prof?.expiresAtText || '',
+      vipRemainingText: prof?.vipRemainingText || '',
+      vipExpiringSoon: Boolean(prof?.vipExpiringSoon),
+      hasDiscount: Boolean(prof?.hasDiscount),
+      lowestPriceYuan: prof?.lowestPriceYuan || 68,
+      stdMonthlyYuan: prof?.stdMonthlyYuan || 68,
+      healthScore: h.score,
+      healthLevel: h.level,
+      healthLabel: h.label,
+      coolingUntil: h.coolingUntil || 0,
+      watermarkStatus: acc.watermarkStatus || '',
+      nurtureTodayCount: nst && nst.dayKey === today ? Number(nst.dayCount || 0) : 0,
+      lastNurtureAt: nst?.lastNurtureAt || 0,
+      loginMethod: acc.loginMethod || '',
+    };
+  });
+
+  if (kw) {
+    items = items.filter((x) =>
+      x.name.toLowerCase().includes(kw) || x.phone.includes(kw) || x.id.toLowerCase().includes(kw) || x.boundNodeName.toLowerCase().includes(kw),
+    );
+  }
+  if (kind === 'doubao') items = items.filter((x) => x.accountKind === 'doubao');
+  else if (kind === 'lark') items = items.filter((x) => x.accountKind === 'lark');
+  else if (kind === 'vip') items = items.filter((x) => x.isVip);
+  else if (kind === 'discount') items = items.filter((x) => x.hasDiscount);
+  if (session === 'valid') items = items.filter((x) => x.sessionValid);
+  else if (session === 'invalid') items = items.filter((x) => !x.sessionValid);
+  if (nodeId) items = items.filter((x) => x.boundNodeId === nodeId);
+
+  const total = items.length;
+  const start = (page - 1) * pageSize;
+  res.json({
+    ok: true,
+    total,
+    page,
+    pageSize,
+    summary: {
+      total: all.length,
+      valid: all.filter((a) => !a.invalid).length,
+      vip: all.filter((a) => accountInspector.getProfile(a.id)?.isVip).length,
+      discount: all.filter((a) => accountInspector.getProfile(a.id)?.hasDiscount).length,
+    },
+    items: items.slice(start, start + pageSize),
+  });
+}));
+
+app.get('/api/accounts/:id/nurture', asyncRoute(async (req, res) => {
+  const id = String(req.params.id || '').trim();
+  const acc = (accountStore.accounts || []).find((a) => String(a.id) === id);
+  if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
+  const now = Date.now();
+  const nst = accountNurture.getAccountState(acc.id);
+  const blocks = await videoQuota.doubaoBlocks(now).catch(() => ({}));
+  const blk = blocks[String(acc.accId || acc.userId || acc.id)] || null;
+  const health = healthTracker.compute({ acc, nurtureState: nst, doubaoBlock: blk });
+  res.json({
+    ok: true,
+    id: acc.id,
+    name: acc.name || acc.id,
+    boundNodeName: acc.boundNodeName || acc.boundNodeId || '',
+    health,
+    recentLogs: Array.isArray(nst?.recentLogs) ? nst.recentLogs : [],
+  });
+}));
+
+app.get('/api/accounts/subscriptions', asyncRoute(async (req, res) => {
+  const filter = String(req.query.filter || 'all'); // all | vip | discount | expiring
+  const all = (accountStore.accounts || []).filter((a) => a && !a.invalid);
+  let items = all.map((acc) => {
+    const p = accountInspector.getProfile(acc.id);
+    return {
+      id: acc.id,
+      name: acc.name || '未命名',
+      phone: acc.phone || '',
+      doubaoMobile: p?.doubaoMobile || '',
+      accountKind: p?.accountKind || 'doubao',
+      boundNodeName: acc.boundNodeName || '',
+      pool: p?.pool || 'seedance_2.0_fast',
+      isVip: Boolean(p?.isVip),
+      tierName: p?.tierName || '免费体验',
+      expiresAtText: p?.expiresAtText || '',
+      vipRemainingText: p?.vipRemainingText || '',
+      vipDaysLeft: p?.vipDaysLeft ?? null,
+      vipExpiringSoon: Boolean(p?.vipExpiringSoon),
+      hasDiscount: Boolean(p?.hasDiscount),
+      lowestPriceYuan: p?.lowestPriceYuan || 68,
+      stdMonthlyYuan: p?.stdMonthlyYuan || 68,
+      discountLabel: p?.discountLabel || '原价 ¥68',
+      checkedAt: p?.checkedAt || 0,
+    };
+  });
+  if (filter === 'vip') items = items.filter((x) => x.isVip);
+  else if (filter === 'discount') items = items.filter((x) => x.hasDiscount);
+  else if (filter === 'expiring') items = items.filter((x) => x.vipExpiringSoon);
+  res.json({ ok: true, total: items.length, items });
+}));
+
 app.get('/api/cluster/overview', asyncRoute(async (_req, res) => {
   const nodes = await clusterManager.listNodesEnriched();
   res.json({

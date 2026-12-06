@@ -1,0 +1,352 @@
+import React, { useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  App as AntApp,
+  Button,
+  Drawer,
+  Input,
+  Select,
+  Space,
+  Table,
+  Tag,
+  Tooltip,
+} from 'antd';
+import {
+  ImportOutlined,
+  ReloadOutlined,
+  SearchOutlined,
+  TeamOutlined,
+  ThunderboltOutlined,
+} from '@ant-design/icons';
+import { apiGet, apiPost, fmtAgoShort } from '../api.js';
+import { SectionHeader, StatsRow } from '../ui.jsx';
+
+export default function AccountsPage({ onOpenImport }) {
+  const { message } = AntApp.useApp();
+  const qc = useQueryClient();
+
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+  const [q, setQ] = useState('');
+  const [kind, setKind] = useState('');
+  const [session, setSession] = useState('');
+  const [busyId, setBusyId] = useState('');
+  const [inspectAllBusy, setInspectAllBusy] = useState(false);
+  const [nurtureDrawerId, setNurtureDrawerId] = useState('');
+
+  const listQ = useQuery({
+    queryKey: ['accounts-list', page, pageSize, q, kind, session],
+    queryFn: () => {
+      const p = new URLSearchParams({ page: String(page), pageSize: String(pageSize) });
+      if (q.trim()) p.set('q', q.trim());
+      if (kind) p.set('kind', kind);
+      if (session) p.set('session', session);
+      return apiGet(`/api/accounts/list?${p.toString()}`);
+    },
+  });
+
+  const detailQ = useQuery({
+    queryKey: ['account-nurture-detail', nurtureDrawerId],
+    queryFn: () => apiGet(`/api/accounts/${encodeURIComponent(nurtureDrawerId)}/nurture`),
+    enabled: Boolean(nurtureDrawerId),
+  });
+
+  const data = listQ.data || {};
+  const summary = data.summary || {};
+
+  const onInspectAll = async () => {
+    setInspectAllBusy(true);
+    try {
+      const r = await apiPost('/api/accounts/inspect-all');
+      const s = r.summary || {};
+      message.success(`检测完成（${s.total || 0}）：原生 ${s.doubaoCount || 0} · 会员 ${s.vipCount || 0} · 特惠 ${s.discountCount || 0}`);
+      qc.invalidateQueries({ queryKey: ['accounts-list'] });
+    } catch (e) {
+      message.error(e.message);
+    } finally {
+      setInspectAllBusy(false);
+    }
+  };
+
+  const onInspectOne = async (id) => {
+    setBusyId(`insp-${id}`);
+    try {
+      await apiPost(`/api/accounts/${encodeURIComponent(id)}/inspect`);
+      message.success('检测已更新');
+      qc.invalidateQueries({ queryKey: ['accounts-list'] });
+    } catch (e) {
+      message.error(e.message);
+    } finally {
+      setBusyId('');
+    }
+  };
+
+  const onFixWatermark = async (id) => {
+    setBusyId(`wm-${id}`);
+    try {
+      const r = await apiPost('/api/watermark/apply', { id });
+      if (r.bizOk) message.success('去水印已设为无水印');
+      else message.warning(r.error || '去水印未完成');
+      qc.invalidateQueries({ queryKey: ['accounts-list'] });
+    } catch (e) {
+      message.error(e.message);
+    } finally {
+      setBusyId('');
+    }
+  };
+
+  const onNurtureOne = async (id) => {
+    setBusyId(`nur-${id}`);
+    try {
+      const r = await apiPost('/api/nurture/run-now', { id });
+      if (r.result?.ok) message.success(`养号成功：${r.result.question}`);
+      else message.warning(r.result?.error || '养号异常');
+      qc.invalidateQueries({ queryKey: ['accounts-list'] });
+      qc.invalidateQueries({ queryKey: ['account-nurture-detail', id] });
+    } catch (e) {
+      message.error(e.message);
+    } finally {
+      setBusyId('');
+    }
+  };
+
+  const columns = [
+    {
+      title: '账号 / 号型',
+      key: 'name',
+      width: 210,
+      fixed: 'left',
+      render: (_, r) => (
+        <div>
+          <Space size={4}>
+            <strong style={{ fontSize: 13 }}>{r.name}</strong>
+            <Tag color={r.accountKind === 'lark' ? 'purple' : 'blue'} style={{ margin: 0, fontSize: 11 }}>
+              {r.accountKind === 'lark' ? '飞书' : '原生'}
+            </Tag>
+          </Space>
+          <div className="mono" style={{ fontSize: 11, color: '#64748b' }}>
+            {r.phone || r.doubaoMobile || r.id}
+          </div>
+        </div>
+      ),
+    },
+    {
+      title: '绑定节点',
+      dataIndex: 'boundNodeName',
+      key: 'node',
+      width: 135,
+      render: (v) => <span className="mono" style={{ fontSize: 12 }}>{v || '未绑定'}</span>,
+    },
+    {
+      title: '会话',
+      key: 'session',
+      width: 100,
+      render: (_, r) => (
+        <Space size={4}>
+          <Tag color={r.sessionValid ? 'success' : 'error'} style={{ margin: 0 }}>
+            {r.sessionValid ? '有效' : '失效'}
+          </Tag>
+          {r.sessionRemainingDays != null && <span className="mono" style={{ fontSize: 11, color: '#64748b' }}>{r.sessionRemainingDays}d</span>}
+        </Space>
+      ),
+    },
+    {
+      title: '2.0 Fast 额度',
+      key: 'quota',
+      width: 115,
+      render: (_, r) =>
+        r.dedicatedTo25 ? (
+          <Tag color="purple" style={{ margin: 0 }}>专供 2.5</Tag>
+        ) : (
+          <Tag color={r.quotaRemaining <= 0 ? 'error' : r.quotaRemaining === 1 ? 'warning' : 'default'} style={{ margin: 0 }}>
+            {r.quotaUsed}/{r.quotaLimit} · 剩{r.quotaRemaining}
+          </Tag>
+        ),
+    },
+    {
+      title: '会员 / 特惠',
+      key: 'sub',
+      width: 175,
+      render: (_, r) => {
+        if (r.isVip) {
+          return (
+            <div>
+              <Space size={4}>
+                <Tag color="success" style={{ margin: 0 }}>💎 {r.tierName}</Tag>
+                {r.vipRemainingText && <Tag color={r.vipExpiringSoon ? 'warning' : 'blue'} style={{ margin: 0 }}>{r.vipRemainingText}</Tag>}
+              </Space>
+              <div style={{ fontSize: 11, color: '#64748b' }}>{r.expiresAtText}</div>
+            </div>
+          );
+        }
+        if (r.hasDiscount) {
+          return <Tag color="volcano" style={{ margin: 0 }}>🔥 特惠 ¥{r.lowestPriceYuan}</Tag>;
+        }
+        return <span style={{ fontSize: 12, color: '#64748b' }}>免费 · ¥{r.stdMonthlyYuan}</span>;
+      },
+    },
+    {
+      title: '健康度 / 养号',
+      key: 'health',
+      width: 155,
+      render: (_, r) => {
+        const c = r.healthLevel === 'healthy' ? 'success' : r.healthLevel === 'subhealthy' ? 'warning' : 'error';
+        return (
+          <Button type="link" size="small" style={{ padding: 0, height: 'auto', textAlign: 'left' }} onClick={() => setNurtureDrawerId(r.id)}>
+            <Space size={4}>
+              <Tag color={c} style={{ margin: 0 }}>{r.healthScore}分 · {r.healthLabel}</Tag>
+              <span style={{ fontSize: 11, color: '#64748b' }}>养{r.nurtureTodayCount}</span>
+            </Space>
+          </Button>
+        );
+      },
+    },
+    {
+      title: '去水印',
+      key: 'wm',
+      width: 85,
+      render: (_, r) =>
+        r.watermarkStatus === 'done' ? (
+          <Tag color="success" style={{ margin: 0 }}>无水印</Tag>
+        ) : (
+          <Button size="small" type="link" style={{ padding: 0 }} loading={busyId === `wm-${r.id}`} onClick={() => onFixWatermark(r.id)}>
+            补设
+          </Button>
+        ),
+    },
+    {
+      title: '操作',
+      key: 'act',
+      width: 130,
+      fixed: 'right',
+      render: (_, r) => (
+        <Space size={4}>
+          <Button size="small" loading={busyId === `insp-${r.id}`} onClick={() => onInspectOne(r.id)}>重测</Button>
+          <Button size="small" icon={<ThunderboltOutlined />} loading={busyId === `nur-${r.id}`} onClick={() => onNurtureOne(r.id)}>养号</Button>
+        </Space>
+      ),
+    },
+  ];
+
+  return (
+    <div className="view-enter" key="view-accounts">
+      <StatsRow
+        items={[
+          { value: summary.total || 0, label: '账号总数', tone: 'accent' },
+          { value: summary.valid || 0, label: '会话有效', tone: 'ok' },
+          { value: summary.vip || 0, label: '2.5 付费会员', tone: 'info' },
+          { value: summary.discount || 0, label: '特惠降价号', warn: (summary.discount || 0) > 0 },
+        ]}
+      />
+
+      <section className="card">
+        <SectionHeader
+          icon={<TeamOutlined />}
+          title="高密度账号台账"
+          desc="精简接口 /api/accounts/list（无 Cookie/日志冗余），点击健康度按需查看近 5 条养号记录"
+          action={
+            <Space size={6}>
+              <Button type="primary" ghost loading={inspectAllBusy} onClick={onInspectAll}>检测号型/特惠</Button>
+              {onOpenImport && <Button icon={<ImportOutlined />} onClick={onOpenImport}>导入 CK</Button>}
+              <Button icon={<ReloadOutlined />} loading={listQ.isFetching} onClick={() => listQ.refetch()}>刷新</Button>
+            </Space>
+          }
+        />
+
+        <Space size={8} wrap style={{ marginBottom: 10 }}>
+          <Input
+            allowClear
+            prefix={<SearchOutlined style={{ color: '#94a3b8' }} />}
+            placeholder="搜昵称 / 手机号 / 节点"
+            value={q}
+            onChange={(e) => { setQ(e.target.value); setPage(1); }}
+            style={{ width: 220 }}
+          />
+          <Select
+            value={kind}
+            onChange={(v) => { setKind(v); setPage(1); }}
+            style={{ width: 150 }}
+            options={[
+              { value: '', label: '全部号型/会员' },
+              { value: 'doubao', label: '豆包原生号' },
+              { value: 'lark', label: '飞书号' },
+              { value: 'vip', label: '💎 2.5 付费会员' },
+              { value: 'discount', label: '🔥 特惠降价' },
+            ]}
+          />
+          <Select
+            value={session}
+            onChange={(v) => { setSession(v); setPage(1); }}
+            style={{ width: 120 }}
+            options={[
+              { value: '', label: '全部会话' },
+              { value: 'valid', label: '仅有效' },
+              { value: 'invalid', label: '仅失效' },
+            ]}
+          />
+        </Space>
+
+        <Table
+          size="small"
+          rowKey="id"
+          loading={listQ.isLoading}
+          dataSource={data.items || []}
+          columns={columns}
+          scroll={{ x: 1120 }}
+          pagination={{
+            current: page,
+            pageSize,
+            total: data.total || 0,
+            showSizeChanger: true,
+            pageSizeOptions: [15, 20, 50],
+            showTotal: (t) => `共 ${t} 个账号`,
+            onChange: (p, ps) => { setPage(p); setPageSize(ps); },
+          }}
+        />
+      </section>
+
+      <Drawer
+        title={detailQ.data ? `${detailQ.data.name} · 健康度与养号明细` : '账号健康度与养号明细'}
+        open={Boolean(nurtureDrawerId)}
+        onClose={() => setNurtureDrawerId('')}
+        width={420}
+      >
+        {detailQ.data && (
+          <Space direction="vertical" size={12} style={{ width: '100%' }}>
+            <div>
+              <strong>绑定节点：</strong><span className="mono">{detailQ.data.boundNodeName || '未绑定'}</span>
+            </div>
+            <div>
+              <strong>健康评分：</strong>
+              <Tag color={detailQ.data.health?.level === 'healthy' ? 'success' : detailQ.data.health?.level === 'subhealthy' ? 'warning' : 'error'}>
+                {detailQ.data.health?.score} 分 · {detailQ.data.health?.label}
+              </Tag>
+            </div>
+            <div>
+              <strong>扣分原因：</strong>
+              {detailQ.data.health?.reasons?.length ? detailQ.data.health.reasons.join('；') : '无异常扣分'}
+            </div>
+            <div>
+              <strong>最近 5 条定长养号记录：</strong>
+              {(detailQ.data.recentLogs || []).length === 0 ? (
+                <div style={{ color: '#94a3b8', marginTop: 6 }}>暂无养号记录</div>
+              ) : (
+                <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {detailQ.data.recentLogs.slice().reverse().map((lg, i) => (
+                    <div key={i} style={{ padding: '6px 10px', borderRadius: 8, background: '#f8fafc', border: '1px solid #e2e8f0', fontSize: 12 }}>
+                      <div>{lg.ok ? '✅' : lg.risk ? '🛡️ 风控' : '⚠️'} <strong>{lg.q || lg.err || '闲聊'}</strong></div>
+                      <div style={{ color: '#64748b', marginTop: 2 }}>{fmtAgoShort(lg.at)} · {lg.reason}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+            <Button type="primary" icon={<ThunderboltOutlined />} loading={busyId === `nur-${nurtureDrawerId}`} onClick={() => onNurtureOne(nurtureDrawerId)}>
+              立即对该号发一条日常闲聊
+            </Button>
+          </Space>
+        )}
+      </Drawer>
+    </div>
+  );
+}
