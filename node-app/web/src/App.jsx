@@ -2733,7 +2733,7 @@ function MainWorkspace({ authUser, onLogout }) {
                           style={{ width: 64 }}
                           value={batchStatus?.concurrency || 3}
                           onChange={batchSetConcurrency}
-                          options={[1, 2, 3, 4, 6].map((n) => ({ value: n, label: `${n} 路` }))}
+                          options={[1, 2, 3, 4, 6, 8, 12].map((n) => ({ value: n, label: `${n} 路` }))}
                         />
                       </span>
                     </div>

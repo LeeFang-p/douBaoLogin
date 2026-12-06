@@ -45,7 +45,7 @@ const HOME_URL = process.env.DOUBAO_HOME_URL || 'https://www.doubao.com/chat/';
 const IDLE_MS = Number(process.env.DOUBAO_BROWSER_IDLE_MS || 90 * 1000);
 // 全局同时存活的 headless 浏览器上限：超出的启动请求排队等待，
 // 防止批量授权时几十个浏览器并存把内存/CPU 打爆导致「浏览器启动超时」。
-const MAX_LIVE_BROWSERS = Number(process.env.DOUBAO_MAX_BROWSERS || 6);
+const MAX_LIVE_BROWSERS = Number(process.env.DOUBAO_MAX_BROWSERS || 8);
 let liveBrowsers = 0;
 const slotWaiters = [];
 // 名额水位日志：写入 slot-debug.log 便于诊断「上限失效/僵尸浏览器」问题
