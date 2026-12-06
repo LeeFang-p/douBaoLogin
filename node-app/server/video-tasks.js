@@ -613,14 +613,18 @@ class VideoTaskStore {
       }
     }
 
+    const forceAcc = String(input.forceAccountId || input.accountId || '').trim();
+    const assignNode = String(input.assignedNodeId || '').trim();
+    const initialStage = forceAcc ? 'queued' : 'unassigned';
+    const initialProgress = STAGE_MAP.get(initialStage).progress;
     const id = await this.db.insertVideoTask({
       taskKey: '',
       title,
-      status: 'unassigned',
-      stage: 'unassigned',
-      progress: STAGE_MAP.get('unassigned').progress,
+      status: initialStage,
+      stage: initialStage,
+      progress: initialProgress,
       submitter,
-      accountId: '',
+      accountId: forceAcc,
       prompt,
       materials,
       model,
@@ -632,16 +636,26 @@ class VideoTaskStore {
         {
           at: nowIso(at),
           level: 'info',
-          stage: 'unassigned',
-          message: `任务已创建，进入待分配队列（模型 ${model}）`,
+          stage: initialStage,
+          message: forceAcc
+            ? `任务已创建并直派测试账号 ${forceAcc}（模型 ${model}）`
+            : `任务已创建，进入待分配队列（模型 ${model}）`,
         },
       ],
-      stageHistory: [{ stage: 'unassigned', at: nowIso(at), note: '创建任务，等待集群统一调度', operator: submitter }],
+      stageHistory: [{
+        stage: initialStage,
+        at: nowIso(at),
+        note: forceAcc ? `指定账号 ${forceAcc}` : '创建任务，等待集群统一调度',
+        operator: submitter,
+      }],
       createdAt: at,
     });
 
     const taskKey = `VT-${dateKey(at)}-${String(id).padStart(4, '0')}`;
-    await this.db.updateVideoTask(id, { taskKey });
+    await this.db.updateVideoTask(id, {
+      taskKey,
+      ...(assignNode ? { assignedNodeId: assignNode, assignedAt: at, leaseUntil: at + 20 * 60_000 } : {}),
+    });
     this.logger(`[video-task] 新建 ${taskKey} ${title}`);
     return this.get(id);
   }

@@ -1824,8 +1824,20 @@ app.get(
 app.post(
   '/api/video-tasks',
   asyncRoute(async (req, res) => {
-    const task = await videoTasks.create(req.body || {});
-    autoDrive(task); // 新任务自动开始全链路（元阶段快速推进 + 真实渲染）
+    const body = { ...(req.body || {}) };
+    const forceAccountId = String(body.forceAccountId || '').trim();
+    if (forceAccountId && !body.assignedNodeId && clusterManager) {
+      body.assignedNodeId = clusterManager.nodeId;
+    }
+    const task = await videoTasks.create(body);
+    if (forceAccountId) {
+      videoGenerator.startFrom(videoTasks, task.id, {
+        forceAccountId,
+        ignoreQuota: Boolean(body.ignoreQuota),
+      }).catch((e) => console.error(`[video-gen] 指定账号启动失败：${e.message}`));
+    } else {
+      autoDrive(task); // 新任务自动开始全链路（元阶段快速推进 + 真实渲染）
+    }
     res.json({ ok: true, task });
   }),
 );
