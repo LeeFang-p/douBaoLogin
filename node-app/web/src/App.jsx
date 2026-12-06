@@ -1902,6 +1902,7 @@ export default function App() {
           </nav>
         ) : (
         <Menu
+          theme="dark"
           className="sider-menu"
           mode="inline"
           selectedKeys={[view]}
