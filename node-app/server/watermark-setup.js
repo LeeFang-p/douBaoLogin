@@ -22,7 +22,10 @@ const TIMEOUT_MS = 15000;
 
 function cookiesToHeader(cookies) {
   if (!cookies || typeof cookies !== 'object') return '';
-  return Object.entries(cookies).map(([k, v]) => `${k}=${v}`).join('; ');
+  return Object.entries(cookies)
+    .filter(([k, v]) => !['device_id', 'web_id', 'fp'].includes(k) && v !== null && v !== undefined && String(v) !== '')
+    .map(([k, v]) => `${k}=${typeof v === 'object' ? (v.value ?? '') : v}`)
+    .join('; ');
 }
 
 function makeHeaders(cookies) {
@@ -37,19 +40,31 @@ function makeHeaders(cookies) {
   };
 }
 
-async function call(cookies, path, body, { log } = {}) {
+async function call(cookies, path, body, { log, retries = 2 } = {}) {
   const url = BASE + path;
-  let resp;
-  try {
-    resp = await fetch(url, {
-      method: 'POST',
-      headers: makeHeaders(cookies),
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    });
-  } catch (err) {
-    if (log) log(`[去水印] 请求失败 ${path}: ${err.message}`);
-    return { ok: false, error: err.message, code: null };
+  let resp = null;
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      resp = await fetch(url, {
+        method: 'POST',
+        headers: makeHeaders(cookies),
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+      }
+    }
+  }
+  if (lastErr || !resp) {
+    const detail = (lastErr && (lastErr.cause?.code || lastErr.cause?.message || lastErr.message)) || 'fetch failed';
+    if (log) log(`[去水印] 请求失败 ${path}（已重试 ${retries} 次）: ${detail}`);
+    return { ok: false, error: detail, code: null };
   }
   let json;
   try {
