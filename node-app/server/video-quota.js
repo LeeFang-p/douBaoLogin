@@ -50,9 +50,12 @@ function isFastModel(model) {
   return FAST_MODELS.has(String(model || '').trim().toLowerCase().replace(/[\s_.-]/g, ''));
 }
 
-/** 判断是否为飞书系账号（与 accounts.js 判定口径对齐：无论是否通过短信登录，只要绑定了飞书一律按飞书周配额）。 */
+/** 判断是否为飞书系账号：优先按 data.mobile 实测结果（有脱敏手机号=原生豆包号，null=飞书号）。 */
 function isLarkAccount(acc) {
   if (!acc || typeof acc !== 'object') return false;
+  const kind = String(acc.accountKind || acc.profile?.accountKind || '').trim().toLowerCase();
+  if (kind === 'doubao') return false;
+  if (kind === 'lark' || kind === 'feishu') return true;
   const t = String(acc.accountType || acc.account_type || '').trim().toLowerCase();
   if (t === 'lark' || t === 'feishu') return true;
   if (acc.lark && (acc.lark.has === true || acc.lark.larkUid || acc.lark.token)) return true;
@@ -162,11 +165,22 @@ function accountKey(acc) {
 }
 
 class VideoQuotaService {
-  /** @param {{db: object, logger?: function}} opts */
-  constructor({ db, logger = () => {} } = {}) {
+  /** @param {{db: object, logger?: function, inspector?: object}} opts */
+  constructor({ db, logger = () => {}, inspector = null } = {}) {
     if (!db) throw new Error('VideoQuotaService 需要 db');
     this.db = db;
     this.log = logger;
+    this.inspector = inspector;
+  }
+
+  setInspector(inspector) {
+    this.inspector = inspector;
+  }
+
+  #withProfile(acc) {
+    if (!acc || !this.inspector) return acc;
+    const prof = this.inspector.getProfile(acc.id || acc.accId);
+    return prof ? { ...acc, profile: prof, accountKind: prof.accountKind } : acc;
   }
 
   isLimitedModel(model) { return isFastModel(model); }
@@ -242,7 +256,8 @@ class VideoQuotaService {
       this.db.batchVideoQuotaUsage({ periodKey: keys.weekKey, periodField: 'week', consumedOnly: false }),
       this.db.listVideoQuotaBlocks(now),
     ]);
-    return list.map((acc) => {
+    return list.map((rawAcc) => {
+      const acc = this.#withProfile(rawAcc);
       const cls = classifyLoginMethod(acc && acc.loginMethod, acc);
       const key = accountKey(acc);
       const usageMap = cls.period === 'week' ? weekUsed : dayUsed;
@@ -305,7 +320,8 @@ class VideoQuotaService {
    */
   async reserve(acc, taskId, model, now = Date.now()) {
     if (!isFastModel(model)) return { ok: true, bypass: true, id: null };
-    const cls = classifyLoginMethod(acc && acc.loginMethod, acc);
+    const enriched = this.#withProfile(acc);
+    const cls = classifyLoginMethod(enriched && enriched.loginMethod, enriched);
     const keys = periodKeys(now);
     const key = accountKey(acc);
     if (!key) return { ok: false, reason: 'missing_account', message: '账号缺少稳定 ID，无法记录配额' };

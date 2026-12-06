@@ -102,6 +102,11 @@ class AccountStore {
     this.accounts = [];
     this.timer = null;
     this.busy = new Map();
+    this.inspector = null;
+  }
+
+  setInspector(inspector) {
+    this.inspector = inspector;
   }
 
   async load() {
@@ -660,13 +665,19 @@ class AccountStore {
     const multiSids = String((acc.cookies && acc.cookies.multi_sids) || '');
     const sidCount = multiSids ? multiSids.split('|').filter(Boolean).length : 0;
     const isLarkLinked = sidCount >= 2 || Boolean(acc.lark && acc.lark.larkUid);
+    const prof = this.inspector ? this.inspector.getProfile(acc.id) : null;
+    // 优先采用官方 /passport/account/info/v2/ data.mobile 实测结果：有脱敏手机号=原生豆包号，null=飞书号
+    const accountKind = (prof && (prof.accountKind === 'doubao' || prof.accountKind === 'lark'))
+      ? prof.accountKind
+      : (isLarkLinked ? 'lark' : 'doubao');
     return {
       id: acc.id,
       name: acc.name || '未命名账号',
       userId: acc.userId,
       userIdTail: acc.userId ? String(acc.userId).slice(-6) : '',
       secUid: acc.secUid,
-      mobile: acc.mobile,
+      mobile: prof?.doubaoMobile || acc.mobile,
+      doubaoMobile: prof?.doubaoMobile || '',
       cookieFile: acc.cookieFile,
       cookieCount: acc.cookies ? Object.keys(acc.cookies).length : 0,
       sessionIdTail: acc.cookies && acc.cookies.sessionid ? String(acc.cookies.sessionid).slice(-8) : '',
@@ -675,8 +686,21 @@ class AccountStore {
       sessionValid: remainingMs === null ? !acc.invalid : remainingMs > 0,
       invalid: Boolean(acc.invalid),
       lastError: acc.lastError || '',
-      accountType: isLarkLinked ? 'lark' : 'doubao',
+      accountType: accountKind,
+      accountKind,
       sidCount,
+      subscription: prof ? {
+        isVip: Boolean(prof.isVip),
+        canSeedance25: Boolean(prof.canSeedance25),
+        tierName: prof.tierName || '免费体验',
+        skuKey: prof.skuKey || '',
+        expiresAt: prof.expiresAt || 0,
+        stdMonthlyYuan: prof.stdMonthlyYuan || 68,
+        lowestPriceYuan: prof.lowestPriceYuan || 68,
+        hasDiscount: Boolean(prof.hasDiscount),
+        discountLabel: prof.discountLabel || '',
+        checkedAt: prof.checkedAt || 0,
+      } : null,
       // 归属信息（DB 里有但之前投影丢失，导致页面按手机号对不上账）
       com: acc.com || '',
       phone: acc.phone || '',

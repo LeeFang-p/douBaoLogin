@@ -35,6 +35,7 @@ const { SmsReceiver } = require('./sms-receiver');
 const { Db } = require('./db');
 const { ProxyPool } = require('./proxy-pool');
 const { startLocalProxyRelay } = require('./local-proxy-relay');
+const { AccountInspector } = require('./account-inspector');
 const { ReauthJob } = require('./reauth-job');
 const { BatchRunner, parseBatchText } = require('./batch-runner');
 const { VideoTaskStore } = require('./video-tasks');
@@ -423,9 +424,18 @@ const videoTasks = new VideoTaskStore({
   logger: (line) => console.log(line),
 });
 
-// seedance 2.0 Fast 生成配额：豆包验证码直登每天 2 条、飞书授权扫码每周 1 条
+// 账号画像与订阅特惠检测器（原生豆包号/飞书号 + 会员状态 + 低于¥68特惠检测）
+const accountInspector = new AccountInspector({
+  db,
+  logger: (line) => console.log(line),
+});
+accountInspector.init().catch((err) => console.error('[账号画像] 初始化失败：', err.message));
+accountStore.setInspector(accountInspector);
+
+// seedance 2.0 Fast 生成配额：原生豆包号每天 2 条、飞书号每周 1 条
 const videoQuota = new VideoQuotaService({
   db,
+  inspector: accountInspector,
   logger: (line) => console.log(line),
 });
 
@@ -435,6 +445,7 @@ const videoGenerator = new VideoGenerator({
   quota: videoQuota,
   proxyProvider: () => proxyPool.acquire(),
   settings: videoSettings,
+  inspector: accountInspector,
   logger: (line) => console.log(line),
 });
 const autoDrive = (task) => videoGenerator.maybeDrive(videoTasks, task);
@@ -1777,6 +1788,45 @@ app.post('/api/proxy-test', asyncRoute(async (_req, res) => {
   res.json({ ok: true, ...(await proxyPool.test()) });
 }));
 
+// ---------------- 账号号型（原生豆包号/飞书号）+ 会员与特惠价检测 ----------------
+app.post('/api/accounts/:id/inspect', asyncRoute(async (req, res) => {
+  const id = String(req.params.id || '').trim();
+  const acc = (accountStore.accounts || []).find((a) => a.id === id);
+  if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
+  const profile = await accountInspector.inspectAccount(acc);
+  res.json({ ok: true, profile, account: accountStore.summary(acc) });
+}));
+
+app.post('/api/accounts/inspect-all', asyncRoute(async (_req, res) => {
+  const list = (accountStore.accounts || []).filter((a) => a && a.cookies && a.cookies.sessionid && !a.invalid);
+  const results = [];
+  let doubaoCount = 0;
+  let larkCount = 0;
+  let vipCount = 0;
+  let discountCount = 0;
+  let failedCount = 0;
+  for (let i = 0; i < list.length; i += 1) {
+    const acc = list[i];
+    try {
+      const profile = await accountInspector.inspectAccount(acc);
+      if (profile.accountKind === 'doubao') doubaoCount += 1;
+      else if (profile.accountKind === 'lark') larkCount += 1;
+      if (profile.isVip) vipCount += 1;
+      if (profile.hasDiscount) discountCount += 1;
+      results.push({ id: acc.id, name: acc.name, ok: true, profile });
+    } catch (e) {
+      failedCount += 1;
+      results.push({ id: acc.id, name: acc.name, ok: false, error: e.message });
+    }
+    if (i < list.length - 1) await new Promise((r) => setTimeout(r, 400));
+  }
+  res.json({
+    ok: true,
+    summary: { total: list.length, doubaoCount, larkCount, vipCount, discountCount, failedCount },
+    results,
+  });
+}));
+
 // ---------------- 系统统一健康检查（主服务 / 执行器 / 签名服务 / 代理池 / 配额） ----------------
 app.get('/api/system/health', asyncRoute(async (_req, res) => {
   const net = require('node:net');
@@ -2133,6 +2183,10 @@ app.get(
             ),
           }
         : { has: false };
+      const prof = accountInspector.getProfile(row.acc_id || '');
+      const accountKind = (prof && (prof.accountKind === 'doubao' || prof.accountKind === 'lark'))
+        ? prof.accountKind
+        : (lark.has ? 'lark' : 'doubao');
       return {
         key: `doubao:${row.user_id || row.cookie_file || row.name || ''}`,
         platform: 'doubao',
@@ -2140,6 +2194,19 @@ app.get(
         userId: String(row.user_id || ''),
         name: row.name || '未命名账号',
         phone: String(row.phone || (login && login.phone) || ''),
+        doubaoMobile: prof?.doubaoMobile || '',
+        accountKind,
+        subscription: prof ? {
+          isVip: Boolean(prof.isVip),
+          canSeedance25: Boolean(prof.canSeedance25),
+          tierName: prof.tierName || '免费体验',
+          expiresAt: prof.expiresAt || 0,
+          stdMonthlyYuan: prof.stdMonthlyYuan || 68,
+          lowestPriceYuan: prof.lowestPriceYuan || 68,
+          hasDiscount: Boolean(prof.hasDiscount),
+          discountLabel: prof.discountLabel || '',
+          checkedAt: prof.checkedAt || 0,
+        } : null,
         com: row.com || '',
         sessionValid,
         sessionLabel: row.invalid ? '已失效' : sessionValid ? '有效' : '未知',
@@ -2183,7 +2250,7 @@ app.get(
       const doubaoRows = ledgerRows.filter((r) => r.platform === 'doubao');
       if (doubaoRows.length) {
         const quotaList = await videoQuota.describeMany(
-          doubaoRows.map((r) => ({ accId: r.accId, loginMethod: r.loginMethod, name: r.name })),
+          doubaoRows.map((r) => ({ accId: r.accId, loginMethod: r.loginMethod, accountKind: r.accountKind, name: r.name })),
         );
         const quotaMap = new Map(quotaList.map((q) => [String(q.accountId || ''), q]));
         for (const r of doubaoRows) {

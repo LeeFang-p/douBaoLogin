@@ -1619,6 +1619,8 @@ export default function App() {
   const [ledgerWatermark, setLedgerWatermark] = useState(''); // '' = 全部
   const [ledgerHasPhone, setLedgerHasPhone] = useState(''); // '' = 全部 | yes | no
   const [ledgerSession, setLedgerSession] = useState(''); // '' = 全部 | valid | invalid
+  const [ledgerKindFilter, setLedgerKindFilter] = useState(''); // '' = 全部 | doubao | lark | discount | vip
+  const [inspectBusy, setInspectBusy] = useState(false);
   const [ledgerSource, setLedgerSource] = useState(''); // '' = 全部
   const [ledgerFoldSamePhone, setLedgerFoldSamePhone] = useState(false);
   const [ledgerExpandedPhones, setLedgerExpandedPhones] = useState([]);
@@ -1630,14 +1632,57 @@ export default function App() {
   const refreshLedger = () => setLedgerTick((n) => n + 1);
   const ledgerKw = ledgerSearch.trim().toLowerCase();
 
-  // 同号折叠只作用于当前服务端分页，避免把跨页号码误合并成一条。
-  const ledgerVisibleRows = ledgerFoldSamePhone
+  const onInspectAllAccounts = async () => {
+    setInspectBusy(true);
+    try {
+      const res = await fetch('/api/accounts/inspect-all', { method: 'POST' });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || '检测失败');
+      const s = data.summary || {};
+      message.success(
+        `检测完成（共 ${s.total || 0} 个）：原生豆包号 ${s.doubaoCount || 0} · 飞书号 ${s.larkCount || 0} · 已开会员 ${s.vipCount || 0} · 特惠降价 ${s.discountCount || 0}`,
+      );
+      loadLedger();
+      loadAccounts();
+    } catch (e) {
+      message.error(`检测失败：${e.message}`);
+    } finally {
+      setInspectBusy(false);
+    }
+  };
+
+  const onInspectOneAccount = async (accId) => {
+    if (!accId) return;
+    try {
+      const res = await fetch(`/api/accounts/${encodeURIComponent(accId)}/inspect`, { method: 'POST' });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || '检测失败');
+      const p = data.profile || {};
+      const kindText = p.accountKind === 'doubao' ? '原生豆包号' : p.accountKind === 'lark' ? '飞书号' : '未知';
+      message.success(`${kindText} · ${p.discountLabel || p.tierName || '已更新'}`);
+      loadLedger();
+      loadAccounts();
+    } catch (e) {
+      message.error(`检测失败：${e.message}`);
+    }
+  };
+
+  // 同号折叠 + 号型/会员/特惠快捷筛选
+  const ledgerVisibleRows = (ledgerFoldSamePhone
     ? ledgerData.rows.filter((r, i, rows) => {
         if (!r.phone) return true;
         return rows.findIndex((x) => x.phone === r.phone) === i
           || ledgerExpandedPhones.includes(r.phone);
       })
-    : ledgerData.rows;
+    : ledgerData.rows
+  ).filter((r) => {
+    if (!ledgerKindFilter) return true;
+    if (ledgerKindFilter === 'doubao') return r.accountKind === 'doubao';
+    if (ledgerKindFilter === 'lark') return r.accountKind === 'lark';
+    if (ledgerKindFilter === 'discount') return Boolean(r.subscription?.hasDiscount);
+    if (ledgerKindFilter === 'vip') return Boolean(r.subscription?.isVip);
+    return true;
+  });
 
   const loadLedger = async (override = {}) => {
       const params = {
@@ -2862,6 +2907,9 @@ export default function App() {
                   desc="额度为 Seedance 2.0 Fast 生成额度，每天 0 点重置；只有成功出片才扣减"
                   action={
                     <Space size={8}>
+                      <Button type="primary" ghost loading={inspectBusy} onClick={onInspectAllAccounts}>
+                        检测号型/特惠
+                      </Button>
                       <Button icon={<ImportOutlined />} onClick={() => setCkImportOpen(true)}>
                         导入 CK
                       </Button>
@@ -2892,6 +2940,19 @@ export default function App() {
                             { value: '', label: '全部会话' },
                             { value: 'valid', label: '会话有效' },
                             { value: 'invalid', label: '会话无效' },
+                          ]}
+                        />
+                        <Select
+                          aria-label="号型与会员筛选"
+                          value={ledgerKindFilter}
+                          onChange={setLedgerKindFilter}
+                          style={{ width: 180 }}
+                          options={[
+                            { value: '', label: '全部号型 / 会员' },
+                            { value: 'doubao', label: '豆包原生号（日2）' },
+                            { value: 'lark', label: '飞书号（周1）' },
+                            { value: 'discount', label: '🔥 特惠降价（<¥68）' },
+                            { value: 'vip', label: '💎 已开会员（2.5）' },
                           ]}
                         />
                       </Space>
@@ -2945,6 +3006,11 @@ export default function App() {
                               <div className="cell-meta">
                                 <span className="cell-name">
                                   {r.name}
+                                  {r.platform === 'doubao' && r.accountKind === 'doubao' ? (
+                                    <Tag color="blue" className="small">豆包原生</Tag>
+                                  ) : r.platform === 'doubao' && r.accountKind === 'lark' ? (
+                                    <Tag color="purple" className="small">飞书号</Tag>
+                                  ) : null}
                                   {r.platform === 'doubao' && r.raw.invalid ? (
                                     <Tag color="error" className="row-invalid">已失效</Tag>
                                   ) : null}
@@ -3045,6 +3111,60 @@ export default function App() {
                                   </span>
                                 </div>
                               </Tooltip>
+                            );
+                          },
+                        },
+                        {
+                          title: (
+                            <Tooltip title="已开通豆包会员自动用于 Seedance 2.5；未开通且包月价低于 ¥68 自动标红特惠">
+                              <span>会员 / 特惠</span>
+                            </Tooltip>
+                          ),
+                          key: 'subscription',
+                          width: 165,
+                          render: (_, r) => {
+                            if (r.platform !== 'doubao') return <span className="row-sub">—</span>;
+                            const sub = r.subscription;
+                            if (!sub) {
+                              return (
+                                <Button type="link" size="small" style={{ padding: 0 }} onClick={() => onInspectOneAccount(r.accId)}>
+                                  检测会员/特惠
+                                </Button>
+                              );
+                            }
+                            if (sub.isVip) {
+                              return (
+                                <div className="cell-expiry">
+                                  <Tag color="success" className="count-tag">
+                                    💎 {sub.tierName || '会员'} · 2.5
+                                  </Tag>
+                                  <span className="row-sub">
+                                    {sub.expiresAt ? `至 ${new Date(sub.expiresAt).toLocaleDateString('zh-CN')}` : '支持 Seedance 2.5'}
+                                  </span>
+                                </div>
+                              );
+                            }
+                            if (sub.hasDiscount) {
+                              return (
+                                <div className="cell-expiry">
+                                  <Tag color="volcano" className="count-tag">
+                                    🔥 特惠 ¥{sub.lowestPriceYuan}
+                                  </Tag>
+                                  <span className="row-sub">
+                                    原价 ¥{sub.stdMonthlyYuan || 68} · 建议购买
+                                  </span>
+                                </div>
+                              );
+                            }
+                            return (
+                              <div className="cell-expiry">
+                                <Tag className="count-tag">免费 · ¥{sub.stdMonthlyYuan || 68}</Tag>
+                                <span className="row-sub">
+                                  <Button type="link" size="small" style={{ padding: 0, fontSize: 12 }} onClick={() => onInspectOneAccount(r.accId)}>
+                                    重测
+                                  </Button>
+                                </span>
+                              </div>
                             );
                           },
                         },

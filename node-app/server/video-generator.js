@@ -82,11 +82,12 @@ class VideoGenerator {
    * @param {{accounts: object, quota?: object, proxyProvider?: function, settings?: object|function, logger?: function}} opts
    *   settings：VideoSettings 实例或 () => 设置对象；每次调度惰性读取，改设置即时生效。
    */
-  constructor({ accounts, quota = null, proxyProvider = null, settings = null, logger = () => {} } = {}) {
+  constructor({ accounts, quota = null, proxyProvider = null, settings = null, inspector = null, logger = () => {} } = {}) {
     this.accounts = accounts; // AccountsStore（用 .accounts 原始数组拿 cookies）
     this.quota = quota; // VideoQuotaService（按登录方式限制 seedance 2.0 Fast）
     this.proxyProvider = proxyProvider; // async () => 'http://ip:port'（代理池）
     this.settings = settings; // 系统设置（换号上限 / 无资源等待 / 冷却 / 日志）
+    this.inspector = inspector; // AccountInspector（Seedance 2.5 会员账号专属筛选）
     this.log = logger;
     this.running = new Map(); // taskId → { child, canceled, metaDriving }
     this.waitTimers = new Map(); // taskId → setTimeout（待调度到点自动重试）
@@ -305,6 +306,16 @@ class VideoGenerator {
     // 最多等 180s 再判失败
     const all = await this.#waitAccounts(180000);
     let candidates = this.#filterCandidates(task, all, options);
+    // Seedance 2.5 专属会员路由：只调度已开通豆包付费会员（canSeedance25=true）的账号
+    const is25 = /2\.?5|v2\.?5/i.test(String(task.model || ''));
+    if (is25 && !options.forceAccountId && this.inspector) {
+      const vipCandidates = candidates.filter((a) => Boolean(this.inspector.getProfile(a.id)?.canSeedance25));
+      if (!vipCandidates.length) {
+        await this.#defer(store, id, '没有已开通豆包会员的账号可用于 Seedance 2.5（请先在账号台账检测会员/特惠并开通会员）');
+        return;
+      }
+      candidates = vipCandidates;
+    }
     if (!candidates.length) {
       if (options.forceAccountId) {
         await store.fail(id, `强制账号 ${options.forceAccountId} 不存在或 cookie 已失效，无法提交渲染`);
