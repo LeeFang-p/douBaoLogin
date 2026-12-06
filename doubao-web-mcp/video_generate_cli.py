@@ -388,14 +388,8 @@ async def main():
                 # 2026-12-06 风控复检：发正式视频提示词前，先发一句日常小问题探测是否仍处 710022004 风控期。
                 # 若复检命中风控则立即退出（由调度器冷却 30 分钟后再复检），不直接拿视频提示词硬撞。
                 if not args.no_precheck:
-                    import random as _rand
-                    probe_q = _rand.choice([
-                        "今天天气怎么样？",
-                        "帮我推荐一道简单的家常菜",
-                        "晚上吃什么比较清淡？",
-                        "给我一句轻松的问候吧",
-                        "饭后散步多久比较合适？",
-                    ])
+                    from nurture_questions import pick_question as _pick_probe_q
+                    probe_q = _pick_probe_q()
                     progress.update("submitting", note=f"风控复检中（{probe_q}）")
                     try:
                         probe_payload = c._build_ability_payload(probe_q, 0, {}, "%s")

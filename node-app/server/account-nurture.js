@@ -38,10 +38,13 @@ function cnHour(now = Date.now()) {
   return d.getUTCHours();
 }
 
-function runPythonNurture({ pythonBin, cliPath, cookiesPath, prompt = '', timeoutMs = 45_000 }) {
+function runPythonNurture({ pythonBin, cliPath, cookiesPath, prompt = '', exclude = [], timeoutMs = 45_000 }) {
   return new Promise((resolve) => {
     const args = [cliPath, '--cookies', cookiesPath, '--timeout', '30'];
     if (prompt) args.push('--prompt', prompt);
+    if (Array.isArray(exclude) && exclude.length) {
+      args.push('--exclude', exclude.slice(-30).join('||'));
+    }
     execFile(
       pythonBin,
       args,
@@ -157,17 +160,22 @@ class AccountNurtureService {
       return { id: acc?.id || '', ok: false, risk: false, error: '账号缺少 sessionid' };
     }
     const ckPath = await this.#ensureCookieFile(acc);
+    const prev = this.state[acc.id] || {};
+    const prevRecent = Array.isArray(prev.recentQuestions) ? prev.recentQuestions : [];
     const res = await runPythonNurture({
       pythonBin: this.pythonBin,
       cliPath: this.cliPath,
       cookiesPath: ckPath,
       prompt,
+      exclude: prevRecent,
     });
 
     const now = Date.now();
     const today = todayKey(now);
-    const prev = this.state[acc.id] || {};
     const prevCount = prev.dayKey === today ? Number(prev.dayCount || 0) : 0;
+    const recentQuestions = res.question
+      ? [...prevRecent.filter((q) => q !== res.question), res.question].slice(-30)
+      : prevRecent;
 
     const next = {
       ...prev,
@@ -177,6 +185,7 @@ class AccountNurtureService {
       lastQuestion: res.question || '',
       lastReply: res.reply || '',
       lastError: res.error || '',
+      recentQuestions,
       dayKey: today,
       dayCount: res.ok ? prevCount + 1 : prevCount,
     };

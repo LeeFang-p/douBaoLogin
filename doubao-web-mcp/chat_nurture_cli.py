@@ -18,21 +18,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from doubao_client import DoubaoChatClient  # noqa: E402
-
-DAILY_QUESTIONS = [
-    "今天天气怎么样？适合出门散步吗？",
-    "番茄炒蛋先放蛋还是先放番茄更好吃？",
-    "推荐一道 15 分钟能做好的家常菜",
-    "晚上吃什么比较清淡又管饱？",
-    "饭后散步多久比较合适？",
-    "久坐办公有哪些简单的肩颈拉伸动作？",
-    "绿茶和红茶哪个更适合下午喝？",
-    "煮鸡蛋冷水下锅一般煮几分钟最嫩？",
-    "给我一句轻松鼓励的话吧",
-    "睡前喝温牛奶真的有助于睡眠吗？",
-    "家里养绿萝平时多久浇一次水合适？",
-    "有哪些简单又耐放的早餐搭配？",
-]
+from nurture_questions import pick_question  # noqa: E402
 
 
 def _extract_reply_preview(raw: str) -> str:
@@ -133,10 +119,24 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cookies", required=True)
     ap.add_argument("--prompt", default="")
+    ap.add_argument("--exclude", default="", help="JSON 数组或 || 分隔的近期已提问列表，避免重复")
     ap.add_argument("--timeout", type=int, default=30)
     args = ap.parse_args()
 
-    question = (args.prompt or "").strip() or random.choice(DAILY_QUESTIONS)
+    exclude = []
+    raw_ex = (args.exclude or "").strip()
+    if raw_ex:
+        if raw_ex.startswith("["):
+            try:
+                parsed = json.loads(raw_ex)
+                if isinstance(parsed, list):
+                    exclude = [str(x) for x in parsed if x]
+            except Exception:
+                exclude = [x for x in raw_ex.split("||") if x]
+        else:
+            exclude = [x for x in raw_ex.split("||") if x]
+
+    question = (args.prompt or "").strip() or pick_question(exclude=exclude)
     res = asyncio.run(run(args.cookies, question, args.timeout))
     sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n")
     sys.stdout.flush()
