@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { App as AntApp, Button, Segmented, Space, Table, Tag } from 'antd';
+import { App as AntApp, Button, Popconfirm, Segmented, Space, Table, Tag } from 'antd';
 import { CrownOutlined, DownloadOutlined, ReloadOutlined } from '@ant-design/icons';
 import { apiGet, apiPost } from '../api.js';
 import { SectionHeader } from '../ui.jsx';
@@ -10,6 +10,7 @@ export default function SubscriptionsPage() {
   const qc = useQueryClient();
   const [filter, setFilter] = useState('all');
   const [busy, setBusy] = useState(false);
+  const [selectedRowKeys, setSelectedRowKeys] = useState([]);
 
   const subQ = useQuery({
     queryKey: ['accounts-subscriptions', filter],
@@ -21,9 +22,11 @@ export default function SubscriptionsPage() {
   const onInspectAll = async () => {
     setBusy(true);
     try {
-      const r = await apiPost('/api/accounts/inspect-all');
+      const payload = selectedRowKeys.length > 0 ? { ids: selectedRowKeys } : {};
+      const r = await apiPost('/api/accounts/inspect-all', payload);
       const s = r.summary || {};
-      message.success(`扫描完成：会员 ${s.vipCount || 0} 个 · 特惠 ${s.discountCount || 0} 个`);
+      message.success(`扫描完成（${s.total || 0}）：会员 ${s.vipCount || 0} 个 · 特惠 ${s.discountCount || 0} 个`);
+      if (selectedRowKeys.length > 0) setSelectedRowKeys([]);
       qc.invalidateQueries({ queryKey: ['accounts-subscriptions'] });
     } catch (e) {
       message.error(e.message);
@@ -60,7 +63,16 @@ export default function SubscriptionsPage() {
           action={
             <Space size={6}>
               <Button icon={<DownloadOutlined />} onClick={onExportDiscounts}>导出特惠 CSV</Button>
-              <Button type="primary" ghost loading={busy} onClick={onInspectAll}>全池重扫特惠</Button>
+              <Popconfirm
+                title={selectedRowKeys.length > 0 ? `确认重扫已勾选的 ${selectedRowKeys.length} 个账号的会员与特惠？` : '未勾选账号，将全池重扫所有有效账号的会员与特惠，确认继续？'}
+                okText="确认重扫"
+                cancelText="取消"
+                onConfirm={onInspectAll}
+              >
+                <Button type="primary" ghost loading={busy}>
+                  {selectedRowKeys.length > 0 ? `重扫已选 (${selectedRowKeys.length})` : '全池重扫特惠'}
+                </Button>
+              </Popconfirm>
               <Button icon={<ReloadOutlined />} loading={subQ.isFetching} onClick={() => subQ.refetch()}>刷新</Button>
             </Space>
           }
@@ -82,6 +94,7 @@ export default function SubscriptionsPage() {
         <Table
           size="small"
           rowKey="id"
+          rowSelection={{ selectedRowKeys, onChange: setSelectedRowKeys }}
           loading={subQ.isLoading}
           dataSource={items}
           pagination={{ pageSize: 20, showTotal: (t) => `共 ${t} 条` }}

@@ -6,6 +6,7 @@ import {
   Drawer,
   Input,
   Modal,
+  Popconfirm,
   Select,
   Space,
   Table,
@@ -34,6 +35,7 @@ export default function AccountsPage({ onOpenImport }) {
   const [session, setSession] = useState('');
   const [busyId, setBusyId] = useState('');
   const [inspectAllBusy, setInspectAllBusy] = useState(false);
+  const [nurtureBatchBusy, setNurtureBatchBusy] = useState(false);
   const [nurtureDrawerId, setNurtureDrawerId] = useState('');
   const [selectedRowKeys, setSelectedRowKeys] = useState([]);
   const [rebindOpen, setRebindOpen] = useState(false);
@@ -89,14 +91,31 @@ export default function AccountsPage({ onOpenImport }) {
   const onInspectAll = async () => {
     setInspectAllBusy(true);
     try {
-      const r = await apiPost('/api/accounts/inspect-all');
+      const payload = selectedRowKeys.length > 0 ? { ids: selectedRowKeys } : {};
+      const r = await apiPost('/api/accounts/inspect-all', payload);
       const s = r.summary || {};
       message.success(`检测完成（${s.total || 0}）：原生 ${s.doubaoCount || 0} · 会员 ${s.vipCount || 0} · 特惠 ${s.discountCount || 0}`);
+      if (selectedRowKeys.length > 0) setSelectedRowKeys([]);
       qc.invalidateQueries({ queryKey: ['accounts-list'] });
     } catch (e) {
       message.error(e.message);
     } finally {
       setInspectAllBusy(false);
+    }
+  };
+
+  const onNurtureBatch = async () => {
+    setNurtureBatchBusy(true);
+    try {
+      const payload = selectedRowKeys.length > 0 ? { ids: selectedRowKeys } : { limit: 5 };
+      const r = await apiPost('/api/nurture/run-now', payload);
+      message.success(`养号完成：共处理 ${r.processed || 0} 个账号`);
+      if (selectedRowKeys.length > 0) setSelectedRowKeys([]);
+      qc.invalidateQueries({ queryKey: ['accounts-list'] });
+    } catch (e) {
+      message.error(e.message);
+    } finally {
+      setNurtureBatchBusy(false);
     }
   };
 
@@ -329,13 +348,34 @@ export default function AccountsPage({ onOpenImport }) {
           title="高密度账号台账"
           desc="精简接口 /api/accounts/list（无 Cookie/日志冗余），点击健康度按需查看近 5 条养号记录"
           action={
-            <Space size={6}>
+            <Space size={6} wrap>
               {selectedRowKeys.length > 0 && (
                 <Button type="primary" icon={<ClusterOutlined />} onClick={() => setRebindOpen(true)}>
                   批量换绑服务器 ({selectedRowKeys.length})
                 </Button>
               )}
-              <Button type="primary" ghost loading={inspectAllBusy} onClick={onInspectAll}>检测号型/特惠</Button>
+              <Popconfirm
+                title={selectedRowKeys.length > 0 ? `确认对已选的 ${selectedRowKeys.length} 个账号执行养号？` : '确认一键养号（自动抽选最多 5 个待养账号）？'}
+                description="将通过各账号绑定节点发送自然对话请求"
+                okText="确认养号"
+                cancelText="取消"
+                onConfirm={onNurtureBatch}
+              >
+                <Button icon={<ThunderboltOutlined />} loading={nurtureBatchBusy}>
+                  {selectedRowKeys.length > 0 ? `批量养号 (${selectedRowKeys.length})` : '一键养号'}
+                </Button>
+              </Popconfirm>
+              <Popconfirm
+                title={selectedRowKeys.length > 0 ? `确认检测已选的 ${selectedRowKeys.length} 个账号的会员/特惠状态？` : '确认全池检测所有账号的会员/特惠状态？'}
+                description={selectedRowKeys.length > 0 ? '仅检测当前勾选的账号' : '未勾选账号将逐个重扫全池，耗时较长；如需单测或批量测请先勾选'}
+                okText="确认检测"
+                cancelText="取消"
+                onConfirm={onInspectAll}
+              >
+                <Button type="primary" ghost loading={inspectAllBusy}>
+                  {selectedRowKeys.length > 0 ? `检测会员/特惠 (${selectedRowKeys.length})` : '检测号型/特惠'}
+                </Button>
+              </Popconfirm>
               {onOpenImport && <Button icon={<ImportOutlined />} onClick={onOpenImport}>导入 CK</Button>}
               <Button icon={<ReloadOutlined />} loading={listQ.isFetching} onClick={() => listQ.refetch()}>刷新</Button>
             </Space>

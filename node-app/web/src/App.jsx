@@ -3274,13 +3274,27 @@ function MainWorkspace({ authUser, onLogout }) {
                             : '向活跃账号发一条日常闲聊，保持活跃并检测风控状态'
                         }
                       >
-                        <Button loading={nurtureBusy} icon={<ThunderboltOutlined />} onClick={onRunNurtureAll}>
-                          立即养号{sysHealth?.nurture ? ` (${sysHealth.nurture.nurturedToday}/${sysHealth.nurture.totalAccounts})` : ''}
-                        </Button>
+                        <Popconfirm
+                          title="确认立即执行一轮养号？（可在账号台账/养号页勾选指定账号批量养号）"
+                          okText="确认养号"
+                          cancelText="取消"
+                          onConfirm={onRunNurtureAll}
+                        >
+                          <Button loading={nurtureBusy} icon={<ThunderboltOutlined />}>
+                            立即养号{sysHealth?.nurture ? ` (${sysHealth.nurture.nurturedToday}/${sysHealth.nurture.totalAccounts})` : ''}
+                          </Button>
+                        </Popconfirm>
                       </Tooltip>
-                      <Button type="primary" ghost loading={inspectBusy} onClick={onInspectAllAccounts}>
-                        检测号型/特惠
-                      </Button>
+                      <Popconfirm
+                        title="确认全池检测所有有效账号的号型与会员/特惠？耗时较长，建议先勾选指定账号。"
+                        okText="确认检测"
+                        cancelText="取消"
+                        onConfirm={onInspectAllAccounts}
+                      >
+                        <Button type="primary" ghost loading={inspectBusy}>
+                          检测号型/特惠
+                        </Button>
+                      </Popconfirm>
                       <Button icon={<ImportOutlined />} onClick={() => setCkImportOpen(true)}>
                         导入 CK
                       </Button>

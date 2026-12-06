@@ -2352,6 +2352,7 @@ app.get('/api/accounts/list', asyncRoute(async (req, res) => {
       name: acc.name || '未命名',
       phone: acc.phone || '',
       doubaoMobile: prof?.doubaoMobile || '',
+      createdAt: acc.createdAt || null,
       accountKind,
       pool: prof?.pool || 'seedance_2.0_fast',
       boundNodeId: acc.boundNodeId || '',
@@ -2605,8 +2606,13 @@ app.post('/api/accounts/batch-bind-node', asyncRoute(async (req, res) => {
   res.json({ ok: true, updated: targets.length, nodeId: node.nodeId, nodeName: node.nodeName });
 }));
 
-app.post('/api/accounts/inspect-all', asyncRoute(async (_req, res) => {
-  const list = (accountStore.accounts || []).filter((a) => a && a.cookies && a.cookies.sessionid && !a.invalid);
+app.post('/api/accounts/inspect-all', asyncRoute(async (req, res) => {
+  const reqIds = Array.isArray(req.body?.ids) ? req.body.ids.map(String).filter(Boolean) : [];
+  const idSet = reqIds.length ? new Set(reqIds) : null;
+  const list = (accountStore.accounts || []).filter((a) => (
+    a && a.cookies && a.cookies.sessionid && !a.invalid
+    && (!idSet || idSet.has(String(a.id)))
+  ));
   const results = [];
   let doubaoCount = 0;
   let larkCount = 0;
@@ -2660,7 +2666,7 @@ app.post('/api/nurture/config', asyncRoute(async (req, res) => {
 }));
 
 app.post('/api/nurture/run-now', asyncRoute(async (req, res) => {
-  const { id, limit = 5, prompt = '' } = req.body || {};
+  const { id, ids, limit = 5, prompt = '' } = req.body || {};
   if (id) {
     const acc = (accountStore.accounts || []).find((a) => String(a.id) === String(id));
     if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
@@ -2668,6 +2674,37 @@ app.post('/api/nurture/run-now', asyncRoute(async (req, res) => {
       accountNurture.nurtureAccount(acc, { reason: 'manual', prompt }),
     );
     return res.json({ ok: true, result, status: accountNurture.getStatus() });
+  }
+  const reqIds = Array.isArray(ids) ? ids.map(String).filter(Boolean) : [];
+  if (reqIds.length) {
+    const idSet = new Set(reqIds);
+    const targets = (accountStore.accounts || []).filter(
+      (a) => a && !a.invalid && a.cookies?.sessionid && idSet.has(String(a.id)),
+    );
+    const results = [];
+    for (let i = 0; i < targets.length; i += 1) {
+      const acc = targets[i];
+      try {
+        const r = await executeOnBoundNode(acc, 'nurture', { prompt }, () =>
+          accountNurture.nurtureAccount(acc, { reason: 'manual', prompt }),
+        );
+        results.push(r);
+      } catch (e) {
+        results.push({ id: acc.id, name: acc.name || acc.id, ok: false, risk: false, error: e.message });
+      }
+      if (i < targets.length - 1) {
+        await new Promise((resolve) => setTimeout(resolve, 4000 + Math.floor(Math.random() * 4000)));
+      }
+    }
+    return res.json({
+      ok: true,
+      skipped: false,
+      total: results.length,
+      okCount: results.filter((r) => r && r.ok).length,
+      riskCount: results.filter((r) => r && r.risk).length,
+      results,
+      status: accountNurture.getStatus(),
+    });
   }
   const round = await accountNurture.runDailyRound({ force: true, limit: Number(limit) || 5 });
   res.json({ ok: true, ...round, status: accountNurture.getStatus() });

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { App as AntApp, Button, Space, Switch, Table, Tag } from 'antd';
+import { App as AntApp, Button, Popconfirm, Space, Switch, Table, Tag } from 'antd';
 import { HeartOutlined, ReloadOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import { apiGet, apiPost, fmtAgoShort } from '../api.js';
 import { SectionHeader, StatsRow } from '../ui.jsx';
@@ -9,6 +9,7 @@ export default function NurturePage() {
   const { message } = AntApp.useApp();
   const qc = useQueryClient();
   const [runBusy, setRunBusy] = useState(false);
+  const [selectedRowKeys, setSelectedRowKeys] = useState([]);
 
   const statusQ = useQuery({
     queryKey: ['nurture-status'],
@@ -27,9 +28,11 @@ export default function NurturePage() {
   const onRunNow = async () => {
     setRunBusy(true);
     try {
-      const r = await apiPost('/api/nurture/run-now', { limit: 5 });
+      const payload = selectedRowKeys.length > 0 ? { ids: selectedRowKeys } : { limit: 5 };
+      const r = await apiPost('/api/nurture/run-now', payload);
       if (r.skipped) message.info(`已跳过（${r.reason}）`);
       else message.success(`养号完成：成功 ${r.okCount || 0}/${r.total || 0}，风控 ${r.riskCount || 0}`);
+      if (selectedRowKeys.length > 0) setSelectedRowKeys([]);
       qc.invalidateQueries({ queryKey: ['nurture-status'] });
       qc.invalidateQueries({ queryKey: ['accounts-list-nurture'] });
     } catch (e) {
@@ -74,9 +77,16 @@ export default function NurturePage() {
                 unCheckedChildren="老号仅做前复检"
                 onChange={(v) => toggleConfig({ nurtureAfterWarmup: v }, v ? '已开启老号日常定时养号' : '已切换为：养好后仅做视频前复检')}
               />
-              <Button type="primary" icon={<ThunderboltOutlined />} loading={runBusy} onClick={onRunNow}>
-                立即养号一轮
-              </Button>
+              <Popconfirm
+                title={selectedRowKeys.length > 0 ? `确认对已勾选的 ${selectedRowKeys.length} 个账号立即执行养号？` : '未勾选账号，将对号池执行一轮养号（默认 5 个），确认继续？'}
+                okText="确认养号"
+                cancelText="取消"
+                onConfirm={onRunNow}
+              >
+                <Button type="primary" icon={<ThunderboltOutlined />} loading={runBusy}>
+                  {selectedRowKeys.length > 0 ? `批量养号 (${selectedRowKeys.length})` : '立即养号一轮'}
+                </Button>
+              </Popconfirm>
               <Button icon={<ReloadOutlined />} onClick={() => { statusQ.refetch(); listQ.refetch(); }}>
                 刷新
               </Button>
@@ -87,6 +97,7 @@ export default function NurturePage() {
         <Table
           size="small"
           rowKey="id"
+          rowSelection={{ selectedRowKeys, onChange: setSelectedRowKeys }}
           loading={listQ.isLoading}
           dataSource={items}
           pagination={{ pageSize: 20 }}
