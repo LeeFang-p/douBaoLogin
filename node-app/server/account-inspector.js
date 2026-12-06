@@ -291,11 +291,12 @@ class AccountInspector {
       Cookie: ck,
     };
 
-    // 1) 账号信息：看 data.mobile 区分原生豆包号 vs 飞书号（网络抖动自动重试 2 次）
+    // 1) 账号信息：看 data.mobile 区分原生豆包号 vs 飞书号 + data.user_create_time 获取豆包真实注册时间
     let doubaoMobile = '';
     let accountKind = 'unknown';
     let sessionOk = false;
     let infoError = '';
+    let doubaoRegisteredAt = 0;
     try {
       const { status, json: j1 } = await fetchJsonWithRetry(
         'https://www.doubao.com/passport/account/info/v2/?aid=497858&account_sdk_source=web&language=zh',
@@ -308,6 +309,8 @@ class AccountInspector {
         sessionOk = true;
         doubaoMobile = String(d1.mobile || '').trim();
         accountKind = doubaoMobile ? 'doubao' : 'lark';
+        const ct = Number(d1.user_create_time || 0);
+        if (ct > 0) doubaoRegisteredAt = ct < 1e12 ? ct * 1000 : ct;
       } else {
         infoError = j1.data?.description || j1.message || `HTTP ${status}`;
       }
@@ -369,6 +372,7 @@ class AccountInspector {
       sessionOk,
       infoError,
       doubaoMobile,
+      doubaoRegisteredAt,
       accountKind, // 'doubao'（原生豆包号） | 'lark'（飞书号） | 'unknown'
       isVip,
       canSeedance25: isVip,

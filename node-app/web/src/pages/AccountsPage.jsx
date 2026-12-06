@@ -208,18 +208,30 @@ export default function AccountsPage({ onOpenImport }) {
         ),
     },
     {
-      title: '入池时间',
-      dataIndex: 'createdAt',
+      title: '注册 / 入池',
       key: 'createdAt',
-      width: 118,
-      render: (v) => {
-        if (!v) return <span style={{ color: '#94a3b8' }}>—</span>;
-        const d = new Date(Number(v));
-        const mm = String(d.getMonth() + 1).padStart(2, '0');
-        const dd = String(d.getDate()).padStart(2, '0');
-        const hh = String(d.getHours()).padStart(2, '0');
-        const mi = String(d.getMinutes()).padStart(2, '0');
-        return <span className="mono" style={{ fontSize: 12, color: '#475569' }}>{`${mm}-${dd} ${hh}:${mi}`}</span>;
+      width: 132,
+      render: (_, r) => {
+        const fmt = (ts, withYear = false) => {
+          if (!ts) return '—';
+          const d = new Date(Number(ts));
+          const yy = d.getFullYear();
+          const mm = String(d.getMonth() + 1).padStart(2, '0');
+          const dd = String(d.getDate()).padStart(2, '0');
+          const hh = String(d.getHours()).padStart(2, '0');
+          const mi = String(d.getMinutes()).padStart(2, '0');
+          return withYear ? `${yy}-${mm}-${dd}` : `${mm}-${dd} ${hh}:${mi}`;
+        };
+        return (
+          <div className="mono" style={{ fontSize: 11, lineHeight: 1.45 }}>
+            <div style={{ color: '#0f172a' }} title="豆包官方注册时间">
+              注 {fmt(r.doubaoRegisteredAt, true)}
+            </div>
+            <div style={{ color: '#64748b' }} title="本系统入池时间">
+              入 {fmt(r.createdAt, false)}
+            </div>
+          </div>
+        );
       },
     },
     {

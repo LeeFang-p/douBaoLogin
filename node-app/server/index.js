@@ -2080,6 +2080,7 @@ app.get('/api/accounts/list', asyncRoute(async (req, res) => {
       nurtureTodayCount: nst && nst.dayKey === today ? Number(nst.dayCount || 0) : 0,
       lastNurtureAt: nst?.lastNurtureAt || 0,
       createdAt: Number(acc.createdAt || 0),
+      doubaoRegisteredAt: Number(prof?.doubaoRegisteredAt || 0),
       loginMethod: acc.loginMethod || '',
     };
   });
