@@ -156,6 +156,33 @@ async function fetchJsonWithRetry(url, options = {}, retries = 2) {
   throw lastErr;
 }
 
+function formatRemainingMs(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return '已到期';
+  const totalMin = Math.floor(ms / 60_000);
+  const days = Math.floor(totalMin / 1440);
+  const hours = Math.floor((totalMin % 1440) / 60);
+  const mins = totalMin % 60;
+  if (days > 0) return `剩 ${days}天 ${hours}小时`;
+  if (hours > 0) return `剩 ${hours}小时 ${mins}分`;
+  return `剩 ${Math.max(1, mins)}分钟`;
+}
+
+function formatCnDateTime(ts) {
+  if (!ts || ts <= 0) return '';
+  try {
+    return new Date(ts).toLocaleString('zh-CN', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+  } catch {
+    return '';
+  }
+}
+
 function enrichProfile(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const now = Date.now();
@@ -165,20 +192,27 @@ function enrichProfile(raw) {
   let tierName = raw.tierName || '免费体验';
   let discountLabel = raw.discountLabel || '原价 ¥68';
   let vipDaysLeft = null;
+  let vipRemainingMs = 0;
+  let vipRemainingText = '';
+  let expiresAtText = expiresAt > 0 ? formatCnDateTime(expiresAt) : '';
   let vipExpiringSoon = false;
   let vipExpired = false;
 
   if (isVip && expiresAt > 0) {
     if (expiresAt <= now) {
-      // 套餐已过到期时间：自动降级出 Seedance 2.5 会员池
+      // 套餐已过到期时间：自动降级迁回 Seedance 2.0 Fast 池
       isVip = false;
       canSeedance25 = false;
       vipExpired = true;
       tierName = '会员已过期';
-      discountLabel = '会员已过期';
+      discountLabel = '已到期（回 2.0 Fast 池）';
       vipDaysLeft = 0;
+      vipRemainingMs = 0;
+      vipRemainingText = '已到期';
     } else {
-      vipDaysLeft = Math.max(1, Math.ceil((expiresAt - now) / 86_400_000));
+      vipRemainingMs = expiresAt - now;
+      vipDaysLeft = Math.max(1, Math.ceil(vipRemainingMs / 86_400_000));
+      vipRemainingText = formatRemainingMs(vipRemainingMs);
       vipExpiringSoon = vipDaysLeft <= 3;
     }
   }
@@ -186,9 +220,13 @@ function enrichProfile(raw) {
     ...raw,
     isVip,
     canSeedance25,
+    pool: canSeedance25 ? 'seedance_2.5' : 'seedance_2.0_fast',
     tierName,
     discountLabel,
+    expiresAtText,
     vipDaysLeft,
+    vipRemainingMs,
+    vipRemainingText,
     vipExpiringSoon,
     vipExpired,
   };
@@ -346,8 +384,89 @@ class AccountInspector {
       checkedAt: Date.now(),
     };
 
+    const prev = this.getProfile(acc.id);
     await this.setProfile(acc.id, profile);
-    return enrichProfile(profile);
+    const enriched = enrichProfile(profile);
+    // 池迁移日志：2.0 Fast 池充值开通付费会员 → 自动进入 2.5 池；会员到期 → 自动迁回 2.0 Fast 池
+    if (!prev?.canSeedance25 && enriched.canSeedance25) {
+      this.log(
+        `[池迁移] ${acc.name || acc.id} 检测到开通付费会员（${enriched.tierName}，到期 ${enriched.expiresAtText || '-'}，${enriched.vipRemainingText}）→ 自动迁入 Seedance 2.5 池`,
+      );
+    } else if (prev?.canSeedance25 && !enriched.canSeedance25) {
+      this.log(`[池迁移] ${acc.name || acc.id} 付费会员已失效/到期 → 自动迁回 Seedance 2.0 Fast 池`);
+    }
+    return enriched;
+  }
+
+  /**
+   * 轻量会员状态自动同步（默认每 30 分钟一次）：
+   * 仅调 /subscription/quota/summary/，让 2.0 Fast 池新充值的号自动进入 2.5 池，
+   * 已到期的 2.5 号自动落回 2.0 Fast 池。
+   */
+  async syncMembershipOne(acc) {
+    if (!acc || !acc.cookies || !acc.cookies.sessionid) return null;
+    const prev = this.getProfile(acc.id);
+    if (!prev) return this.inspectAccount(acc);
+    const ck = cookieHeader(acc.cookies);
+    const baseHeaders = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
+      Origin: 'https://www.doubao.com',
+      Referer: 'https://www.doubao.com/',
+      Cookie: ck,
+      'Content-Type': 'application/json',
+    };
+    const { json: j2 } = await fetchJsonWithRetry(
+      `https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/?${COMMERCE_QS}`,
+      { method: 'POST', headers: baseHeaders, body: JSON.stringify({ product_line: 'membership' }) },
+      1,
+    );
+    const d2 = j2.data || {};
+    const cur = d2.current_subscription || {};
+    const mem = d2.member_info || {};
+    const isVip = isPaidSubscription(cur, mem);
+    const tierName = String(cur.display?.short_name || (isVip ? '标准套餐' : '免费体验'));
+    const skuKey = String(cur.sku_key || '');
+    const expiresAt = Number(cur.end_time || 0);
+    const agreementPriceYuan = Number(cur.agreement_price || 0) > 0 ? +(Number(cur.agreement_price) / 100).toFixed(2) : 0;
+
+    const updated = {
+      ...this.profiles[String(acc.id)],
+      isVip,
+      canSeedance25: isVip,
+      tierName,
+      skuKey,
+      expiresAt,
+      agreementPriceYuan,
+      hasDiscount: !isVip && Boolean(prev.hasDiscount),
+      discountLabel: isVip ? `${tierName}（支持 2.5）` : (prev.hasDiscount ? `特惠 ¥${prev.lowestPriceYuan}（原¥${prev.stdMonthlyYuan || 68}）` : `原价 ¥${prev.stdMonthlyYuan || 68}`),
+      checkedAt: Date.now(),
+    };
+    await this.setProfile(acc.id, updated);
+    const enriched = enrichProfile(updated);
+    if (!prev.canSeedance25 && enriched.canSeedance25) {
+      this.log(
+        `[池迁移] ${acc.name || acc.id} 充值会员生效（${enriched.tierName}，到期 ${enriched.expiresAtText}，${enriched.vipRemainingText}）→ 自动进入 Seedance 2.5 池`,
+      );
+    } else if (prev.canSeedance25 && !enriched.canSeedance25) {
+      this.log(`[池迁移] ${acc.name || acc.id} 会员已到期 → 自动迁回 Seedance 2.0 Fast 池`);
+    }
+    return enriched;
+  }
+
+  /** 启动 30 分钟周期的会员状态轻量同步（自动完成 2.0 Fast ⇄ 2.5 池双向流转）。 */
+  startMembershipSync({ accountStore, intervalMs = 30 * 60 * 1000 } = {}) {
+    if (this.memberSyncTimer) clearInterval(this.memberSyncTimer);
+    const runSync = async () => {
+      if (this.sweeping || !accountStore) return;
+      const list = (accountStore.accounts || []).filter((a) => a && !a.invalid && a.cookies?.sessionid);
+      if (!list.length) return;
+      for (let i = 0; i < list.length; i += 2) {
+        const chunk = list.slice(i, i + 2);
+        await Promise.all(chunk.map((acc) => this.syncMembershipOne(acc).catch(() => null)));
+      }
+    };
+    this.memberSyncTimer = setInterval(runSync, Math.max(5 * 60 * 1000, intervalMs));
+    if (typeof this.memberSyncTimer.unref === 'function') this.memberSyncTimer.unref();
   }
 
   /** 批量检测（低并发防风控），支持仅检测未检测过的账号。 */

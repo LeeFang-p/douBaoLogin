@@ -431,7 +431,10 @@ const accountInspector = new AccountInspector({
   logger: (line) => console.log(line),
 });
 accountInspector.init()
-  .then(() => accountInspector.startDailySweep({ accountStore }))
+  .then(() => {
+    accountInspector.startDailySweep({ accountStore });
+    accountInspector.startMembershipSync({ accountStore });
+  })
   .catch((err) => console.error('[账号画像] 初始化失败：', err.message));
 accountStore.setInspector(accountInspector);
 
@@ -2304,8 +2307,13 @@ app.get(
           canSeedance25: Boolean(prof.canSeedance25),
           tierName: prof.tierName || '免费体验',
           expiresAt: prof.expiresAt || 0,
+          expiresAtText: prof.expiresAtText || '',
           vipDaysLeft: prof.vipDaysLeft ?? null,
+          vipRemainingMs: prof.vipRemainingMs || 0,
+          vipRemainingText: prof.vipRemainingText || '',
           vipExpiringSoon: Boolean(prof.vipExpiringSoon),
+          vipExpired: Boolean(prof.vipExpired),
+          pool: prof.pool || 'seedance_2.0_fast',
           v25UsedToday: v25TodayByAcc.get(String(row.acc_id || '')) || 0,
           stdMonthlyYuan: prof.stdMonthlyYuan || 68,
           lowestPriceYuan: prof.lowestPriceYuan || 68,

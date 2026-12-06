@@ -3301,19 +3301,34 @@ export default function App() {
                                 <div className="cell-expiry">
                                   <Space size={4} wrap>
                                     <Tag color="success" className="count-tag">
-                                      💎 {sub.tierName || '会员'} · 2.5
+                                      💎 {sub.tierName || '会员'} · 2.5专供
                                     </Tag>
-                                    {sub.vipExpiringSoon && (
-                                      <Tag color="warning" className="count-tag">
-                                        剩 {sub.vipDaysLeft} 天
+                                    {sub.vipRemainingText && (
+                                      <Tag color={sub.vipExpiringSoon ? 'warning' : 'blue'} className="count-tag">
+                                        {sub.vipRemainingText}
                                       </Tag>
                                     )}
                                   </Space>
                                   <span className="row-sub">
-                                    {sub.expiresAt
-                                      ? `至 ${new Date(sub.expiresAt).toLocaleDateString('zh-CN')}${sub.vipDaysLeft != null ? `（剩${sub.vipDaysLeft}天）` : ''}`
-                                      : '支持 Seedance 2.5'}
+                                    {sub.expiresAtText
+                                      ? `到期 ${sub.expiresAtText}`
+                                      : sub.expiresAt
+                                        ? `至 ${new Date(sub.expiresAt).toLocaleDateString('zh-CN')}`
+                                        : '支持 Seedance 2.5'}
                                     {` · 2.5今日 ${sub.v25UsedToday || 0} 条`}
+                                  </span>
+                                </div>
+                              );
+                            }
+                            if (sub.vipExpired) {
+                              return (
+                                <div className="cell-expiry">
+                                  <Tag color="default" className="count-tag">已到期 · 已回 2.0 池</Tag>
+                                  <span className="row-sub">
+                                    {sub.expiresAtText ? `到期 ${sub.expiresAtText} · ` : ''}
+                                    <Button type="link" size="small" style={{ padding: 0, fontSize: 12 }} onClick={() => onInspectOneAccount(r.accId)}>
+                                      续费后重测
+                                    </Button>
                                   </span>
                                 </div>
                               );
