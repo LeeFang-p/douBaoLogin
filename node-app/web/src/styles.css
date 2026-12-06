@@ -5293,19 +5293,23 @@ body {
   margin-bottom: 4px;
 }
 .app-sider .sider-menu.ant-menu-dark .ant-menu-submenu-title {
-  color: #94a3b8;
-  font-size: 12px;
+  color: #e2e8f0;
+  font-size: 14px;
   font-weight: 600;
-  letter-spacing: 0.4px;
-  height: 36px;
-  line-height: 36px;
-  margin: 2px 10px;
+  letter-spacing: 0.2px;
+  height: 40px;
+  line-height: 40px;
+  margin: 3px 10px;
   width: calc(100% - 20px);
   border-radius: 8px;
 }
-.app-sider .sider-menu.ant-menu-dark .ant-menu-submenu-title:hover,
+.app-sider .sider-menu.ant-menu-dark .ant-menu-submenu-title:hover {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.06);
+}
 .app-sider .sider-menu.ant-menu-dark .ant-menu-submenu-selected > .ant-menu-submenu-title {
-  color: #f8fafc;
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.08);
 }
 .app-sider .sider-menu.ant-menu-dark .ant-menu-sub.ant-menu-inline {
   background: transparent !important;
@@ -5313,14 +5317,23 @@ body {
 }
 .app-sider .sider-menu.ant-menu-dark .ant-menu-item {
   color: #cbd5e1;
-  font-size: 13px;
-  height: 36px;
-  line-height: 36px;
+  font-size: 13.5px;
+  font-weight: 500;
+  height: 38px;
+  line-height: 38px;
   margin: 2px 10px;
   width: calc(100% - 20px);
   border-radius: 8px;
   border: none !important;
   transition: background 0.15s ease, color 0.15s ease;
+}
+.app-sider .sider-menu.ant-menu-dark .ant-menu-sub.ant-menu-inline .ant-menu-item {
+  color: #94a3b8;
+  font-size: 12.5px;
+  font-weight: 400;
+  height: 32px;
+  line-height: 32px;
+  padding-left: 38px !important;
 }
 .app-sider .sider-menu.ant-menu-dark .ant-menu-item:hover {
   color: #ffffff;
@@ -5329,7 +5342,7 @@ body {
 .app-sider .sider-menu.ant-menu-dark .ant-menu-item-selected {
   color: #ffffff !important;
   font-weight: 500;
-  background: rgba(99, 102, 241, 0.22) !important;
+  background: rgba(99, 102, 241, 0.24) !important;
   box-shadow: inset 3px 0 0 #818cf8;
   border: none !important;
 }
