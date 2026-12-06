@@ -36,8 +36,18 @@ const ROUND_MAX_RETRY = Number(process.env.BATCH_ROUND_RETRY || 3); // 单轮最
 const REGISTER_STALL_LIMIT = 2; // 连续 N 轮注册无新增 → 提前中止
 const TASK_MAX_RETRIES = 3;     // 任务级失败自动重试次数（0 = 不重试）
 const TASK_RETRY_DELAY_MS = Number(process.env.BATCH_TASK_RETRY_DELAY_MS || 10 * 60_000); // 重试冷却：10 分钟（风控类错误叠加 90s 退避）
+const REG_ACCOUNTS_PER_PROXY = Math.max(1, Number(process.env.BATCH_REG_PER_PROXY || 4)); // 代理注册：默认每 4 个号共用 1 个代理 IP
 
 const NON_FRESH_GRACE_MS = 15 * 60 * 1000; // 注册时间早于本次发码超过 15 分钟即判定为历史老号（非首次新号）
+
+function maskProxyUrl(value) {
+  try {
+    const u = new URL(String(value || ''));
+    return `${u.protocol}//${u.hostname}${u.port ? `:${u.port}` : ''}`;
+  } catch {
+    return String(value || '').replace(/\/\/[^@]*@/, '//***@');
+  }
+}
 
 function fmtCnTime(ms) {
   if (!ms || !Number.isFinite(ms)) return '';
@@ -76,6 +86,17 @@ class BatchRunner extends EventEmitter {
     this.activeWorkers = 0;   // 存活 worker 数
     this.lastSmsAt = 0;       // 全局发码限速时间戳
     this.regBlockedPhones = new Set(); // 已确认注册受限（名额满/需实名）的手机号，重试时跳过登录/注册直接收尾（持久化见 #restoreHistory）
+    this.regProxy = {
+      active: false,
+      proxy: '',
+      usedCount: 0,
+      maxPerProxy: REG_ACCOUNTS_PER_PROXY,
+      switchCount: 0,
+      riskTriggered: false,
+      lastError: '',
+      updatedAt: 0,
+    };
+    this._regProxyLock = Promise.resolve();
     this.history = [];        // 已完成任务快照（供状态接口，重启后从 DB 恢复）
     this.#restoreHistory().catch((e) => this.log(`[批量] 历史恢复失败：${e.message}`));
   }
@@ -329,6 +350,16 @@ class BatchRunner extends EventEmitter {
       nonFreshCount,
       failed,
       pending: tasks.filter((t) => ['pending', 'queued', 'retrying'].includes(t.status)).length,
+      regProxy: {
+        active: Boolean(this.regProxy.active || this.proxyPool?.config?.enabled),
+        riskTriggered: Boolean(this.regProxy.riskTriggered),
+        usedCount: this.regProxy.usedCount || 0,
+        maxPerProxy: REG_ACCOUNTS_PER_PROXY,
+        switchCount: this.regProxy.switchCount || 0,
+        hasProxy: Boolean(this.regProxy.proxy),
+        proxyMasked: this.regProxy.proxy ? maskProxyUrl(this.regProxy.proxy) : '',
+        lastError: this.regProxy.lastError || '',
+      },
       tasks,
     };
   }
@@ -444,26 +475,30 @@ class BatchRunner extends EventEmitter {
 
   // ---------------- 流程开关（是否注册豆包 / 先豆包后飞书 / 是否注册飞书） ----------------
 
-  /** 读取流程开关（默认开启原生豆包新号接码 + 非新号拦截；改开关对后续任务立即生效）。 */
+  /** 读取流程开关（默认开启原生豆包新号接码 + 非新号拦截 + 触发风控自动切代理；改开关对后续任务立即生效）。 */
   async getFlowSettings() {
-    const [doubaoFirst, registerDoubao, registerFeishu, rejectNonFresh] = await Promise.all([
+    const [doubaoFirst, registerDoubao, registerFeishu, rejectNonFresh, registerProxyOnRisk, registerUseProxy] = await Promise.all([
       this.db.getSetting('flow_doubao_first', true),
       this.db.getSetting('flow_register_doubao', true),
       this.db.getSetting('flow_register_feishu', false),
       this.db.getSetting('flow_reject_non_fresh', true),
+      this.db.getSetting('flow_register_proxy_on_risk', true),
+      this.db.getSetting('flow_register_use_proxy', false),
     ]);
     return {
       doubaoFirst: doubaoFirst !== false,
       registerDoubao: registerDoubao !== false,
       registerFeishu: registerFeishu === true,
       rejectNonFresh: rejectNonFresh !== false,
+      registerProxyOnRisk: registerProxyOnRisk !== false,
+      registerUseProxy: registerUseProxy === true,
     };
   }
 
   /** 保存流程开关（含依赖约束：先豆包需开启豆包注册；两者不可同时关闭）。 */
   async setFlowSettings(patch = {}) {
     const next = { ...(await this.getFlowSettings()) };
-    for (const k of ['doubaoFirst', 'registerDoubao', 'registerFeishu', 'rejectNonFresh']) {
+    for (const k of ['doubaoFirst', 'registerDoubao', 'registerFeishu', 'rejectNonFresh', 'registerProxyOnRisk', 'registerUseProxy']) {
       if (k in patch) next[k] = patch[k] === true;
     }
     if (next.doubaoFirst) next.registerDoubao = true; // 「先豆包」隐含要求执行豆包注册
@@ -473,8 +508,75 @@ class BatchRunner extends EventEmitter {
       this.db.setSetting('flow_register_doubao', next.registerDoubao),
       this.db.setSetting('flow_register_feishu', next.registerFeishu),
       this.db.setSetting('flow_reject_non_fresh', next.rejectNonFresh),
+      this.db.setSetting('flow_register_proxy_on_risk', next.registerProxyOnRisk),
+      this.db.setSetting('flow_register_use_proxy', next.registerUseProxy),
     ]);
-    this.log(`[批量] 流程开关已更新：注册豆包=${next.registerDoubao} · 先豆包后飞书=${next.doubaoFirst} · 注册飞书=${next.registerFeishu} · 非新号拦截=${next.rejectNonFresh}`);
+    if (!next.registerUseProxy && !this.proxyPool?.config?.enabled) {
+      this.regProxy.active = false;
+    }
+    this.log(`[批量] 流程开关已更新：注册豆包=${next.registerDoubao} · 先豆包后飞书=${next.doubaoFirst} · 注册飞书=${next.registerFeishu} · 非新号拦截=${next.rejectNonFresh} · 风控切代理=${next.registerProxyOnRisk} · 全程代理=${next.registerUseProxy}`);
+    return next;
+  }
+
+  #isRiskOrFreqError(err) {
+    const code = String(err?.code || '');
+    const msg = String(err?.message || err || '');
+    return code === 'RISK_CONTROL'
+      || code === 'RATE_LIMIT'
+      || /error_code=7|访问太频繁|请稍后再试|1206|2046|2156|风控/i.test(msg);
+  }
+
+  /**
+   * 为原生豆包注册分配代理（严格 4 个号共用 1 个代理 IP）：
+   *   - 未满 4 个号且非强制轮换时，复用当前代理并计数 +1；
+   *   - 满 4 个号或触发风控/代理失效强制轮换时，从代理池拉取新 IP 并重置为 1/4。
+   */
+  #acquireRegProxy({ forceRotate = false, staleProxy = '' } = {}) {
+    const run = async () => {
+      if (!this.proxyPool) {
+        this.regProxy.lastError = '代理池未初始化';
+        return '';
+      }
+      const sameStale = staleProxy && this.regProxy.proxy === staleProxy;
+      if (!forceRotate && !sameStale && this.regProxy.proxy && this.regProxy.usedCount < REG_ACCOUNTS_PER_PROXY) {
+        this.regProxy.usedCount += 1;
+        this.regProxy.updatedAt = Date.now();
+        this.#emitStatus();
+        return this.regProxy.proxy;
+      }
+      if (staleProxy && this.regProxy.proxy && this.regProxy.proxy !== staleProxy && this.regProxy.usedCount < REG_ACCOUNTS_PER_PROXY) {
+        this.regProxy.usedCount += 1;
+        this.regProxy.updatedAt = Date.now();
+        this.#emitStatus();
+        return this.regProxy.proxy;
+      }
+      if (forceRotate && this.regProxy.proxy) {
+        this.proxyPool.reportFailure?.(this.regProxy.proxy);
+      }
+      const nextProxy = await this.proxyPool.acquire({ ignoreDisabled: true }).catch(() => '');
+      if (nextProxy) {
+        if (nextProxy !== this.regProxy.proxy) this.regProxy.switchCount += 1;
+        this.regProxy.proxy = nextProxy;
+        this.regProxy.usedCount = 1;
+        this.regProxy.active = true;
+        this.regProxy.lastError = '';
+        this.regProxy.updatedAt = Date.now();
+        this.log(`[代理池·4号/IP] 注册分配代理 ${maskProxyUrl(nextProxy)}（第 ${this.regProxy.switchCount} 组 · 1/${REG_ACCOUNTS_PER_PROXY}）`);
+        this.#emitStatus();
+        return nextProxy;
+      }
+      const diag = this.proxyPool.getDiagnostics?.() || {};
+      this.regProxy.proxy = '';
+      this.regProxy.usedCount = 0;
+      this.regProxy.lastError = diag.lastAuthError
+        || diag.lastError
+        || (this.proxyPool.config?.mode === 'api' && !this.proxyPool.config?.apiUrl ? '未配置代理 API 提取链接' : '代理池暂无可用 IP');
+      this.regProxy.updatedAt = Date.now();
+      this.#emitStatus();
+      return '';
+    };
+    const next = this._regProxyLock.then(run, run);
+    this._regProxyLock = next.catch(() => {});
     return next;
   }
 
@@ -940,12 +1042,28 @@ class BatchRunner extends EventEmitter {
   async #doubaoRegisterRound(task, sms, flow) {
     const phoneDigits = String(task.phone).replace(/\D/g, '');
     const profilesRoot = path.join(path.dirname(this.cookieDir), 'profiles');
+    let useProxy = Boolean(flow.registerUseProxy || this.proxyPool?.config?.enabled || this.regProxy.active);
+    let preparedProxy = '';
     for (let attempt = 1; attempt <= ROUND_MAX_RETRY; attempt++) {
       if (this.stopped) throw new LoginError('已手动停止', 'STOPPED');
       const requestProfile = path.join(profilesRoot, `doubao_reg_${phoneDigits}_${Date.now()}`);
+      let proxyUrl = '';
+      if (preparedProxy) {
+        proxyUrl = preparedProxy;
+        preparedProxy = '';
+      } else if (useProxy) {
+        proxyUrl = await this.#acquireRegProxy();
+        if (!proxyUrl && this.regProxy.lastError) {
+          this.#setTask(task, {}, `[代理提示] ${this.regProxy.lastError}（暂用直连继续，建议在「IP 代理」更新有效代理）`);
+        }
+      }
+      if (proxyUrl) {
+        this.#setTask(task, {}, `[代理注册] 使用代理 ${maskProxyUrl(proxyUrl)}（同 IP 第 ${this.regProxy.usedCount}/${REG_ACCOUNTS_PER_PROXY} 个号）`);
+      }
       const client = new PassportClient({
         transport: 'browser',
         profileDir: requestProfile,
+        proxy: proxyUrl,
         logger: (l) => this.#setTask(task, {}, l),
       });
       try {
@@ -982,6 +1100,7 @@ class BatchRunner extends EventEmitter {
           };
           const msg = `⚠️ 非新号需售后：已绑 ${names.length} 个账号（${names.slice(0, 3).join('、')}${names.length > 3 ? '…' : ''}）`;
           if (flow.rejectNonFresh !== false) {
+            if (proxyUrl) this.proxyPool?.reportSuccess?.(proxyUrl);
             this.#setTask(task, {
               status: 'non_fresh',
               stage: 'non_fresh',
@@ -1032,6 +1151,7 @@ class BatchRunner extends EventEmitter {
           };
           const msg = `⚠️ 非新号需售后：${report.reason}`;
           if (flow.rejectNonFresh !== false) {
+            if (proxyUrl) this.proxyPool?.reportSuccess?.(proxyUrl);
             this.#setTask(task, {
               status: 'non_fresh',
               stage: 'non_fresh',
@@ -1126,6 +1246,7 @@ class BatchRunner extends EventEmitter {
           createdAtText: createdAtText || fmtCnTime(Date.now()),
         };
         task.doubaoRegUserId = user.userId;
+        if (proxyUrl) this.proxyPool?.reportSuccess?.(proxyUrl);
         this.#setTask(task, {
           stage: 'doubao_saved',
           doubaoUserId: user.userId,
@@ -1140,13 +1261,45 @@ class BatchRunner extends EventEmitter {
         const msg = String(err.message || err);
         this.#setTask(task, {}, `[失败] 豆包接码第 ${attempt} 次：${msg}`);
         if (msg.includes('2046')) {
-          this.#setTask(task, {}, '[提示] 豆包短信通道触发 2046 设备风控（该手机号/IP/设备组合被拦），重试或更换环境可能恢复');
+          this.#setTask(task, {}, '[提示] 豆包短信通道触发 2046 设备风控（该手机号/IP/设备组合被拦），切换代理 IP 或环境后可恢复');
+        }
+        const isRisk = this.#isRiskOrFreqError(err);
+        const isProxyNetErr = Boolean(proxyUrl) && (
+          err.code === 'PROXY_UNAVAILABLE'
+          || /Failed to fetch|ERR_PROXY|ERR_TUNNEL|PROXY_/i.test(msg)
+        );
+        if (proxyUrl && (isRisk || isProxyNetErr)) {
+          this.proxyPool?.reportFailure?.(proxyUrl);
         }
         if (['NON_FRESH_ACCOUNT', 'NODE_DISABLED', 'NODE_LIMIT_REACHED', 'LOGIN_LIMIT_EXCEEDED'].includes(err.code)) {
           throw err;
         }
         if (attempt >= ROUND_MAX_RETRY || this.stopped) {
           return false;
+        }
+        if (isRisk && flow.registerProxyOnRisk !== false) {
+          this.regProxy.riskTriggered = true;
+          this.regProxy.active = true;
+          useProxy = true;
+          const nextProxy = await this.#acquireRegProxy({
+            forceRotate: true,
+            staleProxy: proxyUrl || '__direct__',
+          });
+          if (nextProxy) {
+            preparedProxy = nextProxy;
+            this.#setTask(task, {}, `[风控切代理] 触发风控/频控，已切换代理 ${maskProxyUrl(nextProxy)}（每 IP 最多 ${REG_ACCOUNTS_PER_PROXY} 号 · 当前 1/${REG_ACCOUNTS_PER_PROXY}），3s 后重发`);
+            await sleep(3000);
+            continue;
+          }
+          this.#setTask(task, {}, `[代理告警] 触发风控需开启代理注册（4号/IP），但暂无可用代理：${this.regProxy.lastError || '请在「IP 代理」设置有效代理'}，改按常规退避`);
+        } else if (isProxyNetErr) {
+          const nextProxy = await this.#acquireRegProxy({ forceRotate: true, staleProxy: proxyUrl });
+          if (nextProxy) {
+            preparedProxy = nextProxy;
+            this.#setTask(task, {}, `[代理失效] 已轮换代理 ${maskProxyUrl(nextProxy)}，3s 后重试`);
+            await sleep(3000);
+            continue;
+          }
         }
         await this.#roundBackoff(task, err, attempt, '豆包接码');
       } finally {

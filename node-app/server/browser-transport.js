@@ -26,6 +26,7 @@ const {
   looksSoftwareGl,
   describePersona,
 } = require('./fingerprint');
+const { createLocalProxyBridge } = require('./local-proxy-relay');
 
 const CHROME_CANDIDATES = [
   process.env.DOUBAO_CHROME,
@@ -146,6 +147,7 @@ class BrowserTransport {
     this.realEnv = null;
     this.pageEnv = null;
     this.launchMode = '';
+    this._proxyBridge = null;
   }
 
   /** 串行化所有页面操作，避免并发请求互相干扰。 */
@@ -248,6 +250,10 @@ class BrowserTransport {
       // 必须等进程真正死透，否则同 profile 目录二次启动会撞上单例锁（SingletonLock）
       await Promise.race([new Promise((resolve) => proc.once('exit', resolve)), sleep(4000)]);
     }
+    if (this._proxyBridge) {
+      await this._proxyBridge.close().catch(() => {});
+      this._proxyBridge = null;
+    }
     await sleep(800);
   }
 
@@ -290,7 +296,23 @@ class BrowserTransport {
 
     const proxySpec = typeof this.proxy === 'function' ? await this.proxy() : this.proxy;
     const proxy = await resolveProxy(proxySpec);
-    if (proxy) args.splice(2, 0, `--proxy-server=${proxy}`);
+    if (proxy) {
+      let browserProxy = proxy;
+      try {
+        const pu = new URL(proxy.includes('://') ? proxy : `http://${proxy}`);
+        const isLocal = ['127.0.0.1', 'localhost', '::1'].includes(pu.hostname);
+        if (/^https?:$/i.test(pu.protocol) && (!isLocal || pu.username || pu.password)) {
+          if (this._proxyBridge) {
+            await this._proxyBridge.close().catch(() => {});
+            this._proxyBridge = null;
+          }
+          this._proxyBridge = await createLocalProxyBridge(proxy);
+          browserProxy = this._proxyBridge.url;
+        }
+      } catch { /* fallback direct --proxy-server */ }
+      args.splice(2, 0, `--proxy-server=${browserProxy}`);
+      this.log(`[浏览器] 启用代理通道 ${maskProxy(proxy)}${browserProxy !== proxy ? '（经本机中继）' : ''}`);
+    }
 
     this.log(`[浏览器] 启动本地 Chrome（${mode === 'headless' ? '无头' : '有头·移出屏外'}）作为签名通道`);
     this.proc = spawn(chrome, args, { stdio: 'ignore', windowsHide: true });

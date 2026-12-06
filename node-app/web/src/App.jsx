@@ -731,8 +731,15 @@ function MainWorkspace({ authUser, onLogout }) {
     }
   };
 
-  // ---- 批量流程开关：原生豆包新号 / 先豆包后飞书 / 飞书注册 / 非新号拦截 ----
-  const [flowSettings, setFlowSettings] = useState({ doubaoFirst: true, registerDoubao: true, registerFeishu: false, rejectNonFresh: true });
+  // ---- 批量流程开关：原生豆包新号 / 非新号拦截 / 风控切代理 / 全程代理（4号一IP） ----
+  const [flowSettings, setFlowSettings] = useState({
+    doubaoFirst: true,
+    registerDoubao: true,
+    registerFeishu: false,
+    rejectNonFresh: true,
+    registerProxyOnRisk: true,
+    registerUseProxy: false,
+  });
   useEffect(() => {
     callApi('/api/batch/flow-settings', null, 'GET')
       .then((d) => setFlowSettings({
@@ -740,6 +747,8 @@ function MainWorkspace({ authUser, onLogout }) {
         registerDoubao: d.registerDoubao !== false,
         registerFeishu: !!d.registerFeishu,
         rejectNonFresh: d.rejectNonFresh !== false,
+        registerProxyOnRisk: d.registerProxyOnRisk !== false,
+        registerUseProxy: !!d.registerUseProxy,
       }))
       .catch(() => {});
   }, []);
@@ -755,6 +764,8 @@ function MainWorkspace({ authUser, onLogout }) {
         registerDoubao: !!data.registerDoubao,
         registerFeishu: !!data.registerFeishu,
         rejectNonFresh: data.rejectNonFresh !== false,
+        registerProxyOnRisk: data.registerProxyOnRisk !== false,
+        registerUseProxy: !!data.registerUseProxy,
       });
       message.success('流程开关已保存');
     } catch (err) {
@@ -2619,6 +2630,21 @@ function MainWorkspace({ authUser, onLogout }) {
                 </Space>
               )}
 
+              {batchStatus?.regProxy?.lastError ? (
+                <Alert
+                  showIcon
+                  type="warning"
+                  style={{ marginBottom: 14 }}
+                  message={`注册代理异常（4 号/IP）：${batchStatus.regProxy.lastError}`}
+                  description="触发风控需要自动切换代理注册，当前代理池未提取到可用 IP（例如订单数量用完或未启用）。请更新代理配置后重试。"
+                  action={
+                    <Button size="small" type="primary" onClick={() => setView('proxy')}>
+                      前往 IP 代理设置
+                    </Button>
+                  }
+                />
+              ) : null}
+
               <StatsRow
                 items={[
                   { value: batchStatus?.total || 0, label: '任务总数' },
@@ -2725,6 +2751,31 @@ function MainWorkspace({ authUser, onLogout }) {
                           />
                         </span>
                       </Tooltip>
+                      <Tooltip title="触发 7/2046/2156 等风控或频控时，自动开启代理注册，每 4 个号轮换 1 个代理 IP">
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <span style={{ fontSize: 13 }}>风控切代理(4号/IP)</span>
+                          <Switch
+                            size="small"
+                            checked={flowSettings.registerProxyOnRisk}
+                            onChange={(v) => updateFlowSetting('registerProxyOnRisk', v)}
+                          />
+                        </span>
+                      </Tooltip>
+                      <Tooltip title="始终通过代理池注册，每 4 个号自动轮换 1 个代理 IP（无需等触发风控才切代理）">
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <span style={{ fontSize: 13 }}>全程代理注册(4号/IP)</span>
+                          <Switch
+                            size="small"
+                            checked={flowSettings.registerUseProxy}
+                            onChange={(v) => updateFlowSetting('registerUseProxy', v)}
+                          />
+                        </span>
+                      </Tooltip>
+                      {batchStatus?.regProxy?.active && batchStatus?.regProxy?.hasProxy ? (
+                        <Tag color="cyan" style={{ margin: 0 }}>
+                          代理注册中 {batchStatus.regProxy.proxyMasked} · {batchStatus.regProxy.usedCount}/{batchStatus.regProxy.maxPerProxy || 4}号
+                        </Tag>
+                      ) : null}
                     </div>
                     <div className="batch-actions">
                       {batchStatus?.running ? (
@@ -3185,6 +3236,21 @@ function MainWorkspace({ authUser, onLogout }) {
                   )}
                 </Space>
               )}
+
+              {batchStatus?.regProxy?.lastError ? (
+                <Alert
+                  showIcon
+                  type="warning"
+                  style={{ marginBottom: 14 }}
+                  message={`注册代理异常（4 号/IP）：${batchStatus.regProxy.lastError}`}
+                  description="触发风控需要自动切换代理注册，当前代理池未提取到可用 IP（例如订单数量用完或未启用）。请更新代理配置后重试。"
+                  action={
+                    <Button size="small" type="primary" onClick={() => setView('proxy')}>
+                      前往 IP 代理设置
+                    </Button>
+                  }
+                />
+              ) : null}
 
               <StatsRow
                 items={[

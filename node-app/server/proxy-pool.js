@@ -149,18 +149,35 @@ class ProxyPool {
     this.cursor = 0;
     this.fetchedAt = 0;
     this.fixedProbe = { value: '', ok: true, at: 0 };
+    this.extractFails = 0;
+    this.directUntil = 0;
     this.#scheduleRefresh();
     return this.getConfig();
   }
 
   /**
    * 取一个代理地址（异步）。
+   * @param {object} [opts]
+   * @param {boolean} [opts.ignoreDisabled] 触发风控自动切代理时，即使总开关未手动打开也尝试使用已配置代理
    * @returns {Promise<string>} 代理地址；禁用/不可用时返回 ''（业务直连）
    */
-  async acquire() {
+  async acquire({ ignoreDisabled = false } = {}) {
     await this.#ensureLoaded();
-    if (!this.config.enabled) return '';
-    if (this.config.mode === 'fixed') return this.config.fixedProxy;
+    if (!this.config.enabled && !ignoreDisabled) return '';
+    if (this.config.mode === 'fixed') {
+      const fixed = String(this.config.fixedProxy || '').trim();
+      if (!fixed) return '';
+      if (this.fixedProbe.value === fixed && Date.now() - this.fixedProbe.at < 30_000) {
+        return this.fixedProbe.ok ? fixed : '';
+      }
+      const alive = await this.#tcpAlive(fixed, 2000);
+      this.fixedProbe = { value: fixed, ok: alive, at: Date.now() };
+      if (!alive) {
+        this.lastError = `固定代理 ${this.#mask(fixed)} 端口不可达`;
+        return '';
+      }
+      return fixed;
+    }
     // 直连冷却期：API 不可达/代理全挂时不再发放死代理，业务自动直连
     if (Date.now() < this.directUntil) return '';
     // api 模式：确保列表新鲜后轮换取下一个
@@ -357,7 +374,7 @@ class ProxyPool {
   async #fetchFromApi() {
     const url = this.config.apiUrl;
     if (!url) throw new Error('未配置 API 提取链接');
-    // 拉取 API 本身可走代理（雨动 API 本机直连超时，需经 Clash）
+    // 拉取 API 本身可走代理（雨动 API 本机直连超时，需经 Clash）；若调度代理本身连不上则自动回退直连
     const fetchOpts = { signal: AbortSignal.timeout(10_000) };
     if (this.config.apiProxy) {
       try {
@@ -365,7 +382,13 @@ class ProxyPool {
         fetchOpts.dispatcher = new undici.ProxyAgent(this.config.apiProxy);
       } catch { /* 调度器构建失败则直连拉取 */ }
     }
-    const res = await fetch(url, fetchOpts);
+    let res;
+    try {
+      res = await fetch(url, fetchOpts);
+    } catch (err) {
+      if (!fetchOpts.dispatcher) throw err;
+      res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+    }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const text = await res.text();
     const found = [];
@@ -377,6 +400,7 @@ class ProxyPool {
         found.push(`http://${auth}${ip}:${port}`);
       }
     };
+    let jsonApiMsg = '';
     try {
       const data = JSON.parse(text);
       const arr = Array.isArray(data) ? data : (data.data || data.list || data.result || []);
@@ -390,8 +414,14 @@ class ProxyPool {
           push(ip, port);
         }
       }
+      if (!found.length && data && typeof data === 'object' && !Array.isArray(data)) {
+        jsonApiMsg = String(data.info || data.msg || data.message || '').trim();
+      }
     } catch {
       for (const m of text.matchAll(/(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})/g)) push(m[1], m[2]);
+    }
+    if (!found.length && jsonApiMsg) {
+      throw new Error(jsonApiMsg);
     }
     // 去重
     return [...new Set(found)];

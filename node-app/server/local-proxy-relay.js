@@ -15,6 +15,146 @@
 const http = require('node:http');
 const net = require('node:net');
 
+function parseProxyTarget(rawUrl) {
+  const raw = String(rawUrl || '').trim();
+  if (!raw || raw === 'direct') return { direct: true };
+  const u = new URL(raw.includes('://') ? raw : `http://${raw}`);
+  const port = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
+  if (!u.hostname || !port) throw new Error(`无效代理地址: ${rawUrl}`);
+  const user = u.username ? decodeURIComponent(u.username) : '';
+  const pass = u.password ? decodeURIComponent(u.password) : '';
+  const authHeader = (user || pass)
+    ? `Basic ${Buffer.from(`${user}:${pass}`, 'utf8').toString('base64')}`
+    : '';
+  return { direct: false, host: u.hostname, port, authHeader };
+}
+
+function relayHttpRequest(req, res, up) {
+  const headers = { ...req.headers };
+  delete headers['proxy-authorization'];
+  if (up.direct) {
+    let target;
+    try { target = new URL(req.url); } catch {
+      res.writeHead(400); res.end('Bad URL'); return;
+    }
+    const upstreamReq = http.request({
+      hostname: target.hostname,
+      port: target.port || 80,
+      path: target.pathname + target.search,
+      method: req.method,
+      headers,
+    }, (upstreamRes) => {
+      res.writeHead(upstreamRes.statusCode || 502, upstreamRes.headers);
+      upstreamRes.pipe(res);
+    });
+    upstreamReq.on('error', (e) => {
+      if (!res.headersSent) res.writeHead(502);
+      res.end(`Relay error: ${e.message}`);
+    });
+    req.pipe(upstreamReq);
+    return;
+  }
+
+  if (up.authHeader) headers['proxy-authorization'] = up.authHeader;
+  const upstreamReq = http.request({
+    host: up.host,
+    port: up.port,
+    path: req.url,
+    method: req.method,
+    headers,
+  }, (upstreamRes) => {
+    res.writeHead(upstreamRes.statusCode || 502, upstreamRes.headers);
+    upstreamRes.pipe(res);
+  });
+  upstreamReq.on('error', (e) => {
+    if (!res.headersSent) res.writeHead(502);
+    res.end(`Relay upstream error: ${e.message}`);
+  });
+  req.pipe(upstreamReq);
+}
+
+function relayConnectTunnel(req, clientSocket, head, up) {
+  if (up.direct) {
+    const [host, portStr] = String(req.url || '').split(':');
+    const portNum = Number(portStr) || 443;
+    const targetSock = net.connect(portNum, host, () => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head && head.length) targetSock.write(head);
+      targetSock.pipe(clientSocket);
+      clientSocket.pipe(targetSock);
+    });
+    targetSock.setTimeout(30_000);
+    targetSock.on('error', () => {
+      try { clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch {}
+      clientSocket.destroy();
+    });
+    clientSocket.on('error', () => targetSock.destroy());
+    return;
+  }
+
+  const upSock = net.connect(up.port, up.host, () => {
+    const authLine = up.authHeader ? `Proxy-Authorization: ${up.authHeader}\r\n` : '';
+    upSock.write(`CONNECT ${req.url} HTTP/1.1\r\nHost: ${req.url}\r\n${authLine}Proxy-Connection: Keep-Alive\r\n\r\n`);
+  });
+  upSock.setTimeout(30_000);
+  let headerBuf = Buffer.alloc(0);
+  let established = false;
+
+  const onUpData = (chunk) => {
+    headerBuf = Buffer.concat([headerBuf, chunk]);
+    const idx = headerBuf.indexOf('\r\n\r\n');
+    if (idx === -1) return;
+    upSock.removeListener('data', onUpData);
+    const statusLine = headerBuf.slice(0, headerBuf.indexOf('\r\n')).toString('utf8');
+    const rest = headerBuf.slice(idx + 4);
+    if (/^HTTP\/1\.[01]\s+200\b/i.test(statusLine)) {
+      established = true;
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (rest.length) clientSocket.write(rest);
+      if (head && head.length) upSock.write(head);
+      clientSocket.pipe(upSock);
+      upSock.pipe(clientSocket);
+    } else {
+      clientSocket.write(headerBuf.slice(0, idx + 4));
+      clientSocket.destroy();
+      upSock.destroy();
+    }
+  };
+  upSock.on('data', onUpData);
+  upSock.on('error', () => {
+    if (!established) {
+      try { clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch {}
+    }
+    clientSocket.destroy();
+  });
+  upSock.on('timeout', () => {
+    upSock.destroy();
+    clientSocket.destroy();
+  });
+  clientSocket.on('error', () => upSock.destroy());
+}
+
+/**
+ * 为单个浏览器实例创建本机无鉴权中继（127.0.0.1:随机端口）：
+ * 既能让 Chrome 无弹窗支持 user:pass 上游代理，也让流量经 node.exe 发出从而绕开 TUN 导致的源 IP 漂移。
+ */
+function createLocalProxyBridge(upstreamProxyUrl) {
+  const up = parseProxyTarget(upstreamProxyUrl);
+  return new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => relayHttpRequest(req, res, up));
+    server.on('connect', (req, clientSocket, head) => relayConnectTunnel(req, clientSocket, head, up));
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      const addr = server.address();
+      resolve({
+        url: `http://127.0.0.1:${addr.port}`,
+        close: () => new Promise((done) => server.close(() => done())),
+      });
+    });
+  });
+}
+
 function parseUpstreamFromAuth(header) {
   if (!header || !header.startsWith('Basic ')) return null;
   try {
@@ -67,46 +207,7 @@ function startLocalProxyRelay({ port = 3010, logger = () => {}, defaultUpstreamP
       res.end('No upstream proxy available');
       return;
     }
-    const headers = { ...req.headers };
-    delete headers['proxy-authorization'];
-    if (up.direct) {
-      let target;
-      try { target = new URL(req.url); } catch {
-        res.writeHead(400); res.end('Bad URL'); return;
-      }
-      const upstreamReq = http.request({
-        hostname: target.hostname,
-        port: target.port || 80,
-        path: target.pathname + target.search,
-        method: req.method,
-        headers,
-      }, (upstreamRes) => {
-        res.writeHead(upstreamRes.statusCode || 502, upstreamRes.headers);
-        upstreamRes.pipe(res);
-      });
-      upstreamReq.on('error', (e) => {
-        if (!res.headersSent) res.writeHead(502);
-        res.end(`Relay error: ${e.message}`);
-      });
-      req.pipe(upstreamReq);
-      return;
-    }
-
-    const upstreamReq = http.request({
-      host: up.host,
-      port: up.port,
-      path: req.url,
-      method: req.method,
-      headers,
-    }, (upstreamRes) => {
-      res.writeHead(upstreamRes.statusCode || 502, upstreamRes.headers);
-      upstreamRes.pipe(res);
-    });
-    upstreamReq.on('error', (e) => {
-      if (!res.headersSent) res.writeHead(502);
-      res.end(`Relay upstream error: ${e.message}`);
-    });
-    req.pipe(upstreamReq);
+    relayHttpRequest(req, res, up);
   });
 
   server.on('connect', async (req, clientSocket, head) => {
@@ -117,64 +218,7 @@ function startLocalProxyRelay({ port = 3010, logger = () => {}, defaultUpstreamP
       clientSocket.destroy();
       return;
     }
-    if (up.direct) {
-      const [host, portStr] = String(req.url || '').split(':');
-      const portNum = Number(portStr) || 443;
-      const targetSock = net.connect(portNum, host, () => {
-        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-        if (head && head.length) targetSock.write(head);
-        targetSock.pipe(clientSocket);
-        clientSocket.pipe(targetSock);
-      });
-      targetSock.setTimeout(30_000);
-      targetSock.on('error', () => {
-        try { clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch {}
-        clientSocket.destroy();
-      });
-      clientSocket.on('error', () => targetSock.destroy());
-      return;
-    }
-
-    // 经上游易代理建立 CONNECT 隧道
-    const upSock = net.connect(up.port, up.host, () => {
-      upSock.write(`CONNECT ${req.url} HTTP/1.1\r\nHost: ${req.url}\r\nProxy-Connection: Keep-Alive\r\n\r\n`);
-    });
-    upSock.setTimeout(30_000);
-    let headerBuf = Buffer.alloc(0);
-    let established = false;
-
-    const onUpData = (chunk) => {
-      headerBuf = Buffer.concat([headerBuf, chunk]);
-      const idx = headerBuf.indexOf('\r\n\r\n');
-      if (idx === -1) return;
-      upSock.removeListener('data', onUpData);
-      const statusLine = headerBuf.slice(0, headerBuf.indexOf('\r\n')).toString('utf8');
-      const rest = headerBuf.slice(idx + 4);
-      if (/^HTTP\/1\.[01]\s+200\b/i.test(statusLine)) {
-        established = true;
-        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-        if (rest.length) clientSocket.write(rest);
-        if (head && head.length) upSock.write(head);
-        clientSocket.pipe(upSock);
-        upSock.pipe(clientSocket);
-      } else {
-        clientSocket.write(headerBuf.slice(0, idx + 4));
-        clientSocket.destroy();
-        upSock.destroy();
-      }
-    };
-    upSock.on('data', onUpData);
-    upSock.on('error', () => {
-      if (!established) {
-        try { clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch {}
-      }
-      clientSocket.destroy();
-    });
-    upSock.on('timeout', () => {
-      upSock.destroy();
-      clientSocket.destroy();
-    });
-    clientSocket.on('error', () => upSock.destroy());
+    relayConnectTunnel(req, clientSocket, head, up);
   });
 
   server.on('error', (e) => {
@@ -188,4 +232,4 @@ function startLocalProxyRelay({ port = 3010, logger = () => {}, defaultUpstreamP
   return server;
 }
 
-module.exports = { startLocalProxyRelay, buildRelayUrl };
+module.exports = { startLocalProxyRelay, buildRelayUrl, createLocalProxyBridge };
