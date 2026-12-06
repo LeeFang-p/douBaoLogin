@@ -270,6 +270,8 @@ async def main():
     ap.add_argument("--fp", default="")
     ap.add_argument("--ms-token", default="")
     ap.add_argument("--fp-svid", action="store_true", help="用 cookie.s_v_web_id 作为 fp（兼容老账号）")
+    ap.add_argument("--no-precheck", action="store_true",
+                    help="跳过对话通道生成前的轻量风控复检")
     ap.add_argument("--allow-panel-dl", action="store_true",
                     help="下载兜底允许开无头浏览器面板（默认关闭，全链路纯 HTTP）")
     # 雨云 OSS（S3 兼容）托管：成品上传后返回 7 天签名直链，前端直接可下载
@@ -383,6 +385,30 @@ async def main():
                     return
                 # res 已就绪 → 跳过下方提交阶段，让公共「取成品→下载→OSS→写回」逻辑继续处理
             else:
+                # 2026-12-06 风控复检：发正式视频提示词前，先发一句日常小问题探测是否仍处 710022004 风控期。
+                # 若复检命中风控则立即退出（由调度器冷却 30 分钟后再复检），不直接拿视频提示词硬撞。
+                if not args.no_precheck:
+                    from nurture_questions import pick_question as _pick_probe_q
+                    probe_q = _pick_probe_q()
+                    progress.update("submitting", note=f"风控复检中（{probe_q}）")
+                    try:
+                        probe_payload = c._build_ability_payload(probe_q, 0, {}, "%s")
+                        probe_raw = await c._post_ability(probe_payload, 30)
+                        if "710022004" in probe_raw or "710022002" in probe_raw:
+                            msg = "风控复检未通过（710022004），暂停接单并继续冷却 30 分钟"
+                            append_failure_record(args.result, args, "risk", msg, probe_raw[:500], "", wm)
+                            result.write({
+                                "ok": False, "code": "risk", "error": msg,
+                                "conversationId": "", "reply": msg,
+                                "features": {"risk": ["710022004", "风控复检未通过"]},
+                            })
+                            progress.update("failed", note=msg)
+                            return
+                        log(f"[precheck] 风控复检通过（问：{probe_q}），开始提交视频")
+                        progress.update("submitting", note="风控复检通过，开始提交视频")
+                    except Exception as _pe:
+                        log(f"[precheck] 复检异常（不阻断，继续提交）：{_pe}")
+
                 # 外层硬超时兜底：豆包偶发接受 POST 后 SSE 半开（连接保持、零星心跳，
                 # 但不返回完整响应），aiohttp 的 sock_read/total 在此场景可能都不触发。
                 # 用 wait_for 强切，超时写 server_busy（纳入换号+1h冷却），避免任务永久挂 submitting。
@@ -422,10 +448,12 @@ async def main():
             # 额度耗尽时把豆包侧恢复时间交给 Node 持久化，调度前即可避开该账号，
             # 不再每次都提交后才被拒。其它错误码该字段为 0。
             reset_at = parse_quota_reset_at(reply) if code == "daily_quota" else 0
+            raw_resp = getattr(res, "raw_response", "") or ""
             # 完整请求 + 失败原因 + 命中特征落盘，供后续补充分支路径。
-            append_failure_record(args.result, args, code, msg, reply, conv_id, wm)
+            append_failure_record(args.result, args, code, msg, raw_resp or reply, conv_id, wm)
             result.write({"ok": False, "code": code, "error": msg,
-                          "conversationId": conv_id, "reply": reply[:400],
+                          "conversationId": conv_id, "reply": reply[:4000],
+                          "rawError": raw_resp[:4000] if raw_resp else reply[:4000],
                           "quotaResetAt": reset_at,
                           # confirm_timeout 必须带 conv_id，Node 才能按会话 ID 回查成品
                           "confirmTimeout": bool(getattr(res, "confirm_timeout", False)),
@@ -511,10 +539,10 @@ async def main():
         log(f"完成：{path}（{channel}，耗时 {time.time() - t0:.0f}s）")
     except Exception as e:
         # TimeoutError 等异常的 str() 可能为空，fallback 用 repr 保留类型信息
-        msg = str(e)[:500] or repr(e)[:500]
+        msg = str(e)[:2000] or repr(e)[:2000]
         code, out_msg = classify_error(msg)
         result.write({"ok": False, "code": code, "error": out_msg,
-                      "conversationId": conv_id, "reply": msg[:400]})
+                      "conversationId": conv_id, "reply": msg[:2000], "rawError": msg[:2000]})
         progress.update("failed", note=out_msg[:200])
 
 

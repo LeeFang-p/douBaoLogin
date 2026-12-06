@@ -44,10 +44,15 @@ function envInt(name, def, { min = 0 } = {}) {
   return Number.isFinite(n) && n >= min ? Math.floor(n) : def;
 }
 
-/** 各种 seedance 2.0 Fast 写法归一化；mini/std/2.5 不命中。 */
+/** 各种 seedance 2.0 Fast 写法归一化；2.5 单独识别。 */
 const FAST_MODELS = new Set(['seedancev20', 'seedancev20fast']);
+const VIP25_MODELS = new Set(['seedancev25', 'seedance25']);
 function isFastModel(model) {
   return FAST_MODELS.has(String(model || '').trim().toLowerCase().replace(/[\s_.-]/g, ''));
+}
+function is25Model(model) {
+  const norm = String(model || '').trim().toLowerCase().replace(/[\s_.-]/g, '');
+  return VIP25_MODELS.has(norm) || /2\.?5|v2\.?5/i.test(String(model || ''));
 }
 
 /** 判断是否为飞书系账号：优先按 data.mobile 实测结果（有脱敏手机号=原生豆包号，null=飞书号）。 */
@@ -183,7 +188,20 @@ class VideoQuotaService {
     return prof ? { ...acc, profile: prof, accountKind: prof.accountKind } : acc;
   }
 
-  isLimitedModel(model) { return isFastModel(model); }
+  isLimitedModel(model) { return isFastModel(model) || is25Model(model); }
+
+  #classifyForModel(acc, model) {
+    if (is25Model(model)) {
+      return {
+        quotaClass: 'seedance_25_daily',
+        label: '付费会员 Seedance 2.5（每日 1 单）',
+        period: 'day',
+        limit: envInt('VIDEO_QUOTA_25_DAILY_LIMIT', 1),
+        unclassified: false,
+      };
+    }
+    return classifyLoginMethod(acc && acc.loginMethod, acc);
+  }
 
   /**
    * 豆包侧「免费额度已用完」封锁（账号级，与登录方式配额独立）。
@@ -265,15 +283,26 @@ class VideoQuotaService {
       const used = key ? (usageMap[key] || 0) : 0;
       const occupied = key ? (activeMap[key] || 0) : 0;
       const status = this.#buildStatus(acc, now, cls, keys, used, Math.max(0, occupied - used));
-      // 已开通付费会员的账号（不含免费体验套餐）专供 Seedance 2.5，不参与 2.0 Fast 调度与额度统计
+      // 已开通付费会员的账号（不含免费体验套餐）专供 Seedance 2.5（每日 1 单，0 点刷新），不参与 2.0 Fast 调度
       const prof = this.inspector && rawAcc && rawAcc.id ? this.inspector.getProfile(rawAcc.id) : null;
+      const vip25Limit = envInt('VIDEO_QUOTA_25_DAILY_LIMIT', 1);
+      const vip25Used = key ? (dayUsed[key] || 0) : 0;
+      const vip25Remaining = Math.max(0, vip25Limit - vip25Used);
       if (prof && prof.canSeedance25) {
         status.dedicatedTo25 = true;
-        status.paused = true;
+        status.paused = true; // 2.0 Fast 池跳过
         status.remaining = 0;
-        status.quotaLabel = `${prof.tierName || '付费会员'}（专供 2.5）`;
+        status.vip25Limit = vip25Limit;
+        status.vip25Used = vip25Used;
+        status.vip25Remaining = vip25Remaining;
+        status.vip25Paused = vip25Remaining === 0;
+        status.quotaLabel = `${prof.tierName || '付费会员'}（2.5 每日 ${vip25Limit} 单，今日剩 ${vip25Remaining}）`;
       } else {
         status.dedicatedTo25 = false;
+        status.vip25Limit = 0;
+        status.vip25Used = 0;
+        status.vip25Remaining = 0;
+        status.vip25Paused = true;
       }
       const block = key ? blocks[key] : null;
       // 封锁时间一律以库里的 blockedUntil 为准，读取时不再截断。
@@ -308,7 +337,8 @@ class VideoQuotaService {
    */
   async eligible(accounts, model, now = Date.now()) {
     const list = Array.isArray(accounts) ? accounts : [];
-    if (!isFastModel(model)) return { eligible: list, paused: [], details: [], limited: false };
+    const for25 = is25Model(model);
+    if (!isFastModel(model) && !for25) return { eligible: list, paused: [], details: [], limited: false };
     // 先清理上次崩溃遗留的预留，避免它们继续占用名额（按真实时钟，不受调用方传入的分析时间影响）。
     await this.releaseExpired();
     const details = await this.describeMany(list, now);
@@ -318,7 +348,10 @@ class VideoQuotaService {
     const paused = [];
     list.forEach((a, i) => {
       const d = byKey.get(accountKey(a) || `idx:${i}`);
-      if (d && d.paused) paused.push(d);
+      const isPaused = for25
+        ? Boolean(d && (d.vip25Paused || d.doubaoBlocked))
+        : Boolean(d && d.paused);
+      if (isPaused) paused.push(d);
       else eligible.push(a);
     });
     return { eligible, paused, details, limited: true };
@@ -329,9 +362,9 @@ class VideoQuotaService {
    * 同一任务重复预留同一账号会复用原记录（重试不会重复扣额度）。
    */
   async reserve(acc, taskId, model, now = Date.now()) {
-    if (!isFastModel(model)) return { ok: true, bypass: true, id: null };
+    if (!this.isLimitedModel(model)) return { ok: true, bypass: true, id: null };
     const enriched = this.#withProfile(acc);
-    const cls = classifyLoginMethod(enriched && enriched.loginMethod, enriched);
+    const cls = this.#classifyForModel(enriched, model);
     const keys = periodKeys(now);
     const key = accountKey(acc);
     if (!key) return { ok: false, reason: 'missing_account', message: '账号缺少稳定 ID，无法记录配额' };

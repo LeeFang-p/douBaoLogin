@@ -134,6 +134,7 @@ class CanvasClient:
             trust_env=bool(proxy),
         )
         self._sign_cache = None
+        self.raw_events = []
 
     # ---------------- 基础设施 ----------------
     def _params(self):
@@ -188,11 +189,17 @@ class CanvasClient:
         body = r.text
         if not body.strip():
             # 空响应 = 被风控拦截（源站 200 + text/plain + 0 字节）
-            raise CanvasError("risk", f"{path} 返回空响应（风控拦截），HTTP {r.status_code}")
+            raw_info = {"path": path, "http_status": r.status_code, "body": ""}
+            self.raw_events.append(raw_info)
+            raise CanvasError("risk", f"{path} 返回空响应（风控拦截），HTTP {r.status_code}",
+                              raw=json.dumps(raw_info, ensure_ascii=False))
         try:
             return r.json()
         except Exception:
-            raise CanvasError("error", f"{path} 返回非 JSON（HTTP {r.status_code}）：{body[:300]}")
+            raw_info = {"path": path, "http_status": r.status_code, "body": body[:1000]}
+            self.raw_events.append(raw_info)
+            raise CanvasError("error", f"{path} 返回非 JSON（HTTP {r.status_code}）：{body[:300]}",
+                              raw=json.dumps(raw_info, ensure_ascii=False))
 
     def signature(self):
         """本地用 webmssdk 算 X-Bogus（服务端与 a_bogus 等价）。
@@ -331,8 +338,8 @@ class CanvasClient:
         import hashlib
         fmt = {"jpg": "jpeg", "jpeg": "jpeg", "png": "png", "webp": "webp"}.get(ext, ext)
         reg = self.post("/alice/resource/register", {
-            "tenant_id": 5,
-            "scene_id": 148,
+            "tenant_id": "5",
+            "scene_id": "148",
             "resource_list": [{
                 "uri": store_uri,
                 "resource_type": 2,
@@ -348,9 +355,9 @@ class CanvasClient:
         if isinstance(reg, dict) and reg.get("code") == 0:
             rid = ((reg.get("data") or {}).get(store_uri) or {}).get("resource_id")
         else:
+            self.raw_events.append({"path": "/alice/resource/register", "response": reg})
             # 注册失败不阻断：提交时 attachments 只引用 uri，实测非必需
-            log(f"[warn] 资源注册未成功（继续）：{reg.get('code') if isinstance(reg, dict) else reg} "
-                f"{reg.get('msg') if isinstance(reg, dict) else ''}")
+            log(f"[warn] 资源注册未成功（继续）：{json.dumps(reg, ensure_ascii=False) if isinstance(reg, dict) else reg}")
         log(f"图片已上传：{store_uri} ({w}x{h}) resource_id={rid or '-'}")
         return {"uri": store_uri, "width": w, "height": h, "name": name, "resource_id": rid}
 
@@ -473,9 +480,14 @@ class CanvasClient:
                 gcode = gt.get("code")
                 if gcode not in (None, 0):
                     gmsg = gt.get("message") or f"生成失败(code={gcode})"
+                    raw_snap = {"gen_task_info": gt, "asset_status": asset.get("status"), "asset_ext": asset.get("ext")}
+                    self.raw_events.append({"path": "/creativity/canvas_workspace/doc/get", **raw_snap})
+                    mapped = CanvasClient._map_code(gcode, gmsg)
+                    err_code = "content_rejected" if mapped == "content_rejected" else ("render_failed" if gcode == 3 else mapped)
                     raise CanvasError(
-                        "render_failed" if gcode == 3 else "error",
+                        err_code,
                         f"画布任务失败：{gmsg}（code={gcode}）",
+                        raw=json.dumps(raw_snap, ensure_ascii=False),
                     )
                 key = asset.get("asset_key") or ""
                 progress.write(phase="rendering", vid="", note=("排队中" if not key else "渲染中"))
@@ -515,14 +527,16 @@ class CanvasClient:
         if code == 0:
             return
         msg = j.get("msg") or j.get("message") or ""
-        raise CanvasError(CanvasClient._map_code(code, msg), f"{where} 失败：code={code} {msg}")
+        raise CanvasError(CanvasClient._map_code(code, msg), f"{where} 失败：code={code} {msg}",
+                          raw=json.dumps({"where": where, "response": j}, ensure_ascii=False))
 
 
 class CanvasError(Exception):
-    def __init__(self, code, message):
+    def __init__(self, code, message, raw=""):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.raw = raw
 
 
 def main():
@@ -736,14 +750,29 @@ def main():
         return 0
 
     except CanvasError as e:
+        raw_out = getattr(e, "raw", "") or ""
         progress.write(phase="failed", note=e.message)
-        result.write({"ok": False, "code": e.code, "error": e.message})
-        log(f"失败[{e.code}]：{e.message}")
+        result.write({
+            "ok": False,
+            "code": e.code,
+            "error": e.message,
+            "rawError": raw_out,
+            "rawEvents": getattr(cli, "raw_events", []),
+        })
+        log(f"失败[{e.code}]：{e.message}" + (f" | raw={raw_out}" if raw_out else ""))
         return 1
     except Exception as e:
+        import traceback as _tb
+        tb_str = _tb.format_exc()
         progress.write(phase="failed", note=str(e))
-        result.write({"ok": False, "code": "error", "error": str(e)})
-        log(f"异常：{e}")
+        result.write({
+            "ok": False,
+            "code": "error",
+            "error": str(e),
+            "rawError": tb_str[:4000],
+            "rawEvents": getattr(cli, "raw_events", []),
+        })
+        log(f"异常：{e}\n{tb_str[:2000]}")
         return 1
 
 

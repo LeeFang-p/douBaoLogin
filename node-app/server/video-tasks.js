@@ -398,7 +398,7 @@ class VideoTaskStore {
           at: nowIso(at),
           level: 'warn',
           stage: 'unassigned',
-          message: `已退回待分配并自动换号（已试 ${nextTried.length} 个号）：${String(reason || '账号异常').slice(0, 120)}`,
+          message: `已退回待分配并自动换号（已试 ${nextTried.length} 个号）：${String(reason || '账号异常').slice(0, 1000)}`,
         },
       ]),
     });
@@ -845,7 +845,7 @@ class VideoTaskStore {
       stage,
       status: target.status,
       progress,
-      error: stage === 'failed' ? String(options.error || note || '未提供失败原因').slice(0, 500) : '',
+      error: stage === 'failed' ? String(options.error || note || '未提供失败原因').slice(0, 4000) : '',
       stageHistory: this.#pushHistory(task.stageHistory, {
         stage,
         at: nowIso(at),

@@ -526,6 +526,7 @@ class VideoGenerationResult:
     prompt: str = ""
     conversation_id: str = ""
     agent_reply: str = ""
+    raw_response: str = ""
     task_id: str = ""
     model: str = ""  # 新协议实际生效的模型（旧 agent 通道留空）
     # 🔴 2026-12-05 修复：确认卡回复「客户端超时」≠「服务端没收到」。
@@ -2406,6 +2407,7 @@ class DoubaoChatClient:
 
         # 风控
         if "710022004" in raw or "710022002" in raw:
+            result.raw_response = raw[:4000]
             # 🔍 2026-12-06 调试：把豆包网关原始响应落盘，便于归因（保留最近 3 份）
             try:
                 import glob as _glob
@@ -2454,6 +2456,7 @@ class DoubaoChatClient:
                     timeout,
                 )
                 if "710022004" in raw2 or "710022002" in raw2:
+                    result.raw_response = raw2[:4000]
                     result.agent_reply += (
                         "\n[风控] 确认请求被豆包网关拦截（710022004），"
                         "请稍后重试。")
@@ -2566,6 +2569,7 @@ class DoubaoChatClient:
         payload = self._build_agent_payload(text_prompt)
         raw = await self._post_ability(payload, timeout)
         if "710022004" in raw or "710022002" in raw:
+            result.raw_response = raw[:4000]
             # 🔍 2026-12-06 调试：落盘豆包网关原始响应（保留最近 3 份）
             try:
                 _d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "risk-debug")
@@ -2621,6 +2625,7 @@ class DoubaoChatClient:
                         mark_confirm_timeout(result, e)
                         break
                     if "710022004" in raw_next or "710022002" in raw_next:
+                        result.raw_response = raw_next[:4000]
                         result.agent_reply += "\n[风控] 确认请求被拦截（710022004）"
                         return result
                     _c2, _l2, nxt = self._parse_ability_ack_full(raw_next)
@@ -2647,6 +2652,7 @@ class DoubaoChatClient:
                         mark_confirm_timeout(result, e)
                         break
                     if "710022004" in raw_next or "710022002" in raw_next:
+                        result.raw_response = raw_next[:4000]
                         result.agent_reply += "\n[风控] 追问被拦截（710022004）"
                         return result
                     _c2, _l2, nxt = self._parse_ability_ack_full(raw_next)
@@ -3311,6 +3317,7 @@ class DoubaoChatClient:
 
             # 风控拦截：IP 被 shark_admin 标记时 agent 直接不回
             if "710022004" in raw or "710022002" in raw:
+                result.raw_response = raw[:4000]
                 result.agent_reply = (
                     f"{agent_text}\n[风控] 请求被豆包网关拦截（710022004），"
                     "请稍后重试或更换网络环境。"

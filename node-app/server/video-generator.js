@@ -239,8 +239,8 @@ class VideoGenerator {
     }
     if (task.status === 'canceled') throw new Error('任务已取消');
     if (task.stage === 'failed') throw new Error('失败任务请先重试');
-    if (task.stage === 'unassigned' && options.forceAccountId) {
-      await store.transition(task.id, 'queued', {
+    if (options.forceAccountId && (task.stage === 'unassigned' || task.stage === 'queued')) {
+      await store.transition(task.id, 'script', {
         note: `指定账号 ${options.forceAccountId} 直通生成（跳过集群分配）`,
         operator: 'force-generate',
       });
@@ -287,6 +287,9 @@ class VideoGenerator {
         return false;
       }
       if (this.nurture && !options.forceAccountId && this.nurture.isWarmingUp(a)) {
+        return false;
+      }
+      if (this.nurture && !options.forceAccountId && this.nurture.isRiskCooldownPending && this.nurture.isRiskCooldownPending(a.id)) {
         return false;
       }
       if (this.healthTracker && !options.forceAccountId) {
@@ -537,11 +540,17 @@ class VideoGenerator {
 
         if (!result.ok && chainMode === 'canvas-first' && CANVAS_FALLBACK_SKIP_CODES.indexOf(String(result.code)) < 0) {
           const canvasCode = String(result.code || 'error');
-          this.log(`[video-gen] ${task.taskKey} 画布链路失败（${canvasCode}），同一账号改用对话链路兜底`);
+          await this.#logFailure(store, task, acc, { ...result, channel: 'canvas' }, attempt);
+          const rawSnip = result.rawError ? `｜原始报错=${String(result.rawError).slice(0, 1500)}` : '';
+          const evSnip = Array.isArray(result.rawEvents) && result.rawEvents.length
+            ? `｜原始事件=${JSON.stringify(result.rawEvents).slice(0, 1000)}`
+            : '';
+          const fullCanvasMsg = `${String(result.error || '')}${rawSnip}${evSnip}`;
+          this.log(`[video-gen] ${task.taskKey} 画布链路失败（${canvasCode}）：${fullCanvasMsg}｜同一账号改用对话链路兜底`);
           if (typeof store.addLog === 'function') {
             await store.addLog(id, {
               level: 'warn', stage: task.stage,
-              message: `画布链路失败（${canvasCode}），改用对话链路兜底`,
+              message: `画布链路失败（${canvasCode}）：${fullCanvasMsg}｜改用对话链路兜底`,
             }).catch(() => {});
           }
           const fresh0 = await store.get(id).catch(() => null);
@@ -662,10 +671,12 @@ class VideoGenerator {
           : `${Math.round(cooldownMs / 60000)} 分钟`;
         const COOLDOWN_CODES = ['server_busy', 'risk'];
         if (COOLDOWN_CODES.includes(result.code) && this.quota && this.quota.blockDoubaoQuota) {
-          // 连续多次风控阶梯冷却：第 1~2 次按配置(30m)，第 3 次 120m，第 4 次起 240m
+          // 风控规则：静默冷却随机 28~35 分钟不接单，期满后自动随机对话养号 1 次，无风控即恢复接单
           let actualCoolMs = cooldownMs;
-          if (result.code === 'risk' && this.clusterManager?.config?.riskEscalationEnabled && riskStreak >= 3) {
-            actualCoolMs = riskStreak === 3 ? 120 * 60_000 : 240 * 60_000;
+          if (result.code === 'risk') {
+            actualCoolMs = (this.nurture && typeof this.nurture.randomRiskCooldownMs === 'function')
+              ? this.nurture.randomRiskCooldownMs()
+              : (28 * 60 + Math.floor(Math.random() * (7 * 60 + 1))) * 1000;
           }
           const actualLabel = actualCoolMs >= 60 * 60_000
             ? `${Math.round(actualCoolMs / (60 * 60_000))} 小时`
@@ -673,33 +684,19 @@ class VideoGenerator {
           const until = Date.now() + actualCoolMs;
           await this.quota.blockDoubaoQuota(acc, {
             resetAt: until,
-            reason: `[cooldown-${actualLabel}${riskStreak >= 3 ? `-x${riskStreak}` : ''}] ${result.code}: ${(result.reply || result.error || '').slice(0, 120)}`,
-            reply: String(result.reply || '').slice(0, 500),
+            reason: `[${result.code === 'risk' ? 'risk-cooldown' : 'cooldown'}-${actualLabel}${riskStreak >= 3 ? `-x${riskStreak}` : ''}] ${result.code}: ${(result.rawError || result.reply || result.error || '').slice(0, 300)}`,
+            reply: String(result.rawError || result.reply || '').slice(0, 1500),
           }, Date.now()).catch((e) => this.log(`[video-quota] 记录账号冷却失败：${e.message}`));
-          this.log(`[video-gen] 账号 ${acc.name || acc.id} 冷却 ${actualLabel} 至 ${new Date(until).toLocaleString('zh-CN')}（${result.code}${riskStreak >= 2 ? ` 连续第${riskStreak}次` : ''}）`);
+          if (result.code === 'risk' && this.nurture && typeof this.nurture.scheduleRiskCooldown === 'function') {
+            await this.nurture.scheduleRiskCooldown(acc, { until, reason: String(result.error || '') }).catch(() => {});
+          }
+          this.log(`[video-gen] 账号 ${acc.name || acc.id} ${result.code === 'risk' ? '触发风控，静默冷却' : '冷却'} ${actualLabel} 至 ${new Date(until).toLocaleString('zh-CN')}（${result.code}${riskStreak >= 2 ? ` 连续第${riskStreak}次` : ''}）`);
         }
 
-        // 🔴 2026-12-05 render_failed 升级冷却（实证：号池被标记账号每次提交都
-        // 回「视频生成失败，生成额度未扣除」，1h 冷却期满再试仍失败，白撞）。
-        // 按账号累计：第 1 次按设置冷却 → 第 2 次 24h → 第 3 次起 7 天（近似标记号隔离）。
-        // 计数持久化到 runtime/video-render-fails.json，服务重启不清零。
-        if (result.code === 'render_failed' && this.quota && this.quota.blockDoubaoQuota) {
-          const accKey = String((acc && (acc.accId || acc.id)) || acc.name || 'unknown');
-          const fails = await this.#loadRenderFails();
-          const prev = Number(fails[accKey]?.count) || 0;
-          const count = prev + 1;
-          fails[accKey] = { count, name: acc.name || '', updatedAt: Date.now() };
-          await this.#saveRenderFails(fails);
-          const ESCALATION = [cooldownMs, 24 * 60 * 60 * 1000, 7 * 24 * 60 * 60 * 1000];
-          const cdMs = ESCALATION[Math.min(count - 1, ESCALATION.length - 1)];
-          const until = Date.now() + cdMs;
-          const cdLabel = cdMs >= 24 * 60 * 60 * 1000 ? `${cdMs / (24 * 60 * 60 * 1000)} 天` : cooldownLabel;
-          await this.quota.blockDoubaoQuota(acc, {
-            resetAt: until,
-            reason: `[render-failed x${count}] 账号被豆包渲染侧标记，冷却 ${cdLabel}`,
-            reply: String(result.reply || '').slice(0, 500),
-          }, Date.now()).catch((e) => this.log(`[video-quota] 记录渲染拒绝冷却失败：${e.message}`));
-          this.log(`[video-gen] 账号 ${acc.name || acc.id} render_failed 第 ${count} 次，冷却 ${cdLabel} 至 ${new Date(until).toLocaleString('zh-CN')}`);
+        // 审核/渲染拒绝（content_rejected / 画布 code=3 render_failed）不算风控：
+        // 保留完整原始报错便于核查，不对账号记风控，也不做 24h/7天 封锁。
+        if (result.code === 'render_failed' || result.code === 'content_rejected') {
+          this.log(`[video-gen] 账号 ${acc.name || acc.id} 触发内容/渲染审核失败（${result.code}，不计风控不封号）：${String(result.rawError || result.error || '').slice(0, 300)}`);
         }
 
         // paid_wall/daily_quota/server_busy/render_failed → 换账号；risk → 换出口 IP；
@@ -729,15 +726,22 @@ class VideoGenerator {
           this.log('[video-gen] ⚠️ python 执行异常（exit≠0 / 无结果）：换下一个账号重试；若全部账号都如此，需排查本机安全软件对 python 子进程的拦截');
         }
         await store.setProgress(id, Math.max(task.progress || 0, 20)).catch(() => {});
-        // 换号属于关键事件：写一条简短日志（详细报文已落盘 video-failures.jsonl）。
+        // 换号属于关键事件：保留完整原始报错，方便排查具体卡点。
         if (typeof store.addLog === 'function') {
+          const rawPart = result.rawError ? `｜原始报错=${String(result.rawError).slice(0, 1500)}` : '';
           await store.addLog(id, {
             level: 'warn',
             stage: task.stage,
-            message: `账号 ${acc.name || acc.id} 失败（${result.code}）：${String(lastError).slice(0, 120)}`,
+            message: `账号 ${acc.name || acc.id} 失败（${result.code}）：${String(lastError).slice(0, 1500)}${rawPart}`,
           }).catch(() => {});
         }
         if (!switchable) {
+          if (result.code === 'content_rejected') {
+            const rawDetail = String(result.rawError || lastError || '').slice(0, 1500);
+            const rawSuffix = rawDetail ? `｜原始报错=${rawDetail}` : '';
+            await store.fail(id, `内容未通过审核，请更换参考素材或提示词后重新提交。${rawSuffix}`);
+            return;
+          }
           await store.fail(id, `生成失败（${result.code}）：${lastError}`);
           return;
         }
@@ -940,8 +944,11 @@ class VideoGenerator {
           name: String((acc && acc.name) || ''),
           loginMethod: String((acc && acc.loginMethod) || ''),
         },
+        channel: String(result.channel || ''),
         code: result.code || 'error',
         error: String(result.error || ''),
+        rawError: String(result.rawError || ''),
+        rawEvents: Array.isArray(result.rawEvents) ? result.rawEvents : [],
         reply: String(result.reply || ''),
         features: result.features || {},
         quotaResetAt: Number(result.quotaResetAt) || 0,
@@ -1188,6 +1195,8 @@ class VideoGenerator {
         ok: false,
         code: doc.code || 'error',
         error: doc.error || '未知错误',
+        rawError: doc.rawError || '',
+        rawEvents: Array.isArray(doc.rawEvents) ? doc.rawEvents : [],
         conversationId: doc.conversationId,
         reply: doc.reply || '',
         features: doc.features || {},
@@ -1245,7 +1254,14 @@ class VideoGenerator {
     this.log(`[video-gen] ${task.taskKey} 生成完成（${result.channel}，vid=${result.vid || '-'}）`);
 
     await this.#sleep(600);
-    if (this.#stopped(await store.get(id).catch(() => null))) return;
+    const curFinish = await store.get(id).catch(() => null);
+    if (this.#stopped(curFinish)) return;
+    if (curFinish && curFinish.stage === 'waiting') {
+      await store.transition(id, 'generating', {
+        note: '并发竞态后已实际出片，恢复到生成阶段完成写回',
+        operator: 'auto-pipeline',
+      }).catch(() => {});
+    }
     await store.transition(id, 'post', {
       note: `后期处理：成品已产出（${result.channel}）`,
       operator: 'auto-pipeline',

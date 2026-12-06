@@ -448,10 +448,12 @@ async def main():
             # 额度耗尽时把豆包侧恢复时间交给 Node 持久化，调度前即可避开该账号，
             # 不再每次都提交后才被拒。其它错误码该字段为 0。
             reset_at = parse_quota_reset_at(reply) if code == "daily_quota" else 0
+            raw_resp = getattr(res, "raw_response", "") or ""
             # 完整请求 + 失败原因 + 命中特征落盘，供后续补充分支路径。
-            append_failure_record(args.result, args, code, msg, reply, conv_id, wm)
+            append_failure_record(args.result, args, code, msg, raw_resp or reply, conv_id, wm)
             result.write({"ok": False, "code": code, "error": msg,
-                          "conversationId": conv_id, "reply": reply[:400],
+                          "conversationId": conv_id, "reply": reply[:4000],
+                          "rawError": raw_resp[:4000] if raw_resp else reply[:4000],
                           "quotaResetAt": reset_at,
                           # confirm_timeout 必须带 conv_id，Node 才能按会话 ID 回查成品
                           "confirmTimeout": bool(getattr(res, "confirm_timeout", False)),
@@ -537,10 +539,10 @@ async def main():
         log(f"完成：{path}（{channel}，耗时 {time.time() - t0:.0f}s）")
     except Exception as e:
         # TimeoutError 等异常的 str() 可能为空，fallback 用 repr 保留类型信息
-        msg = str(e)[:500] or repr(e)[:500]
+        msg = str(e)[:2000] or repr(e)[:2000]
         code, out_msg = classify_error(msg)
         result.write({"ok": False, "code": code, "error": out_msg,
-                      "conversationId": conv_id, "reply": msg[:400]})
+                      "conversationId": conv_id, "reply": msg[:2000], "rawError": msg[:2000]})
         progress.update("failed", note=out_msg[:200])
 
 

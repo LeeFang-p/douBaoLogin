@@ -197,6 +197,7 @@ class ClusterScheduler {
           if (!is25 && prof?.canSeedance25) { reasonCounts.model += 1; return false; }
           if ((accActiveCount.get(String(acc.id)) || 0) >= perAccCap) { reasonCounts.busy += 1; return false; }
           if (this.nurture && this.nurture.isWarmingUp(acc, now)) { reasonCounts.warm += 1; return false; }
+          if (this.nurture && this.nurture.isRiskCooldownPending && this.nurture.isRiskCooldownPending(acc.id, now)) { reasonCounts.cool += 1; return false; }
           if (this.health) {
             if (this.health.getRebindProtectUntil(acc.id) > now) { reasonCounts.warm += 1; return false; }
             if (minGapMs > 0) {
@@ -236,26 +237,29 @@ class ClusterScheduler {
           continue; // 跳过当前卡住的任务，继续分配队列后面的其他可执行任务！
         }
 
-        // 按策略排序：节点空闲度 + 账号健康度
+        // 按策略排序：无风控记录的账号严格优先接单，其次按节点空闲度 + 账号健康度
         const strategy = this.cluster.config.loadBalanceStrategy || 'least_loaded';
         const scored = pool.map((acc) => {
           const slot = slotMap.get(String(acc.boundNodeId));
           const loadRatio = slot ? slot.used / Math.max(1, slot.cap) : 1;
           const h = this.health
             ? this.health.compute({ acc, doubaoBlock: blocks[String(acc.accId || acc.userId || acc.id)] })
-            : { score: 80 };
-          return { acc, slot, loadRatio, healthScore: h.score };
+            : { score: 80, riskCount7d: 0 };
+          const hasRiskHistory = Number(h.riskCount7d || 0) > 0;
+          return { acc, slot, loadRatio, healthScore: h.score, hasRiskHistory };
         });
 
+        const riskCmp = (a, b) => (a.hasRiskHistory ? 1 : 0) - (b.hasRiskHistory ? 1 : 0);
         if (strategy === 'health_first') {
-          scored.sort((a, b) => (b.healthScore - a.healthScore) || (a.loadRatio - b.loadRatio));
+          scored.sort((a, b) => riskCmp(a, b) || (b.healthScore - a.healthScore) || (a.loadRatio - b.loadRatio));
         } else if (strategy === 'round_robin') {
           this.rrCursor = (this.rrCursor + 1) % scored.length;
           const rotated = [...scored.slice(this.rrCursor), ...scored.slice(0, this.rrCursor)];
+          rotated.sort(riskCmp);
           scored.splice(0, scored.length, ...rotated);
         } else {
-          // least_loaded（默认）：优先选负载率最低的节点，其次选健康分最高的账号
-          scored.sort((a, b) => (a.loadRatio - b.loadRatio) || (b.healthScore - a.healthScore));
+          // least_loaded（默认）：无风控记录优先 → 节点负载率最低 → 账号健康分最高
+          scored.sort((a, b) => riskCmp(a, b) || (a.loadRatio - b.loadRatio) || (b.healthScore - a.healthScore));
         }
 
         const pick = scored[0];

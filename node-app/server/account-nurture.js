@@ -335,25 +335,36 @@ class AccountNurtureService {
     if (reason === 'risk-recheck') {
       next.lastRiskRecheckAt = now;
       next.lastRiskRecheckOk = Boolean(res.ok && !res.risk);
+      if (res.ok && !res.risk) {
+        next.riskRecheckPending = false;
+        next.riskCooldownUntil = 0;
+      }
     }
     this.state[acc.id] = next;
     await this.#saveAccountState(acc.id, next);
 
-    // 若闲聊触发风控（710022004/710022002），自动续冷 30 分钟并计入健康度
+    // 若闲聊触发风控（710022004/710022002），自动续冷随机 28~35 分钟并计入健康度
     if (res.risk && this.healthTracker) {
       await this.healthTracker.recordRisk(acc.id, now).catch(() => {});
     }
-    if (res.risk && this.videoQuota) {
-      const coolMs = Math.max(5, Number(this.config.cooldownMinutes) || 30) * 60 * 1000;
+    if (res.risk) {
+      const coolMs = this.randomRiskCooldownMs();
+      const coolMin = Math.round(coolMs / 60000);
       const until = now + coolMs;
-      await this.videoQuota.recordDoubaoBlock(acc, {
-        reason: `${reason === 'risk-recheck' ? '风控冷却复检仍受限' : '日常养号触发风控'}，冷却 ${Math.round(coolMs / 60000)} 分钟`,
-        blockedUntil: until,
-      }).catch(() => {});
+      next.riskRecheckPending = true;
+      next.riskCooldownUntil = until;
+      this.state[acc.id] = next;
+      await this.#saveAccountState(acc.id, next);
+      if (this.videoQuota && typeof this.videoQuota.blockDoubaoQuota === 'function') {
+        await this.videoQuota.blockDoubaoQuota(acc, {
+          reason: `${reason === 'risk-recheck' ? '风控冷却复检仍受限' : '日常养号触发风控'}，静默冷却 ${coolMin} 分钟`,
+          resetAt: until,
+        }, now).catch(() => {});
+      }
       this.riskWatch.set(String(acc.id), until);
-      this.log(`[养号] ${acc.name || acc.id}（${reason}）命中风控，已冷却 ${Math.round(coolMs / 60000)} 分钟`);
+      this.log(`[养号] ${acc.name || acc.id}（${reason}）命中风控，已静默冷却 ${coolMin} 分钟（至 ${new Date(until).toLocaleString('zh-CN')}）`);
     } else if (res.ok) {
-      this.log(`[养号] ${acc.name || acc.id}（${reason}）成功：问「${res.question}」→ 复「${(res.reply || '').slice(0, 30)}」`);
+      this.log(`[养号] ${acc.name || acc.id}（${reason}）成功${reason === 'risk-recheck' ? '（风控解除，恢复接单）' : ''}：问「${res.question}」→ 复「${(res.reply || '').slice(0, 30)}」`);
     } else {
       this.log(`[养号] ${acc.name || acc.id}（${reason}）失败：${res.error}`);
     }
@@ -386,13 +397,33 @@ class AccountNurtureService {
       const target = Math.max(1, Number(this.config.dailyTargetPerAccount) || 1);
       const cap = limit > 0 ? limit : (force ? 10 : this.config.maxPerRound);
 
-      // 避开当前处于风控/额度封锁中的账号 + 集群模式下只养绑定在本机的账号
+      // 避开当前处于风控/额度封锁、冷启动、以及「今日额度已接满（静止养号至 0 点刷新）」的账号
+      // 0 点刷新后仍有剩余额度（尚未接满/未接到单子）的账号才参与日常养号
       const blocks = this.videoQuota ? await this.videoQuota.doubaoBlocks(now).catch(() => ({})) : {};
-      const accounts = (this.accountStore.accounts || []).filter((a) => {
-        if (!a || a.invalid || !a.cookies?.sessionid) return false;
-        if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(a)) return false;
-        const blk = blocks[String(a.accId || a.userId || a.id)];
+      const allOwn = (this.accountStore.accounts || []).filter((a) => (
+        a && !a.invalid && a.cookies?.sessionid
+        && (!this.clusterManager || this.clusterManager.isAccountOwnedBySelf(a))
+      ));
+      const quotaMap = new Map();
+      if (this.videoQuota && typeof this.videoQuota.describeMany === 'function' && allOwn.length) {
+        const qList = await this.videoQuota.describeMany(allOwn, now).catch(() => []);
+        qList.forEach((d) => { if (d && d.accountId) quotaMap.set(String(d.accountId), d); });
+      }
+      const accounts = allOwn.filter((a) => {
+        const key = String(a.accId || a.userId || a.id);
+        const blk = blocks[key];
         if (blk && Number(blk.blockedUntil || 0) > now) return false;
+        if (!force && this.isWarmingUp(a, now)) return false;
+        if (!force && this.isRiskCooldownPending(a.id, now)) return false;
+        if (!force) {
+          const qd = quotaMap.get(key);
+          if (qd) {
+            const quotaDone = qd.dedicatedTo25
+              ? Boolean(qd.vip25Paused)
+              : (Number(qd.used || 0) >= Number(qd.limit || 0) && Number(qd.limit || 0) > 0);
+            if (quotaDone) return false; // 接满当日额度后静止养号，直到 0 点刷新
+          }
+        }
         if (force) return true;
         const st = this.state[a.id];
         if (!st) return true;
@@ -426,6 +457,36 @@ class AccountNurtureService {
     }
   }
 
+  /** 随机风控静默冷却时长：28~35 分钟。 */
+  randomRiskCooldownMs() {
+    return (28 * 60 + Math.floor(Math.random() * (7 * 60 + 1))) * 1000;
+  }
+
+  /** 登记账号进入风控静默冷却：期满前不接单，期满后必须先过 1 次随机闲聊养号复检才恢复接单。 */
+  async scheduleRiskCooldown(acc, { until = 0, reason = '' } = {}) {
+    if (!acc || !acc.id) return 0;
+    const now = Date.now();
+    const targetUntil = Number(until) > now ? Number(until) : (now + this.randomRiskCooldownMs());
+    const prev = this.state[acc.id] || {};
+    this.state[acc.id] = {
+      ...prev,
+      riskRecheckPending: true,
+      riskCooldownUntil: targetUntil,
+      lastRiskReason: String(reason || '').slice(0, 200),
+    };
+    this.riskWatch.set(String(acc.id), targetUntil);
+    await this.#saveAccountState(acc.id, this.state[acc.id]);
+    return targetUntil;
+  }
+
+  /** 是否仍处于风控静默冷却或等待复检恢复（未通过复检前不可接单）。 */
+  isRiskCooldownPending(accId, now = Date.now()) {
+    const st = this.state[String(accId || '')];
+    if (!st) return false;
+    if (st.riskRecheckPending) return true;
+    return Number(st.riskCooldownUntil || 0) > now;
+  }
+
   /** 风控冷却到期自动复检：记录被风控封锁的账号，一旦到点立刻发一条闲聊确认是否解封。 */
   async checkExpiredRiskBlocks() {
     if (this.running || !this.accountStore || !this.videoQuota) return;
@@ -433,17 +494,24 @@ class AccountNurtureService {
     const now = Date.now();
     try {
       const blocks = await this.videoQuota.doubaoBlocks(now).catch(() => ({}));
-      // 1) 记录正在风控冷却的本机账号
+      // 1) 同步正在风控冷却（含服务重启后持久化的 riskRecheckPending）的本机账号
       for (const acc of this.accountStore.accounts || []) {
         if (!acc || acc.invalid) continue;
         if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) continue;
         const key = String(acc.accId || acc.userId || acc.id);
         const blk = blocks[key];
-        if (blk && Number(blk.blockedUntil || 0) > now && /风控|710022004|冷却/.test(String(blk.reason || ''))) {
+        if (blk && Number(blk.blockedUntil || 0) > now && /风控|710022004|risk-cooldown|冷却/.test(String(blk.reason || ''))) {
           this.riskWatch.set(String(acc.id), Number(blk.blockedUntil));
         }
+        const st = this.state[acc.id];
+        if (st && st.riskRecheckPending) {
+          const until = Number(st.riskCooldownUntil || 0);
+          if (!this.riskWatch.has(String(acc.id))) {
+            this.riskWatch.set(String(acc.id), until);
+          }
+        }
       }
-      // 2) 检查刚到期的风控账号 → 自动闲聊复检
+      // 2) 检查刚到期的风控账号 → 自动随机对话养号 1 次复检，无风控即恢复接单
       const dueIds = [];
       for (const [accId, until] of this.riskWatch.entries()) {
         if (until <= now) dueIds.push(accId);
@@ -513,10 +581,10 @@ class AccountNurtureService {
     }, 30 * 60 * 1000);
     if (typeof this.nurtureTimer.unref === 'function') this.nurtureTimer.unref();
 
-    // 每 3 分钟巡检一次是否有风控冷却刚到期需要闲聊复检
+    // 每 1 分钟巡检一次是否有风控冷却（随机 28~35 分钟）刚到期需要闲聊复检
     this.recheckTimer = setInterval(() => {
       this.checkExpiredRiskBlocks().catch(() => {});
-    }, 3 * 60 * 1000);
+    }, 60 * 1000);
     if (typeof this.recheckTimer.unref === 'function') this.recheckTimer.unref();
     this.log('[养号] 新号2h冷启动 + 风控到期自动复检调度器已启动');
   }
