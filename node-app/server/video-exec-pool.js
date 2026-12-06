@@ -363,11 +363,20 @@ tick();
 writeHeartbeat();
 log('已启动，监听队列', QUEUE);
 
-// 启动自检：验证 python 子进程可执行
+// 启动自检：验证 python 子进程可执行（跨平台兼容 Windows .venv 与 Linux python3）
+function resolvePythonBin() {
+  if (process.env.DOUBAO_PYTHON) return process.env.DOUBAO_PYTHON;
+  const winPy = path.join(__dirname, '..', '..', 'doubao-web-mcp', '.venv', 'Scripts', 'python.exe');
+  if (fs.existsSync(winPy)) return winPy;
+  const nixPy = path.join(__dirname, '..', '..', 'doubao-web-mcp', '.venv', 'bin', 'python');
+  if (fs.existsSync(nixPy)) return nixPy;
+  return process.platform === 'win32' ? 'python' : 'python3';
+}
+
 {
   const t0 = Date.now();
   const c = spawn(
-    path.join(__dirname, '..', '..', 'doubao-web-mcp', '.venv', 'Scripts', 'python.exe'),
+    resolvePythonBin(),
     ['-c', "import sys; sys.stdout.write('PYOK'); sys.stdout.flush(); sys.exit(0)"],
     { cwd: path.join(__dirname, '..', '..', 'doubao-web-mcp'), windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } }
   );
