@@ -276,10 +276,15 @@ class BatchRunner extends EventEmitter {
     return { ok: true, concurrency: this.concurrency };
   }
 
-  /** 停止：清空队列并中止所有执行中的任务。 */
+  /** 停止：清空队列并中止所有执行中的任务（同步将排队与在途任务落盘为 stopped）。 */
   stop() {
     this.stopped = true;
+    const queued = this.queue;
     this.queue = [];
+    for (const t of queued) {
+      this.#setTask(t, { status: 'stopped', message: '手动停止' });
+      this.history = [this.#snapshot(t), ...this.history].slice(0, 200);
+    }
     for (const t of this.currents) {
       this.#setTask(t, { status: 'stopped', message: '手动停止' });
     }
