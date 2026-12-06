@@ -891,10 +891,13 @@ export default function VideoTasksView() {
       render: (_, task) => {
         // 排队中/自动分配：账号要到生成阶段才落定，显示「待统一分配」而非空。
         if (!task.accountId) {
+          const isUnassigned = task.status === 'unassigned' || task.stage === 'unassigned';
           return (
-            <span className="vt-cell-muted">
-              {task.status === 'unassigned' || task.stage === 'unassigned' ? '待统一分配' : '自动分配'}
-            </span>
+            <Tooltip title={isUnassigned && task.unassignedReason ? `未分配原因：${task.unassignedReason}` : ''}>
+              <span className="vt-cell-muted">
+                {isUnassigned ? (task.unassignedReason ? '等待资源' : '待统一分配') : '自动分配'}
+              </span>
+            </Tooltip>
           );
         }
         const name = task.accountName || `账号 ${String(task.accountId).slice(-6)}`;
@@ -936,17 +939,34 @@ export default function VideoTasksView() {
       ),
     },
     {
-      title: '耗时',
+      title: '耗时 / 等待',
       key: 'elapsed',
-      width: 96,
-      render: (_, task) => (
-        <div className="vt-cell-elapsed">
-          <span className="mono small">实际 {fmtDuration(task.actualSeconds || task.elapsedSeconds)}</span>
-          <span className="vt-cell-sub mono">
-            预计 {task.estimatedSeconds ? fmtDuration(task.estimatedSeconds) : '——'}
-          </span>
-        </div>
-      ),
+      width: 124,
+      render: (_, task) => {
+        const isWaiting = ['unassigned', 'waiting'].includes(task.status) || ['unassigned', 'waiting'].includes(task.stage);
+        const endWait = task.assignedAt > 0
+          ? Number(task.assignedAt)
+          : (task.startedAt ? Number(task.startedAt) : Date.now());
+        const waitSec = task.createdAt
+          ? Math.max(0, Math.floor(((isWaiting ? Date.now() : endWait) - Number(task.createdAt)) / 1000))
+          : 0;
+        return (
+          <div className="vt-cell-elapsed">
+            {isWaiting ? (
+              <span className="mono small" style={{ color: '#d97706', fontWeight: 600 }}>
+                已等 {fmtDuration(waitSec)}
+              </span>
+            ) : (
+              <span className="mono small">实际 {fmtDuration(task.actualSeconds || task.elapsedSeconds)}</span>
+            )}
+            <span className="vt-cell-sub mono">
+              {isWaiting
+                ? `预计 ${task.estimatedSeconds ? fmtDuration(task.estimatedSeconds) : '——'}`
+                : `等待 ${fmtDuration(waitSec)}`}
+            </span>
+          </div>
+        );
+      },
     },
     {
       title: '更新时间',

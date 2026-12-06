@@ -23,7 +23,7 @@ const DEFAULT_CLUSTER_CONFIG = {
   defaultMaxConcurrency: 1, // 单机默认视频并发（拟人化低并发）
   defaultMaxAccounts: 10, // 单机默认最大绑定有效账号数
   perAccountConcurrency: 1, // 单账号最大并发
-  dispatchIntervalSec: 5, // Leader 扫描待分配任务间隔（秒）
+  dispatchIntervalSec: 2, // Leader 扫描待分配任务间隔（秒，2s 快速响应）
   maxAssignPerRound: 6, // 单轮最大派单数
   dispatchJitterMinSec: 3, // 连续派单最小随机间隔（秒）
   dispatchJitterMaxSec: 12, // 连续派单最大随机间隔（秒）
@@ -100,11 +100,37 @@ class ClusterManager {
     this._onLeaderChange = null;
     this._onBindingSync = null;
     this._getLocalBoundCount = null;
+    this._outboundLock = Promise.resolve();
+    this._lastOutboundAt = 0;
+    this._lastAccountDigest = null;
+    this.ipDriftAlert = null;
+    this._onIpChanged = null;
+    this._onRuntimeSync = null;
   }
 
-  setBindingSyncHandler({ getLocalBoundCount, syncAccounts } = {}) {
+  setBindingSyncHandler({ getLocalBoundCount, syncAccounts, syncRuntime } = {}) {
     this._getLocalBoundCount = typeof getLocalBoundCount === 'function' ? getLocalBoundCount : null;
     this._onBindingSync = typeof syncAccounts === 'function' ? syncAccounts : null;
+    this._onRuntimeSync = typeof syncRuntime === 'function' ? syncRuntime : null;
+  }
+
+  setIpChangeHandler(fn) {
+    this._onIpChanged = typeof fn === 'function' ? fn : null;
+  }
+
+  /** 同机出站轻量请求串行节流，避免后台养号/巡检与生视频请求在同一毫秒并发打到豆包。 */
+  async paceOutboundRequest(minGapMs = 1500) {
+    const prev = this._outboundLock;
+    let release;
+    this._outboundLock = new Promise((r) => { release = r; });
+    await prev.catch(() => {});
+    try {
+      const wait = (this._lastOutboundAt + minGapMs) - Date.now();
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+      this._lastOutboundAt = Date.now();
+    } finally {
+      release();
+    }
   }
 
   setCommandHandler(fn) {
@@ -114,24 +140,32 @@ class ClusterManager {
   async #loadCircuits() {
     if (!this.db) return this.circuits || {};
     try {
-      const saved = await this.db.getSetting(NODE_CIRCUIT_KEY, {});
+      const saved = typeof this.db.listNodeCircuits === 'function'
+        ? await this.db.listNodeCircuits()
+        : await this.db.getSetting(NODE_CIRCUIT_KEY, {});
       if (saved && typeof saved === 'object') this.circuits = { ...saved };
     } catch { /* ignore */ }
     return this.circuits || {};
   }
 
-  async #saveCircuits() {
-    if (this.db) await this.db.setSetting(NODE_CIRCUIT_KEY, this.circuits || {}).catch(() => {});
+  async #saveNodeCircuit(nid, obj) {
+    if (!this.db || !nid) return;
+    if (typeof this.db.saveNodeCircuit === 'function') {
+      await this.db.saveNodeCircuit(nid, obj).catch(() => {});
+    } else {
+      await this.db.setSetting(NODE_CIRCUIT_KEY, this.circuits || {}).catch(() => {});
+    }
   }
 
   async recordNodeRisk(nodeId, accId, now = Date.now()) {
     const nid = String(nodeId || this.nodeId);
     const threshold = Number(this.config.nodeCircuitRiskThreshold) || 0;
     if (!nid || threshold <= 0) return { tripped: false, circuitUntil: 0 };
-    await this.#loadCircuits();
+    const cur = this.db && typeof this.db.getNodeCircuit === 'function'
+      ? await this.db.getNodeCircuit(nid).catch(() => ({ events: [], circuitUntil: 0 }))
+      : ((this.circuits && this.circuits[nid]) || { events: [], circuitUntil: 0 });
     const winMs = Math.max(1, Number(this.config.nodeCircuitWindowMin) || 10) * 60_000;
     const coolMs = Math.max(1, Number(this.config.nodeCircuitCooldownMin) || 20) * 60_000;
-    const cur = (this.circuits && this.circuits[nid]) || { events: [], circuitUntil: 0 };
     const events = [...(cur.events || []).filter((e) => now - Number(e.at || 0) <= winMs), { accId: String(accId), at: now }].slice(-20);
     const distinctAccs = new Set(events.map((e) => e.accId).filter(Boolean)).size;
     let circuitUntil = Number(cur.circuitUntil || 0);
@@ -141,17 +175,18 @@ class ClusterManager {
       tripped = true;
       this.log(`[节点熔断] 节点 ${nid} 在 ${this.config.nodeCircuitWindowMin} 分钟内有 ${distinctAccs} 个不同账号触发风控，暂停派单 ${this.config.nodeCircuitCooldownMin} 分钟`);
     }
-    this.circuits = { ...(this.circuits || {}), [nid]: { events, circuitUntil } };
-    await this.#saveCircuits();
+    const nextObj = { events, circuitUntil };
+    this.circuits = { ...(this.circuits || {}), [nid]: nextObj };
+    await this.#saveNodeCircuit(nid, nextObj);
     return { tripped, circuitUntil, distinctAccs };
   }
 
   async clearNodeCircuit(nodeId) {
     const nid = String(nodeId || '');
     if (!nid) return;
-    await this.#loadCircuits();
-    this.circuits = { ...(this.circuits || {}), [nid]: { events: [], circuitUntil: 0 } };
-    await this.#saveCircuits();
+    const nextObj = { events: [], circuitUntil: 0 };
+    this.circuits = { ...(this.circuits || {}), [nid]: nextObj };
+    await this.#saveNodeCircuit(nid, nextObj);
     this.log(`[节点熔断] 已手动解除节点 ${nid} 的 IP 熔断`);
   }
 
@@ -258,11 +293,16 @@ class ClusterManager {
 
   async init() {
     await this.loadConfig();
-    // 异步探测出口 IP（不阻塞启动）
-    this.#probePublicIp().then((ip) => { if (ip) this.publicIp = ip; }).catch(() => {});
-
     const existingCount = await this.db.countClusterNodes();
     const existingSelf = await this.db.getClusterNode(this.nodeId);
+    // 继承上次记录的公网 IP，立即探测当前公网 IP，感知重拨/换代理导致的 IP 漂移
+    this.publicIp = String(existingSelf?.hostInfo?.publicIp || '');
+    this.#probePublicIp().then((ip) => {
+      if (ip && this.publicIp && ip !== this.publicIp) {
+        this.#handlePublicIpDrift(this.publicIp, ip).catch(() => {});
+      }
+      if (ip) this.publicIp = ip;
+    }).catch(() => {});
     // 首次升级部署（节点表为空）→ 当前主力机默认启用并自动认领历史未绑定账号；
     // 此后所有新增机器默认 enabled = autoEnableNewNode（默认 false，待管理员手动启用）。
     const isBootstrap = existingCount === 0;
@@ -343,13 +383,26 @@ class ClusterManager {
     return { nodeId: node.nodeId, nodeName: node.nodeName, currentCount, maxAccounts: node.maxAccounts };
   }
 
+  async #handlePublicIpDrift(oldIp, newIp) {
+    this.ipDriftAlert = { oldIp, newIp, at: Date.now() };
+    this.log(`[集群安全] 检测到本机出口 IP 变化：${oldIp} → ${newIp}，正在触发本机账号新 IP 保护期`);
+    if (typeof this._onIpChanged === 'function') {
+      await this._onIpChanged({ nodeId: this.nodeId, oldIp, newIp }).catch(() => {});
+    }
+  }
+
   async heartbeat() {
     try {
       await this.loadConfig();
-      if (!this.publicIp || Date.now() - Number(this._lastPublicIpAt || 0) > 30 * 60_000) {
+      if (!this.publicIp || Date.now() - Number(this._lastPublicIpAt || 0) > 15 * 60_000) {
         this._lastPublicIpAt = Date.now();
         const ip = await this.#probePublicIp().catch(() => '');
-        if (ip) this.publicIp = ip;
+        if (ip) {
+          if (this.publicIp && ip !== this.publicIp) {
+            await this.#handlePublicIpDrift(this.publicIp, ip);
+          }
+          this.publicIp = ip;
+        }
       }
       const freshSelf = await this.db.getClusterNode(this.nodeId);
       const enabled = freshSelf ? freshSelf.enabled : false;
@@ -383,13 +436,34 @@ class ClusterManager {
         if (typeof this._onLeaderChange === 'function') this._onLeaderChange(this.isLeader);
       }
 
-      // 若 DB 中本机绑定账号数与本机内存不一致（如 Leader 触发了离线迁出/上线迁回），立即同步内存
-      if (this._getLocalBoundCount && this._onBindingSync) {
+      // 全量摘要同步（总数 + MAX(updated_at) + 失效数）：哪怕换绑/刷新 CK 数量没变也能立刻感知并同步内存
+      if (this._onBindingSync && typeof this.db.getDoubaoAccountSyncDigest === 'function') {
+        const digest = await this.db.getDoubaoAccountSyncDigest().catch(() => null);
+        if (digest) {
+          const prev = this._lastAccountDigest;
+          this._lastAccountDigest = digest;
+          const changed = prev && (
+            prev.total !== digest.total
+            || prev.maxUpdatedAt !== digest.maxUpdatedAt
+            || prev.invalidCount !== digest.invalidCount
+          );
+          if (changed) {
+            this.log(`[集群] 检测到账号库更新（total=${digest.total}, updatedAt=${digest.maxUpdatedAt}），自动同步本机内存与运行态`);
+            await this._onBindingSync().catch(() => {});
+            if (this._onRuntimeSync) await this._onRuntimeSync().catch(() => {});
+          }
+        }
+      } else if (this._getLocalBoundCount && this._onBindingSync) {
         const localCount = this._getLocalBoundCount(this.nodeId);
         if (localCount !== boundCount) {
           this.log(`[集群] 检测到本机绑定账号数变化（内存 ${localCount} / DB ${boundCount}），自动同步账号列表`);
           await this._onBindingSync().catch(() => {});
         }
+      }
+      // 定期（每 60s）刷新运行态缓存，保证控制台看到别机最新养号/健康度/特惠结果
+      if (this._onRuntimeSync && Date.now() - Number(this._lastRuntimeSyncAt || 0) > 60_000) {
+        this._lastRuntimeSyncAt = Date.now();
+        await this._onRuntimeSync().catch(() => {});
       }
     } catch (e) {
       this.log(`[集群] 心跳上报异常：${e.message}`);

@@ -34,6 +34,12 @@ class ClusterScheduler {
     this.pendingWake = false;
     this.rrCursor = 0;
     this.lastFailoverSweepAt = 0;
+    this.nodeNextDispatchAt = new Map(); // nodeId -> 下一次允许派单时间戳（实现 dispatchJitter）
+    this.unassignedReasons = new Map(); // taskId -> 最近一轮未能分配的原因（透出到前端）
+  }
+
+  getUnassignedReason(taskId) {
+    return this.unassignedReasons.get(String(taskId || '')) || '';
   }
 
   triggerNow() {
@@ -42,7 +48,7 @@ class ClusterScheduler {
       this.pendingWake = true;
       return;
     }
-    setTimeout(() => this.tick().catch(() => {}), 350);
+    setTimeout(() => this.tick().catch(() => {}), 80);
   }
 
   start() {
@@ -87,21 +93,45 @@ class ClusterScheduler {
       if (now - this.lastFailoverSweepAt >= 30_000) {
         this.lastFailoverSweepAt = now;
         nodes = await this.cluster.listNodesEnriched();
-        const activeRes = await this.db.listVideoTasks({ limit: 100, offset: 0 });
-        activeTasks = activeRes.tasks || [];
+        activeTasks = typeof this.db.listActiveVideoTasksForDispatch === 'function'
+          ? await this.db.listActiveVideoTasksForDispatch()
+          : ((await this.db.listVideoTasks({ limit: 100, offset: 0 })).tasks || []);
         await this.#syncOfflineFailoverAndRestore(now, nodes, activeTasks);
       }
 
-      // 2) 拉取待分配任务
+      // 2) 拉取足够多的待分配任务（上限 50），避免前几条缺 VIP 的 2.5 任务把后面的 2.0 Fast 任务卡死（消除队头阻塞）
       const maxRound = Math.max(1, Number(this.cluster.config.maxAssignPerRound) || 6);
-      const { tasks: unassigned } = await this.db.listVideoTasks({
-        status: 'unassigned',
-        limit: maxRound,
-        offset: 0,
-      });
-      if (!unassigned.length) return;
+      const scanLimit = Math.max(maxRound * 5, 50);
+      const unassigned = typeof this.db.listUnassignedVideoTasks === 'function'
+        ? await this.db.listUnassignedVideoTasks(scanLimit)
+        : ((await this.db.listVideoTasks({ status: 'unassigned', limit: scanLimit, offset: 0 })).tasks || []);
+      if (!unassigned.length) {
+        this.unassignedReasons.clear();
+        return;
+      }
 
-      // 3) 在线且已启用、非排空的节点容量表
+      // 3) 实时统计各账号、各节点在途占槽（直接查 SQL queued+running，绕过 15s 心跳滞后与 5s 列表缓存）
+      if (!activeTasks) {
+        activeTasks = typeof this.db.listActiveVideoTasksForDispatch === 'function'
+          ? await this.db.listActiveVideoTasksForDispatch()
+          : ((await this.db.listVideoTasks({ limit: 100, offset: 0 })).tasks || []);
+      }
+      const accActiveCount = new Map();
+      const nodeDbRunningCount = new Map();
+      for (const at of activeTasks) {
+        if (['queued', 'running'].includes(at.status)) {
+          if (at.accountId) {
+            const aid = String(at.accountId);
+            accActiveCount.set(aid, (accActiveCount.get(aid) || 0) + 1);
+          }
+          if (at.assignedNodeId) {
+            const nid = String(at.assignedNodeId);
+            nodeDbRunningCount.set(nid, (nodeDbRunningCount.get(nid) || 0) + 1);
+          }
+        }
+      }
+
+      // 4) 在线且已启用、非排空、未熔断的节点容量表（取 heartbeat runningCount 与 DB 实时在途数的较大值）
       if (!nodes) nodes = await this.cluster.listNodesEnriched();
       const nodeMap = new Map();
       const slotMap = new Map();
@@ -110,72 +140,101 @@ class ClusterScheduler {
         // 跳过未启用、离线、排空中、或正处于 IP 风控熔断中的节点
         if (n.online && n.enabled && n.status !== 'draining' && !(n.circuitUntil > now)) {
           const cap = Math.max(1, Number(n.maxConcurrency || this.cluster.config.defaultMaxConcurrency || 1));
-          const free = Math.max(0, cap - Number(n.runningCount || 0));
-          slotMap.set(n.nodeId, { node: n, free, cap, used: Number(n.runningCount || 0) });
+          const used = Math.max(Number(n.runningCount || 0), nodeDbRunningCount.get(String(n.nodeId)) || 0);
+          const free = Math.max(0, cap - used);
+          slotMap.set(n.nodeId, { node: n, free, cap, used });
         }
       }
-      if (!slotMap.size) return;
+      if (!slotMap.size) {
+        for (const t of unassigned) {
+          this.unassignedReasons.set(String(t.id), '当前无在线且已启用/未熔断的执行节点');
+        }
+        return;
+      }
 
-      // 4) 加载账号与当前封锁/在途占用情况
+      // 5) 加载有效账号与当前封锁情况
       const allAccounts = (this.accounts?.accounts || []).filter(
         (a) => a && !a.invalid && a.cookies?.sessionid,
       );
-      if (!allAccounts.length) return;
-      const blocks = this.quota ? await this.quota.doubaoBlocks(now).catch(() => ({})) : {};
-      const busyAccIds = new Set();
-      // 查询当前已在途（queued/running）占用的账号，保证单账号并发=1
-      if (!activeTasks) {
-        const activeRes = await this.db.listVideoTasks({ limit: 100, offset: 0 });
-        activeTasks = activeRes.tasks || [];
-      }
-      for (const at of activeTasks) {
-        if (['queued', 'running'].includes(at.status) && at.accountId) {
-          busyAccIds.add(String(at.accountId));
+      if (!allAccounts.length) {
+        for (const t of unassigned) {
+          this.unassignedReasons.set(String(t.id), '号池暂无有效账号');
         }
+        return;
       }
+      const blocks = this.quota ? await this.quota.doubaoBlocks(now).catch(() => ({})) : {};
 
       const leaseMs = Math.max(5, Number(this.cluster.config.leaseTimeoutMin) || 20) * 60_000;
       const maxSwitches = Math.max(1, Number(this.cluster.config.maxAccountSwitches) || 5);
+      const perAccCap = Math.max(1, Number(this.cluster.config.perAccountConcurrency) || 1);
+      const jitterMin = Math.max(0, Number(this.cluster.config.dispatchJitterMinSec ?? 3));
+      const jitterMax = Math.max(jitterMin, Number(this.cluster.config.dispatchJitterMaxSec ?? 12));
+
+      let assignedCount = 0;
+      const activeUnassignedIds = new Set(unassigned.map((t) => String(t.id)));
+      for (const k of this.unassignedReasons.keys()) {
+        if (!activeUnassignedIds.has(k)) this.unassignedReasons.delete(k);
+      }
 
       for (const task of unassigned) {
+        if (assignedCount >= maxRound) break;
         const tried = new Set((Array.isArray(task.triedAccounts) ? task.triedAccounts : []).map(String));
         if (tried.size >= maxSwitches) {
           await this.videoTasks.fail(task.id, `已连续换号 ${tried.size} 次仍失败，请检查提示词或号池状态`).catch(() => {});
+          this.unassignedReasons.delete(String(task.id));
           continue;
         }
 
         const is25 = /2\.?5|v2\.?5/i.test(String(task.model || ''));
         const minGapMs = Math.max(0, Number(this.cluster.config.perAccountMinGapSec) || 0) * 1000;
-        // 筛选绑定在「在线+已启用+未熔断+有空闲并发槽位」节点上的健康账号
+        let reasonCounts = { model: 0, warm: 0, cool: 0, gap: 0, slot: 0, quota: 0, busy: 0 };
+
+        // 筛选绑定在「在线+已启用+未熔断+有空闲并发槽位+未处抖动冷却」节点上的健康账号
         let pool = allAccounts.filter((acc) => {
           if (tried.has(String(acc.id))) return false;
-          if (busyAccIds.has(String(acc.id))) return false;
-          if (this.nurture && this.nurture.isWarmingUp(acc, now)) return false;
+          const prof = this.inspector ? this.inspector.getProfile(acc.id) : null;
+          if (is25 && !prof?.canSeedance25) { reasonCounts.model += 1; return false; }
+          if (!is25 && prof?.canSeedance25) { reasonCounts.model += 1; return false; }
+          if ((accActiveCount.get(String(acc.id)) || 0) >= perAccCap) { reasonCounts.busy += 1; return false; }
+          if (this.nurture && this.nurture.isWarmingUp(acc, now)) { reasonCounts.warm += 1; return false; }
           if (this.health) {
-            if (this.health.getRebindProtectUntil(acc.id) > now) return false;
+            if (this.health.getRebindProtectUntil(acc.id) > now) { reasonCounts.warm += 1; return false; }
             if (minGapMs > 0) {
               const lastV = this.health.getLastVideoAt(acc.id);
-              if (lastV > 0 && (now - lastV) < minGapMs) return false;
+              if (lastV > 0 && (now - lastV) < minGapMs) { reasonCounts.gap += 1; return false; }
             }
           }
+          const blk = blocks[String(acc.accId || acc.userId || acc.id)];
+          if (blk && Number(blk.blockedUntil || 0) > now) { reasonCounts.cool += 1; return false; }
           const bNodeId = String(acc.boundNodeId || '');
           const slot = slotMap.get(bNodeId);
-          if (!slot || slot.free <= 0) return false;
-          const prof = this.inspector ? this.inspector.getProfile(acc.id) : null;
-          if (is25 && !prof?.canSeedance25) return false;
-          if (!is25 && prof?.canSeedance25) return false;
-          const blk = blocks[String(acc.accId || acc.userId || acc.id)];
-          if (blk && Number(blk.blockedUntil || 0) > now) return false;
+          const nextDue = this.nodeNextDispatchAt.get(bNodeId) || 0;
+          if (!slot || slot.free <= 0 || nextDue > now) { reasonCounts.slot += 1; return false; }
           return true;
         });
 
         // 2.0 Fast 走配额筛选
         if (pool.length && this.quota && this.quota.isLimitedModel(task.model)) {
+          const preLen = pool.length;
           const q = await this.quota.eligible(pool, task.model, now).catch(() => ({ eligible: [] }));
           pool = q.eligible || [];
+          if (preLen > 0 && !pool.length) reasonCounts.quota = preLen;
         }
 
-        if (!pool.length) continue;
+        if (!pool.length) {
+          const parts = [];
+          if (is25 && reasonCounts.model && reasonCounts.cool === 0 && reasonCounts.busy === 0) {
+            parts.push('暂无已开通 2.5 付费会员账号');
+          }
+          if (reasonCounts.quota > 0) parts.push(`${reasonCounts.quota} 个账号今日/本周额度已满`);
+          if (reasonCounts.cool > 0) parts.push(`${reasonCounts.cool} 个账号风控/额度冷却中`);
+          if (reasonCounts.warm > 0) parts.push(`${reasonCounts.warm} 个账号冷启动/换绑保护中`);
+          if (reasonCounts.gap > 0) parts.push(`${reasonCounts.gap} 个账号处于防连击间隔`);
+          if (reasonCounts.busy > 0) parts.push(`${reasonCounts.busy} 个账号正在执行任务`);
+          if (reasonCounts.slot > 0) parts.push(`${reasonCounts.slot} 个账号所属节点满载或派单抖动等待中`);
+          this.unassignedReasons.set(String(task.id), parts.join('；') || '暂无可用健康账号，等待资源释放');
+          continue; // 跳过当前卡住的任务，继续分配队列后面的其他可执行任务！
+        }
 
         // 按策略排序：节点空闲度 + 账号健康度
         const strategy = this.cluster.config.loadBalanceStrategy || 'least_loaded';
@@ -206,9 +265,15 @@ class ClusterScheduler {
           leaseUntil: now + leaseMs,
         });
         if (ok) {
+          assignedCount += 1;
+          this.unassignedReasons.delete(String(task.id));
           pick.slot.free -= 1;
           pick.slot.used += 1;
-          busyAccIds.add(String(pick.acc.id));
+          accActiveCount.set(String(pick.acc.id), (accActiveCount.get(String(pick.acc.id)) || 0) + 1);
+          if (jitterMax > 0) {
+            const jitterSec = jitterMin + Math.random() * (jitterMax - jitterMin);
+            this.nodeNextDispatchAt.set(String(pick.acc.boundNodeId), now + Math.round(jitterSec * 1000));
+          }
           await this.videoTasks.addLog(task.id, {
             level: 'info',
             stage: 'queued',

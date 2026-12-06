@@ -403,6 +403,15 @@ class Db {
       );
       CREATE INDEX IF NOT EXISTS idx_dl_node_commands_target ON dl_node_commands(target_node_id, status);
 
+      -- 按账号分片存储运行态（profile / nurture / health），杜绝多机并发写 dl_settings 互相覆盖
+      CREATE TABLE IF NOT EXISTS dl_account_runtime_state (
+        acc_id      TEXT PRIMARY KEY,
+        profile     TEXT NOT NULL DEFAULT '{}',
+        nurture     TEXT NOT NULL DEFAULT '{}',
+        health      TEXT NOT NULL DEFAULT '{}',
+        updated_at  BIGINT NOT NULL DEFAULT 0
+      );
+
       CREATE TABLE IF NOT EXISTS dl_users (
         id            SERIAL PRIMARY KEY,
         username      TEXT UNIQUE NOT NULL,
@@ -1562,25 +1571,25 @@ class Db {
     const where = [];
     const vals = {};
     if (status) {
-      where.push('status = @status');
+      where.push('t.status = @status');
       vals.status = status;
     }
     if (stage) {
-      where.push('stage = @stage');
+      where.push('t.stage = @stage');
       vals.stage = stage;
     }
     // 对外固定六种状态：筛选与统计共用同一条 CASE，保证和前端展示口径逐字一致。
     if (viewStatus && VIEW_STATUS_KEYS.includes(viewStatus)) {
-      where.push(`(${VIEW_STATUS_CASE}) = @viewStatus`);
+      where.push(`(${VIEW_STATUS_CASE.replace(/\b(status|stage)\b/g, 't.$1')}) = @viewStatus`);
       vals.viewStatus = viewStatus;
     }
     if (submitter) {
-      where.push('submitter = @submitter');
+      where.push('t.submitter = @submitter');
       vals.submitter = submitter;
     }
     if (q) {
       // PG 的 LIKE 区分大小写，用 ILIKE 对齐 SQLite 的行为
-      where.push('(title ILIKE @q OR task_key ILIKE @q OR prompt ILIKE @q OR submitter ILIKE @q)');
+      where.push('(t.title ILIKE @q OR t.task_key ILIKE @q OR t.prompt ILIKE @q OR t.submitter ILIKE @q)');
       vals.q = `%${q}%`;
     }
     const lim = Number(limit) || 100;
@@ -1602,7 +1611,7 @@ class Db {
       `SELECT ${listColumns}
        FROM dl_video_tasks t
        LEFT JOIN dl_doubao_accounts a ON a.acc_id = t.account_id
-       ${clause.replace(/\b(status|stage|submitter|title|task_key|prompt)\b/g, 't.$1')}
+       ${clause}
        ORDER BY t.created_at DESC, t.id DESC LIMIT @limit OFFSET @offset`,
       { ...vals, limit: lim, offset: off },
     );
@@ -1723,6 +1732,162 @@ class Db {
     await this.ready;
     const r = await this.#query('SELECT COUNT(*)::int AS n FROM dl_cluster_nodes');
     return Number(r.rows[0]?.n || 0);
+  }
+
+  /** 获取账号表摘要（总数 + 最大更新时间），供多机检测 Cookie/失效/迁入变更，不仅依赖数量比对。 */
+  async getDoubaoAccountSyncDigest() {
+    await this.ready;
+    const r = await this.#query(
+      `SELECT COUNT(*)::int AS total,
+              COALESCE(MAX(updated_at), 0)::bigint AS max_updated,
+              COUNT(*) FILTER (WHERE invalid = 1)::int AS invalid_count
+       FROM dl_doubao_accounts`,
+    );
+    return {
+      total: Number(r.rows[0]?.total || 0),
+      maxUpdatedAt: Number(r.rows[0]?.max_updated || 0),
+      invalidCount: Number(r.rows[0]?.invalid_count || 0),
+    };
+  }
+
+  /** 首次迁移旧 dl_settings 大 JSON 到按 acc_id 分片的 dl_account_runtime_state，并返回全部状态。 */
+  async loadAccountRuntimeStates() {
+    await this.ready;
+    let { rows } = await this.#query('SELECT acc_id, profile, nurture, health FROM dl_account_runtime_state');
+    if (rows.length === 0) {
+      const [legacyProf, legacyNurt, legacyHealth] = await Promise.all([
+        this.getSetting('account_profiles', {}),
+        this.getSetting('nurture_state', {}),
+        this.getSetting('account_health_stats', {}),
+      ]);
+      const allIds = new Set([
+        ...Object.keys(legacyProf && typeof legacyProf === 'object' ? legacyProf : {}),
+        ...Object.keys(legacyNurt && typeof legacyNurt === 'object' ? legacyNurt : {}),
+        ...Object.keys(legacyHealth && typeof legacyHealth === 'object' ? legacyHealth : {}),
+      ]);
+      const now = Date.now();
+      for (const accId of allIds) {
+        if (!accId) continue;
+        await this.#query(
+          `INSERT INTO dl_account_runtime_state (acc_id, profile, nurture, health, updated_at)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (acc_id) DO NOTHING`,
+          [
+            String(accId),
+            JSON.stringify(legacyProf?.[accId] || {}),
+            JSON.stringify(legacyNurt?.[accId] || {}),
+            JSON.stringify(legacyHealth?.[accId] || {}),
+            now,
+          ],
+        ).catch(() => {});
+      }
+      if (allIds.size > 0) {
+        rows = (await this.#query('SELECT acc_id, profile, nurture, health FROM dl_account_runtime_state')).rows;
+      }
+    }
+    const profiles = {};
+    const nurtureStates = {};
+    const healthStats = {};
+    for (const r of rows) {
+      const id = String(r.acc_id || '');
+      if (!id) continue;
+      const p = safeParse(r.profile, {});
+      const n = safeParse(r.nurture, {});
+      const h = safeParse(r.health, {});
+      if (p && Object.keys(p).length) profiles[id] = p;
+      if (n && Object.keys(n).length) nurtureStates[id] = n;
+      if (h && Object.keys(h).length) healthStats[id] = h;
+    }
+    return { profiles, nurtureStates, healthStats };
+  }
+
+  /** 按账号粒度原子更新运行态单列，多机并发写互不覆盖。 */
+  async upsertAccountRuntimeField(accId, field, value) {
+    await this.ready;
+    if (!['profile', 'nurture', 'health'].includes(field)) {
+      throw new Error(`非法 runtime field: ${field}`);
+    }
+    const id = String(accId || '');
+    if (!id) return;
+    const now = Date.now();
+    const json = JSON.stringify(value && typeof value === 'object' ? value : {});
+    await this.#query(
+      `INSERT INTO dl_account_runtime_state (acc_id, ${field}, updated_at)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (acc_id) DO UPDATE SET ${field} = EXCLUDED.${field}, updated_at = EXCLUDED.updated_at`,
+      [id, json, now],
+    );
+  }
+
+  async deleteOrphanAccountRuntimeStates(activeIds = []) {
+    await this.ready;
+    const ids = Array.from(activeIds || []).map(String).filter(Boolean);
+    if (!ids.length) return 0;
+    const r = await this.#query(
+      `DELETE FROM dl_account_runtime_state WHERE NOT (acc_id = ANY($1::text[]))`,
+      [ids],
+    ).catch(() => ({ rowCount: 0 }));
+    return Number(r.rowCount || 0);
+  }
+
+  /** 单节点 IP 熔断读写（按 nodeId 独立 key 存储，多机互不覆盖）。 */
+  async getNodeCircuit(nodeId) {
+    await this.ready;
+    const key = `cluster_node_circuit:${String(nodeId)}`;
+    return this.getSetting(key, { events: [], circuitUntil: 0 });
+  }
+
+  async saveNodeCircuit(nodeId, circuitObj) {
+    await this.ready;
+    const key = `cluster_node_circuit:${String(nodeId)}`;
+    return this.setSetting(key, circuitObj || { events: [], circuitUntil: 0 });
+  }
+
+  async listNodeCircuits() {
+    await this.ready;
+    const r = await this.#query(`SELECT key, value FROM dl_settings WHERE key LIKE 'cluster_node_circuit:%'`);
+    const out = {};
+    for (const row of r.rows) {
+      const nid = String(row.key || '').replace(/^cluster_node_circuit:/, '');
+      if (nid) out[nid] = safeParse(row.value, { events: [], circuitUntil: 0 });
+    }
+    return out;
+  }
+
+  /** 调度专用的待分配任务列表（不受分页缓存与小 limit 阻塞：重试优先、先到先得）。 */
+  async listUnassignedVideoTasks(limit = 50) {
+    await this.ready;
+    const { rows } = await this.#query(
+      `SELECT id, task_key, title, status, stage, progress, submitter, account_id,
+              assigned_node_id, assigned_at, lease_until, tried_accounts,
+              model, params, estimated_seconds, actual_seconds, output_url, thumbnail_url,
+              resolution, duration_seconds, retry_count, max_retries, started_at, finished_at,
+              created_at, updated_at
+       FROM dl_video_tasks
+       WHERE status = 'unassigned'
+       ORDER BY retry_count DESC, created_at ASC, id ASC
+       LIMIT $1`,
+      [Math.max(1, Math.min(200, Number(limit) || 50))],
+    );
+    return rows.map((r) => rowToVideoTask(r, { summary: true }));
+  }
+
+  /** 调度专用的实时在途任务占槽查询（绕过列表 5s 缓存且不截断 100 条）。 */
+  async listActiveVideoTasksForDispatch() {
+    await this.ready;
+    const { rows } = await this.#query(
+      `SELECT id, account_id, assigned_node_id, status, stage, model
+       FROM dl_video_tasks
+       WHERE status IN ('queued', 'running')`,
+    );
+    return rows.map((r) => ({
+      id: r.id,
+      accountId: String(r.account_id || ''),
+      assignedNodeId: String(r.assigned_node_id || ''),
+      status: r.status,
+      stage: r.stage,
+      model: r.model || '',
+    }));
   }
 
   async upsertClusterNode(node) {
@@ -2005,7 +2170,7 @@ class Db {
     ];
     if (taskCut > 0) {
       queries.push(
-        this.#query(`DELETE FROM dl_video_tasks WHERE status IN ('done','failed','cancelled') AND updated_at IS NOT NULL AND updated_at < $1`, [taskCut]).catch(() => ({ rowCount: 0 })),
+        this.#query(`DELETE FROM dl_video_tasks WHERE status IN ('done','success','failed','canceled','cancelled') AND updated_at IS NOT NULL AND updated_at < $1`, [taskCut]).catch(() => ({ rowCount: 0 })),
         this.#query(`DELETE FROM dl_batch_tasks WHERE status != 'running' AND updated_at IS NOT NULL AND updated_at < $1`, [taskCut]).catch(() => ({ rowCount: 0 })),
       );
     }
