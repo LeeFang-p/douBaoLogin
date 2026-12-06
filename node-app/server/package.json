@@ -6,11 +6,20 @@
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
-    "dev": "node --watch index.js"
+    "dev": "node --watch index.js",
+    "seed:video-tasks": "node seed-video-tasks.js",
+    "test:video-tasks": "node test-video-tasks.js",
+    "test:video-quota": "node test-video-quota.js",
+    "test:video-dewatermark": "node test-video-dewatermark.js",
+    "test:fingerprint": "node --test test/fingerprint.test.js",
+    "smoke:browser": "node test/smoke-browser.js",
+    "smoke:passport": "node test/smoke-passport.js"
   },
   "dependencies": {
+    "better-sqlite3": "^13.2.0",
     "cors": "^2.8.5",
     "express": "^4.21.2",
+    "pg": "^8.16.3",
     "undici": "^6.21.0"
   }
 }

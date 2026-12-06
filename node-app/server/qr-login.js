@@ -36,14 +36,20 @@ class QrLoginManager {
   }
 
   /** 生成二维码（同一 token 有效期内复用，不重复请求）。 */
-  async start({ cookieFile = 'doubao_cookies.json' } = {}) {
+  async start({ cookieFile = 'doubao_cookies.json', profileDir } = {}) {
     if (this.busy) throw new Error('扫码登录正在进行中，请稍候');
-    if (this.state && this.state.token && Date.now() < this.state.expireAt - 5000) {
+    const effectiveProfile = profileDir || this.profileDir;
+    if (
+      effectiveProfile === this.profileDir &&
+      this.state &&
+      this.state.token &&
+      Date.now() < this.state.expireAt - 5000
+    ) {
       return { ...this.state, image: this.state.image, reused: true };
     }
 
     this.busy = true;
-    const transport = getSharedTransport({ profileDir: this.profileDir });
+    const transport = getSharedTransport({ profileDir: effectiveProfile });
     try {
       const res = await transport.request({ url: QR_GET_URL, method: 'GET' });
       const json = JSON.parse(res.text || '{}');
@@ -134,7 +140,7 @@ class QrLoginManager {
 
       let accountId = '';
       if (typeof this.onAccount === 'function') {
-        accountId = await this.onAccount({ user, cookies, cookieFile: this.state.cookieFile }).catch((err) => {
+        accountId = await this.onAccount({ user, cookies, cookieFile: this.state.cookieFile, loginMethod: 'doubao_qr' }).catch((err) => {
           this.log(`[扫码] 账号登记失败：${err.message}`);
           return '';
         });

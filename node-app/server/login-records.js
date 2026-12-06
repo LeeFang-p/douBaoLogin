@@ -3,7 +3,8 @@
 /**
  * 登录会话记录库
  * - 每次登录成功（豆包短信 / 飞书短信 / 飞书自动授权豆包）都保留一条记录
- * - 同一手机号：豆包账号最多 1 个、飞书账号最多 29 个，超出时拒绝登录并说明原因
+ * - 同一手机号：飞书账号最多 29 个；豆包账号按「每个飞书号各授权 1 个豆包号」同样最多 29 个
+ *   （可用环境变量 DOUBAO_LIMIT 覆盖），超出时拒绝登录并说明原因
  * - 支持按手机号 → 平台（豆包/飞书）→ 账号 → 登录方式归类查询
  */
 
@@ -12,15 +13,19 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { LoginError } = require('./passport');
 
-/** 同一手机号允许的账号上限 */
-const DOUBAO_LIMIT = 1;
+/** 同一手机号允许的账号上限（豆包 = 每个飞书号各 1 个，默认与飞书号同上限） */
+const DOUBAO_LIMIT = Math.max(1, Number(process.env.DOUBAO_LIMIT || 29));
 const FEISHU_LIMIT = 29;
 
 /** 登录方式展示名 */
 const METHOD_LABELS = {
   doubao_sms: '豆包手机验证码登录',
   feishu_sms: '飞书验证码登录',
-  feishu_auto_doubao: '飞书验证码登录（自动授权豆包）',
+  feishu_auto_doubao: '飞书扫码授权豆包',
+  feishu_qr: '飞书手动扫码授权豆包',
+  doubao_qr: '豆包扫码登录',
+  feishu_register: '飞书网页注册',
+  unknown: '未知（历史数据）',
 };
 
 /** 归一化手机号：只保留数字并取后 11 位。 */
@@ -85,7 +90,7 @@ class LoginRecordStore {
         .join('、');
       throw new LoginError(
         platform === 'doubao'
-          ? `登录被拒绝：手机号 ${p} 名下已有 ${count} 个豆包账号（${existing}），每个手机号最多登录 1 个豆包账号，无法登录新账号${candidateName ? `「${candidateName}」` : ''}`
+          ? `登录被拒绝：手机号 ${p} 名下已有 ${count} 个豆包账号（上限 ${limit} 个，每个飞书号各授权 1 个），无法登录新账号${candidateName ? `「${candidateName}」` : ''}`
           : `登录被拒绝：手机号 ${p} 名下已有 ${count} 个飞书账号（上限 ${limit} 个），无法登录新账号${candidateName ? `「${candidateName}」` : ''}`,
         'LOGIN_LIMIT_EXCEEDED',
       );

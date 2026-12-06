@@ -1,5 +1,8 @@
 'use strict';
 
+/** 启动计时基准：把「远程 PG 慢」量化成日志里的 +xxx ms，别靠感觉猜。 */
+const BOOT_T0 = Date.now();
+
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
@@ -17,20 +20,59 @@ const {
   describeAccount,
   describeUser,
 } = require('./passport');
-const { SessionKeeper } = require('./session-keeper');
-const { AccountStore } = require('./accounts');
+const { SessionKeeper, parseSidGuard } = require('./session-keeper');
+const { AccountStore, isSmsKeepaliveAccount } = require('./accounts');
 const { QrLoginManager } = require('./qr-login');
+const { WebCkScanner } = require('./web-ck-scanner');
+const { FeishuDoubaoBatch } = require('./feishu-doubao-batch');
 const { FeishuPassport, FeishuSessionStore, parseFeishuUsers } = require('./feishu-login');
+const { FeishuWebRegister } = require('./feishu-web-register');
+const { resetDeviceState, setDeviceStore, syncDeviceStatesToDb } = require('./device-state');
+const { deviceFileForPhone } = require('./device');
 const { FeishuQrLogin } = require('./feishu-qr-login');
-const { LoginRecordStore, normalizePhone } = require('./login-records');
+const { LoginRecordStore, normalizePhone, METHOD_LABELS } = require('./login-records');
+const { SmsReceiver } = require('./sms-receiver');
+const { Db } = require('./db');
+const { ProxyPool } = require('./proxy-pool');
+const { startLocalProxyRelay } = require('./local-proxy-relay');
+const { ReauthJob } = require('./reauth-job');
+const { BatchRunner, parseBatchText } = require('./batch-runner');
+const { VideoTaskStore } = require('./video-tasks');
+const { VideoGenerator } = require('./video-generator');
+const { VideoQuotaService } = require('./video-quota');
+const { VideoSettings, DEFAULTS: VideoSettingsDefaults } = require('./video-settings');
+const videoDewatermark = require('./video-dewatermark');
+const dirImport = require('./dir-import');
 
 const app = express();
 const PORT = Number(process.env.PORT || 3001);
+
+// ── 进程级异常兜底 ──────────────────────────────────────────────
+// 远程 PG / 上游 HTTP 的网络抖动（ECONNRESET 等）以前会把整个进程打崩，
+// 导致批量任务中断。这里统一兜底：记录日志但不退出，服务继续运行，
+// 由各层的重试机制（db.js 查询重试 / 批量任务重试队列）负责恢复。
+process.on('unhandledRejection', (err) => {
+  console.error('[进程] 未处理的 Promise 拒绝（已兜底，服务继续运行）：', (err && err.stack) || err);
+});
+process.on('uncaughtException', (err) => {
+  console.error('[进程] 未捕获异常（已兜底，服务继续运行）：', (err && err.stack) || err);
+});
+
 const PROJECT_ROOT = path.resolve(__dirname, '../..');
+const RUNTIME_DIR = path.join(PROJECT_ROOT, 'runtime');
 const COOKIE_DIR = process.env.COOKIE_DIR
   ? path.resolve(process.env.COOKIE_DIR)
-  : PROJECT_ROOT;
+  : path.join(RUNTIME_DIR, 'cookies');
+const SNAPSHOT_DIR = path.join(RUNTIME_DIR, 'snapshots');
+const DEVICE_DIR = path.join(RUNTIME_DIR, 'devices');
 const DEFAULT_COOKIE_FILE = 'doubao_cookies.json';
+
+// 保活暂停的磁盘标记：pause/resume 写盘，服务重启后仍遵守，避免「一启动项目就开一堆浏览器」
+const KEEPALIVE_PAUSE_FLAG = path.join(RUNTIME_DIR, 'keepalive.paused');
+if (fs.existsSync(KEEPALIVE_PAUSE_FLAG)) {
+  process.env.DOUBAO_KEEPALIVE_PAUSED = '1';
+  console.log('[保活] 检测到持久化暂停标记 runtime/keepalive.paused，本次启动不自动巡检');
+}
 
 app.disable('x-powered-by');
 app.use(cors());
@@ -68,17 +110,27 @@ setInterval(() => {
   for (const [id, item] of feishuSessions) {
     if (now - item.createdAt > FEISHU_SESSION_TTL) feishuSessions.delete(id);
   }
+  for (const [id, item] of webRegisterSessions) {
+    if (now - item.createdAt > WEB_REGISTER_TTL) webRegisterSessions.delete(id);
+  }
 }, 60 * 1000).unref();
 
 /** 飞书接码登录的中间会话（发码 → 校验 → 选账号），与豆包短信会话隔离。 */
 const feishuSessions = new Map();
 const FEISHU_SESSION_TTL = 10 * 60 * 1000;
 
-function createFeishuSession(client, phone, step, users = []) {
+function createFeishuSession(client, phone, step, users = [], extra = {}) {
   const id = crypto.randomUUID();
-  feishuSessions.set(id, { id, client, phone, step, users, createdAt: Date.now() });
+  feishuSessions.set(id, {
+    id, client, phone, step, users, createdAt: Date.now(), sentAt: 0, ...extra,
+  });
   return id;
 }
+
+// 接码平台：可被 /api/sms/config 在运行时更新
+const smsReceiver = new SmsReceiver({
+  logger: (line) => console.log(`[接码] ${String(line).replace(/^\[接码\]\s*/, '')}`),
+});
 
 function takeFeishuSession(id, expectedStep) {
   const item = feishuSessions.get(String(id || ''));
@@ -88,10 +140,88 @@ function takeFeishuSession(id, expectedStep) {
   return item;
 }
 
-const feishuStore = new FeishuSessionStore(path.join(PROJECT_ROOT, 'feishu_sessions.json'));
-feishuStore.load().catch((err) => {
+// ---------------- SQLite 数据库（唯一持久化事实源） ----------------
+
+const db = new Db();
+
+// 设备指纹入库：dl_device_states 为主存储，本地文件仅作缓存（换机迁移/集中备份以 DB 为准）
+setDeviceStore({
+  get: (phone, kind) => db.getDeviceState(phone, kind),
+  save: (phone, data, kind) => db.saveDeviceState(phone, data, kind),
+  saveMany: (list) => db.saveDeviceStates(list),
+  remove: (phone, kind) => db.deleteDeviceState(phone, kind),
+});
+db.ready
+  .then(() => syncDeviceStatesToDb())
+  .then((n) => {
+    if (n) console.log(`[设备] 已将 ${n} 个本地设备指纹同步入库（dl_device_states）`);
+  })
+  .catch(() => {});
+
+// ---------------- 代理池（页面「代理设置」可配置，登录/保活等上游请求共用） ----------------
+
+const proxyPool = new ProxyPool({
+  db,
+  logger: (line) => console.log(`[代理] ${line}`),
+});
+proxyPool.init().catch((err) => console.error('[代理] 初始化失败：', err.message));
+const RELAY_PORT = Number(process.env.LOCAL_PROXY_RELAY_PORT || 3010);
+startLocalProxyRelay({
+  port: RELAY_PORT,
+  logger: (line) => console.log(line),
+  defaultUpstreamProvider: () => proxyPool.acquire(),
+});
+
+// ---------------- 飞书会话/账号库（SQLite 事实源 + JSON 导出快照） ----------------
+
+const feishuStore = new FeishuSessionStore(path.join(SNAPSHOT_DIR, 'feishu_sessions.json'), db);
+feishuStore.load().then(() => {
+  console.log(`[启动] 飞书会话库就绪 +${Date.now() - BOOT_T0}ms`);
+}).catch((err) => {
   console.error('[feishu] 会话库加载失败：', err.message);
 });
+
+/**
+ * 账实对账：批量任务、reauth-runner 等进程会直接写 DB，而本进程的账号库是启动时读进来的
+ * 内存快照——不重载就会出现「页面 166、库里 175」这种对不上的情况。
+ * 每 10 分钟比一次总数，只在真的不一致时才重载（一次全表查询约 4s）。
+ */
+async function reconcileStores() {
+  try {
+    const counts = await db.overviewCounts();
+    if (counts.feishuTotal !== feishuStore.list().length) {
+      const before = feishuStore.list().length;
+      await feishuStore.load();
+      console.log(`[feishu] 与 DB 数量不一致（内存 ${before} / DB ${counts.feishuTotal}），已重载为 ${feishuStore.list().length}`);
+    }
+    if (counts.doubaoTotal !== accountStore.list().length) {
+      const before = accountStore.list().length;
+      await accountStore.load();
+      console.log(`[账号] 与 DB 数量不一致（内存 ${before} / DB ${counts.doubaoTotal}），已重载为 ${accountStore.list().length}`);
+    }
+  } catch (err) {
+    console.warn('[对账] 跳过本轮：', err.message);
+  }
+}
+// 启动 1 分钟后先对一次（把启动瞬间漏掉的行补上），之后每 10 分钟一次
+setTimeout(reconcileStores, 60 * 1000).unref();
+setInterval(reconcileStores, 10 * 60 * 1000).unref();
+
+/** 飞书网页注册（ug_register）的中间会话：发码 → 校验 → 自动建租户，与 App 登录链路隔离。 */
+const webRegisterSessions = new Map();
+const WEB_REGISTER_TTL = 10 * 60 * 1000;
+
+function takeWebRegisterSession(id) {
+  const item = webRegisterSessions.get(String(id || ''));
+  if (!item) throw new LoginError('飞书网页注册会话已失效，请重新获取验证码', 'SESSION_EXPIRED');
+  return item;
+}
+
+function createWebRegisterSession(client, phone, sentAt = 0) {
+  const id = crypto.randomUUID();
+  webRegisterSessions.set(id, { id, client, phone, sentAt, createdAt: Date.now() });
+  return id;
+}
 
 /** 只允许保存到 COOKIE_DIR 下的 .json 文件，避免任意路径写入。 */
 function resolveCookieFile(name) {
@@ -109,14 +239,23 @@ function resolveCookieFile(name) {
  */
 const TRANSPORT = process.env.DOUBAO_TRANSPORT === 'direct' ? 'direct' : 'browser';
 const BROWSER_PROFILE = path.join(PROJECT_ROOT, '.doubao-browser-profile');
+const LOGIN_PROFILE_ROOT = path.join(PROJECT_ROOT, '.doubao-browser-profiles');
 
-function makeClient({ proxy, timeout, cookies }) {
+async function makeClient({ proxy, timeout, cookies, phone }) {
+  // 显式指定的代理优先；未指定时回落到页面配置的代理池
+  const effective = String(proxy || '').trim() || (await proxyPool.acquire());
+  const digits = String(phone || '').replace(/\D/g, '');
+  // 每个手机号一个浏览器 profile：device_id、硬件画像、Cookie 都跟着这台「设备」走。
+  // 之前全池共用一个 profile（= 共用一个 device_id），一个号出事会连坐整个设备簇。
+  const profileDir = digits ? path.join(LOGIN_PROFILE_ROOT, `login-${digits}`) : BROWSER_PROFILE;
   return new PassportClient({
-    proxy: proxy || '',
+    proxy: effective,
     timeout: timeout || 20,
     cookies: cookies || undefined,
     transport: TRANSPORT,
-    profileDir: BROWSER_PROFILE,
+    profileDir,
+    // 设备身份按手机号固定：发码 → 登录 → 保活 全程同一个 device_id
+    deviceFile: phone ? deviceFileForPhone(phone) || undefined : undefined,
   });
 }
 
@@ -127,35 +266,119 @@ const keeper = new SessionKeeper({
   profileDir: BROWSER_PROFILE,
   logger: (line) => console.log(`[keeper] ${line}`),
 });
-keeper.start();
+
+// ---------------- 保活巡检暂停/恢复（批量授权等重资源任务期间降载用） ----------------
+
+// 重启即恢复巡检，而批量任务往往正在跑：用环境变量把「暂停」持久化到启动参数，
+// 批量期间重启就带 DOUBAO_KEEPALIVE_PAUSED=1，避免起来就抢浏览器名额。
+let keepalivePaused = process.env.DOUBAO_KEEPALIVE_PAUSED === '1';
+if (keepalivePaused) console.log('[保活] DOUBAO_KEEPALIVE_PAUSED=1，本次启动不自动巡检');
+
+// 旧版单账号续期也遵守白名单：只有默认 CK 属于豆包验证码直登时才启动。
+function startDefaultKeeperIfEligible() {
+  if (keepalivePaused) return false;
+  const defaultAcc = accountStore.list().find((acc) => acc.cookieFile === DEFAULT_COOKIE_FILE);
+  if (!defaultAcc) return false;
+  if (!isSmsKeepaliveAccount(defaultAcc)) {
+    console.log('[保活] 默认账号不是豆包验证码登录，跳过单账号会话续期');
+    return false;
+  }
+  keeper.start();
+  return true;
+}
+
+app.get('/api/keepalive/status', (_req, res) => {
+  const accounts = accountStore.list();
+  res.json({
+    ok: true,
+    paused: keepalivePaused,
+    policy: 'doubao_sms_only',
+    eligible: accounts.filter(isSmsKeepaliveAccount).length,
+    excluded: accounts.filter((acc) => !isSmsKeepaliveAccount(acc)).length,
+  });
+});
+
+app.post('/api/keepalive/pause', (_req, res) => {
+  keeper.stop();
+  accountStore.stop();
+  keepalivePaused = true;
+  // 写盘：重启后 SessionKeeper / AccountStore 读 DOUBAO_KEEPALIVE_PAUSED 不再自动起巡检
+  try {
+    fs.mkdirSync(RUNTIME_DIR, { recursive: true });
+    fs.writeFileSync(KEEPALIVE_PAUSE_FLAG, String(Date.now()));
+  } catch (e) {
+    console.error('[保活] 写暂停标记失败：', e.message);
+  }
+  console.log('[保活] 已手动暂停巡检（账号保活 + 会话续签），已写入磁盘标记');
+  res.json({ ok: true, paused: true });
+});
+
+app.post('/api/keepalive/resume', (_req, res) => {
+  startDefaultKeeperIfEligible();
+  accountStore.start();
+  keepalivePaused = false;
+  // 删盘：下次启动恢复自动巡检
+  try {
+    if (fs.existsSync(KEEPALIVE_PAUSE_FLAG)) fs.unlinkSync(KEEPALIVE_PAUSE_FLAG);
+  } catch (e) {
+    console.error('[保活] 删除暂停标记失败：', e.message);
+  }
+  console.log('[保活] 已恢复巡检');
+  res.json({ ok: true, paused: false });
+});
+
+// ---------------- 飞书→豆包 全量重授权（服务内驻留任务） ----------------
+// 注意：reauthJob 依赖 accountStore，实例化必须在其声明之后（见下方 accountStore.init 之后）
+
+app.get('/api/reauth/status', asyncRoute(async (_req, res) => {
+  const fe = (await db.pool.query('SELECT count(*) n FROM dl_feishu_accounts')).rows[0].n;
+  const bd = (await db.pool.query('SELECT count(DISTINCT feishu_user_id) n FROM dl_feishu_doubao_bindings')).rows[0].n;
+  const dou = (await db.pool.query('SELECT count(*) n FROM dl_doubao_accounts')).rows[0].n;
+  res.json({ ok: true, db: { feishu: fe, bound: bd, doubao: dou, pending: fe - bd }, job: reauthJob.status() });
+}));
+
+app.post('/api/reauth/start', asyncRoute(async (req, res) => {
+  res.json({ ok: true, job: await reauthJob.start((req.body || {}).concurrency) });
+}));
+
+app.post('/api/reauth/stop', (_req, res) => {
+  res.json({ ok: true, job: reauthJob.stop() });
+});
 
 // ---------------- 多账号管理（保活 + 飞书令牌续签） ----------------
 
 const accountStore = new AccountStore({
-  storeFile: path.join(PROJECT_ROOT, 'doubao_accounts.json'),
+  storeFile: path.join(SNAPSHOT_DIR, 'doubao_accounts.json'),
   cookieDir: COOKIE_DIR,
   profilesRoot: path.join(PROJECT_ROOT, '.doubao-browser-profiles'),
   defaultProfileDir: BROWSER_PROFILE,
+  db,
   logger: (line) => console.log(`[accounts] ${line}`),
 });
-accountStore.init(path.join(COOKIE_DIR, DEFAULT_COOKIE_FILE)).catch((err) => {
+accountStore.init(path.join(COOKIE_DIR, DEFAULT_COOKIE_FILE)).then(() => {
+  startDefaultKeeperIfEligible();
+  console.log(`[启动] 豆包账号库就绪 +${Date.now() - BOOT_T0}ms`);
+}).catch((err) => {
   console.error('[accounts] 初始化失败：', err.message);
+});
+
+// ---------------- 飞书→豆包 全量重授权（服务内驻留任务） ----------------
+
+const reauthJob = new ReauthJob({
+  db,
+  accountStore,
+  projectRoot: PROJECT_ROOT,
+  logger: (line) => console.log(`[重授权] ${line}`),
 });
 
 // ---------------- 登录会话记录（限制：每手机号豆包 1 个 / 飞书 29 个） ----------------
 
-const loginRecords = new LoginRecordStore(path.join(PROJECT_ROOT, 'login_records.json'));
-loginRecords.load().then(async (records) => {
+const loginRecords = new LoginRecordStore(path.join(SNAPSHOT_DIR, 'login_records.json'));loginRecords.load().then(async (records) => {
   // 首次启用时，把已有账号库迁移为种子记录（无手机号信息，归入「未绑定手机号」组）
   if (records.length) return;
   try {
-    const [accRaw, feishuRaw] = await Promise.all([
-      fsp.readFile(path.join(PROJECT_ROOT, 'doubao_accounts.json'), 'utf8').catch(() => '{}'),
-      fsp.readFile(path.join(PROJECT_ROOT, 'feishu_sessions.json'), 'utf8').catch(() => '{}'),
-    ]);
     let seeded = 0;
-    const accData = JSON.parse(accRaw);
-    for (const acc of accData.accounts || []) {
+    for (const acc of await db.listDoubaoAccounts(1000)) {
       if (!acc.userId) continue;
       await loginRecords.record({
         phone: '',
@@ -167,8 +390,7 @@ loginRecords.load().then(async (records) => {
       });
       seeded += 1;
     }
-    const feishuData = JSON.parse(feishuRaw);
-    for (const s of feishuData.sessions || []) {
+    for (const s of await db.listFeishuAccounts(5000)) {
       if (!s.userId) continue;
       await loginRecords.record({
         phone: '',
@@ -186,14 +408,88 @@ loginRecords.load().then(async (records) => {
   }
 });
 
+// ---------------- 视频生成任务（列表 + 阶段机） ----------------
+
+// 系统设置（换号上限 / 无资源等待 / 冷却 / 日志精简）：页面可改，落 dl_settings。
+const videoSettings = new VideoSettings({
+  db,
+  logger: (line) => console.log(line),
+});
+const videoSettingsReady = videoSettings.load();
+
+const videoTasks = new VideoTaskStore({
+  db,
+  settings: videoSettings,
+  logger: (line) => console.log(line),
+});
+
+// seedance 2.0 Fast 生成配额：豆包验证码直登每天 2 条、飞书授权扫码每周 1 条
+const videoQuota = new VideoQuotaService({
+  db,
+  logger: (line) => console.log(line),
+});
+
+// 真实渲染管线桥：任务进入「生成中」自动提交 Seedance，成功后自动流转到完成
+const videoGenerator = new VideoGenerator({
+  accounts: accountStore,
+  quota: videoQuota,
+  proxyProvider: () => proxyPool.acquire(),
+  settings: videoSettings,
+  logger: (line) => console.log(line),
+});
+const autoDrive = (task) => videoGenerator.maybeDrive(videoTasks, task);
+
+// 常驻自动编排：不再依赖列表页的「下一步」手动按钮。未结束的任务每 10s 交给
+// 管线一次，管线内部的 running Map 会去重；卡在素材提交/生成中的任务可自愈。
+// 「待调度」任务只有到点（nextRetryAt）才重新驱动，避免无资源时空转刷日志。
+const AUTO_DRIVE_TICK_MS = 10000;
+async function drivePendingVideoTasks() {
+  try {
+    const { tasks } = await videoTasks.list({ limit: 100 });
+    let n = 0;
+    const now = Date.now();
+    for (const t of tasks) {
+      const waiting = t.status === 'waiting' || t.stage === 'waiting';
+      if (waiting) {
+        if (t.nextRetryAt && t.nextRetryAt > now) continue;
+        videoGenerator.maybeDrive(videoTasks, t);
+        n += 1;
+        continue;
+      }
+      if (['queued', 'running'].includes(t.status)
+          && ['queued', 'script', 'prepare', 'generating'].includes(t.stage)) {
+        videoGenerator.maybeDrive(videoTasks, t);
+        n += 1;
+      }
+    }
+    return n;
+  } catch (e) {
+    console.error(`[video-gen] 自动编排轮询失败：${e.message}`);
+    return 0;
+  }
+}
+
+// ---------------- 批量接码执行器 ----------------
+
+const batchRunner = new BatchRunner({
+  db,
+  projectRoot: PROJECT_ROOT,
+  cookieDir: COOKIE_DIR,
+  feishuStore,
+  loginRecords,
+  accountStore,
+  proxyPool,
+  logger: (line) => console.log(line),
+});
+
 // ---------------- 扫码登录（复用浏览器签名通道） ----------------
 
-async function saveAccountFromLogin({ user, cookies, cookieFile = DEFAULT_COOKIE_FILE }) {
+async function saveAccountFromLogin({ user, cookies, cookieFile = DEFAULT_COOKIE_FILE, loginMethod = '' }) {
   // 落盘到指定 Cookie 文件 + 登记账号（短信 / 扫码 / 飞书扫码共用）
   const file = resolveCookieFile(cookieFile);
   await fsp.writeFile(file, `${JSON.stringify(cookies, null, 2)}\n`, 'utf8');
   console.log(`[account] Cookie 已保存：${file}`);
-  return accountStore.upsertFromLogin(user, cookies, path.basename(file));
+  return accountStore.upsertFromLogin(user, cookies, path.basename(file), { loginMethod });
 }
 
 const qrLogin = new QrLoginManager({
@@ -201,6 +497,12 @@ const qrLogin = new QrLoginManager({
   cookieDir: COOKIE_DIR,
   logger: (line) => console.log(`[qr] ${line.replace(/^\[(扫码|浏览器)\] /, '')}`),
   onAccount: saveAccountFromLogin,
+});
+
+/** 网页 CK 代扫码：用已登录账号的 CK 确认二维码（代替手机 App）。 */
+const webCkScanner = new WebCkScanner({
+  profileRoot: LOGIN_PROFILE_ROOT,
+  logger: (line) => console.log(line.replace(/^\[CK扫\] /, '[qr][CK扫] ')),
 });
 
 /** 飞书扫豆包码：授权换豆包会话，复用同一套落盘/登记逻辑。 */
@@ -211,10 +513,137 @@ const feishuQrLogin = new FeishuQrLogin({
   onAccount: saveAccountFromLogin,
 });
 
+/** 飞书账号批量授权豆包：低并发串行，跳过已绑定，失败记录继续。 */
+const feishuDoubaoBatch = new FeishuDoubaoBatch({
+  getFeishuSessions: () => feishuStore.list(),
+  getBindingMap: async () => {
+    const map = new Map();
+    for (const b of await db.listBindings()) map.set(String(b.feishuUserId), b.doubaoUserId);
+    return map;
+  },
+  runOne: async (f) => {
+    const profileKey = String(f.userId || '').replace(/[^\w-]/g, '') || crypto.randomBytes(6).toString('hex');
+    const profileDir = path.join(PROJECT_ROOT, '.doubao-profile-' + profileKey);
+    const cookieFile = `doubao_bind_${String(f.userId || '').slice(-8)}.json`;
+    resolveCookieFile(cookieFile);
+    // 注：不强制完整 Cookie 罐 —— batch-runner 传 sessionKey + 空 jar 一样能授权成功
+    // （autoScan 用 suiteSessionKey 兜底补 session/session_list，已有 177 个绑定实证）
+    if (qrLogin.state && ['confirmed', 'failed', 'expired', 'refused'].includes(qrLogin.state.status)) {
+      qrLogin.reset();
+    }
+    const qr = await qrLogin.start({ cookieFile, profileDir });
+    const data = await feishuQrLogin.autoScan({
+      token: qr.token,
+      sessionKey: f.suiteSessionKey,
+      cookies: f.cookies || null,
+      cookieFile,
+      profileDir,
+    });
+    const recordPhone = normalizePhone(f.phone || '');
+    await loginRecords
+      .record({
+        phone: recordPhone,
+        platform: 'doubao',
+        userId: data.user.userId,
+        name: data.user.name,
+        avatar: data.user.avatar,
+        loginMethod: 'feishu_auto_doubao',
+        cookieFile,
+        cookieCount: data.cookieCount,
+      })
+      .catch(() => {});
+    await db
+      .upsertBinding({
+        feishuUserId: f.userId,
+        doubaoUserId: data.user.userId,
+        phone: recordPhone,
+        source: 'auto_scan',
+      })
+      .catch(() => {});
+    qrLogin.markConfirmed(data.user);
+    return data;
+  },
+  logger: (line) => console.log(line),
+});
+
 app.get(
   '/api/accounts',
   asyncRoute(async (_req, res) => {
     res.json({ ok: true, accounts: accountStore.list() });
+  }),
+);
+
+// 豆包手机验证码登录（sms_login_native.js）成功后自动登记入库
+app.post(
+  '/api/accounts/register-sms',
+  asyncRoute(async (req, res) => {
+    const { phone, user, cookies, cookieFile } = req.body || {};
+    if (!user || !cookies) return res.status(400).json({ ok: false, error: '缺少 user 或 cookies' });
+    const meta = {
+      loginMethod: 'doubao_sms',
+      phone: normalizePhone(phone || user.mobile || ''),
+      source: 'sms',
+    };
+    const fileName = cookieFile || `doubao_sms_${meta.phone || Date.now()}.json`;
+    const id = await accountStore.upsertFromLogin(user, cookies, fileName, meta);
+    res.json({ ok: true, id });
+  }),
+);
+
+// 设备验证采集：豆包 /chat/completion 风控要求 cookie 带 s_v_web_id（与 fp 一致）
+app.post(
+  '/api/accounts/harvest-device',
+  asyncRoute(async (req, res) => {
+    const { id, all = false, limit = 10 } = req.body || {};
+    if (all) {
+      const result = await accountStore.harvestDeviceVerifyAll({ limit });
+      return res.json({ ok: true, ...result });
+    }
+    if (!id) return res.status(400).json({ ok: false, error: '缺少 id 或 all=true' });
+    const result = await accountStore.harvestDeviceVerify(id);
+    return res.json({ ok: Boolean(result.ok), ...result });
+  }),
+);
+
+// 去水印 / 合规承诺：登录成功后自动设置，以下接口用于手动补设与状态检测
+app.post(
+  '/api/watermark/apply',
+  asyncRoute(async (req, res) => {
+    const { id, all = false, check = false } = req.body || {};
+    if (all) {
+      const result = await accountStore.setupWatermarkAll({ onlyPending: !req.body.includeDone });
+      return res.json({ ok: true, ...result });
+    }
+    if (!id) return res.status(400).json({ ok: false, error: '缺少 id 或 all=true' });
+    const result = await accountStore.setupWatermark(id, { check });
+    // 顶层 ok:true 表示接口调用成功；业务成败单独放 bizOk/status，避免前端 callApi 误抛错
+    return res.json({ ok: true, bizOk: result.ok, status: result.status, error: result.error, detail: result.detail, id: result.id });
+  }),
+);
+
+app.post(
+  '/api/watermark/check-all',
+  asyncRoute(async (_req, res) => {
+    // 失效号会话已经死了，再探必然 expired：直接排除，只标注在结果里
+    const accounts = accountStore.list();
+    const live = accounts.filter((a) => !a.invalid);
+    const skipped = accounts.length - live.length;
+    const results = [];
+    for (const a of live) {
+      try {
+        const r = await accountStore.setupWatermark(a.id, { check: true });
+        results.push(r);
+      } catch (err) {
+        results.push({ id: a.id, ok: false, status: 'failed', error: err.message });
+      }
+    }
+    res.json({
+      ok: true,
+      total: results.length,
+      done: results.filter((r) => r.ok).length,
+      skippedInvalid: skipped,
+      results,
+    });
   }),
 );
 
@@ -225,6 +654,7 @@ app.get(
     res.json({ ok: true, ...loginRecords.grouped() });
   }),
 );
+
 
 app.post(
   '/api/accounts/keepalive',
@@ -292,7 +722,7 @@ async function finishLogin(client, user, extra, logs) {
   logs.push(`[成功] Cookie 已保存：${saved}`);
   // 登录成功即登记进账号列表（幂等：同 userId 更新不重复建）
   const accountId = await accountStore
-    .upsertFromLogin(described, cookies, path.basename(saved))
+    .upsertFromLogin(described, cookies, path.basename(saved), { loginMethod: 'doubao_sms' })
     .catch((err) => {
       logs.push(`[信息] 账号登记失败：${err.message}`);
       return '';
@@ -335,6 +765,7 @@ app.get('/api/health', (_req, res) => {
     transport: TRANSPORT,
     ts: commonTs(),
     cookieDir: COOKIE_DIR,
+    browserSlots: require('./browser-transport').browserSlotStats(),
   });
 });
 
@@ -356,7 +787,7 @@ app.post(
     const { phone, smsType = '24', proxy = '', timeout = 20 } = req.body || {};
     const logs = [];
     res.locals.logs = logs;
-    const client = makeClient({ proxy, timeout });
+    const client = await makeClient({ proxy, timeout, phone });
     client.setLogger((line) => logs.push(line));
     let keepAlive = false;
     try {
@@ -366,6 +797,9 @@ app.post(
       logs.push(`[成功] 验证码已发送${retryTime ? `，${retryTime} 秒后可重发` : ''}`);
       // 保留会话：登录时复用同一 Cookie/csrf/设备，避免被判定为换客户端
       const sessionId = createSession(client, phone, null, 'sms');
+      const sentAt = Date.now();
+      const s = sessions.get(sessionId);
+      if (s) s.sentAt = sentAt;
       keepAlive = true;
       logs.push('[步骤] 已保留本次会话，登录时复用');
       res.json({
@@ -373,6 +807,7 @@ app.post(
         status: 'sent',
         logs,
         sessionId,
+        sentAt,
         retryTime,
         remaining: info.remaining || null,
       });
@@ -388,6 +823,9 @@ app.post(
     const {
       phone,
       code,
+      auto = false,
+      since = 0,
+      timeoutMs,
       accountIndex = null,
       sendFirst = false,
       smsType = '24',
@@ -400,6 +838,22 @@ app.post(
     const logs = [];
     res.locals.logs = logs;
     const targetFile = resolveCookieFile(cookieFile);
+
+    // 自动接码：从接码平台轮询匹配的验证码（豆包/飞书短信）
+    let usedCode = code;
+    if (auto || !usedCode) {
+      smsReceiver.setLogger((line) => logs.push(line));
+      logs.push('[接码] 自动接码模式：等待豆包验证码短信');
+      const hit = await smsReceiver.waitForCode({
+        phone,
+        since: Number(since) || 0,
+        brand: '豆包|飞书|lark|feishu',
+        timeoutMs: Number(timeoutMs) || 90_000,
+        intervalMs: 2000,
+      });
+      usedCode = hit.code;
+      logs.push(`[接码] 自动获取到验证码 ${usedCode}（来源 ${hit.simnum || '?'}）`);
+    }
 
     let client = null;
     let sessionReady = false;
@@ -421,11 +875,11 @@ app.post(
         logs.push('[信息] 发码会话已过期，改用新会话继续');
       }
     }
-    if (!client) client = makeClient({ proxy, timeout });
+    if (!client) client = await makeClient({ proxy, timeout, phone });
     client.setLogger((line) => logs.push(line));
 
     const attempt = () =>
-      client.login(phone, code, {
+      client.login(phone, usedCode, {
         accountIndex:
           accountIndex === null || accountIndex === undefined || accountIndex === ''
             ? null
@@ -446,7 +900,7 @@ app.post(
       // 直连模式下 2156 提示「重启客户端」：换一个全新会话再试一次
       logs.push('[信息] 命中风控（2156），已重建全新会话并重试一次');
       await client.close();
-      client = makeClient({ proxy, timeout });
+      client = await makeClient({ proxy, timeout, phone });
       client.setLogger((line) => logs.push(line));
       sessionReady = false;
       try {
@@ -561,6 +1015,90 @@ app.post('/api/qr/cancel', (_req, res) => {
   res.json({ ok: true });
 });
 
+// ---------------- 网页 CK 代扫码（全自动：指定账号的 CK 确认二维码） ----------------
+
+app.post(
+  '/api/qr/scan-by-ck',
+  asyncRoute(async (req, res) => {
+    const logs = [];
+    res.locals.logs = logs;
+    const { account = '', id = '', name = '', phone = '', cookieFile = DEFAULT_COOKIE_FILE } = req.body || {};
+
+    // 1) 定位扫码方账号的 Cookie 罐：优先 id/userId/name/phone 精确匹配，否则用 cookieFile
+    let jarPath = null;
+    let scannerLabel = '';
+    if (String(id || account || name || phone).trim()) {
+      const key = String(id || account).trim();
+      const nameKey = String(name).trim();
+      const phoneKey = normalizePhone(phone);
+      const hit = accountStore.list().find(
+        (a) =>
+          (key && (a.id === key || a.userId === key)) ||
+          (nameKey && a.name === nameKey) ||
+          (phoneKey && normalizePhone(a.phone || a.mobile || '') === phoneKey),
+      );
+      if (!hit) {
+        throw new LoginError('找不到匹配的账号，请检查 account / id / name / phone 参数', 'ACCOUNT_NOT_FOUND');
+      }
+      if (hit.invalid) {
+        throw new LoginError(`账号 ${hit.name} 的会话已失效，无法代扫`, 'ACCOUNT_INVALID');
+      }
+      jarPath = path.join(COOKIE_DIR, path.basename(hit.cookieFile || ''));
+      scannerLabel = `${hit.name}${hit.phone ? `（${hit.phone}）` : ''}`;
+    } else {
+      jarPath = resolveCookieFile(cookieFile);
+      scannerLabel = path.basename(jarPath);
+    }
+    let jar;
+    try {
+      jar = JSON.parse(await fsp.readFile(jarPath, 'utf8'));
+    } catch (err) {
+      throw new LoginError(`读取扫码方 Cookie 失败（${scannerLabel}）：${err.message}`, 'COOKIE_READ_FAIL');
+    }
+    if (!jar.sessionid) {
+      throw new LoginError('扫码方 Cookie 缺少 sessionid，无法代扫', 'COOKIE_INVALID');
+    }
+    logs.push(`[步骤] 扫码方：${scannerLabel}（sid 尾号 …${String(jar.sessionid).slice(-8)}）`);
+
+    // 2) 生成（或复用）二维码；上一张已终态则先重置
+    if (qrLogin.state && ['confirmed', 'failed', 'expired', 'refused'].includes(qrLogin.state.status)) {
+      qrLogin.reset();
+    }
+    const qr = await qrLogin.start({ cookieFile });
+    logs.push('[步骤] 豆包二维码已就绪，开始 CK 代扫…');
+
+    // 3) CK 扫码 + 确认（decision=0=同意）
+    await webCkScanner.scanAndConfirm({ cookieJar: jar, token: qr.token, decision: '0' });
+    logs.push('[步骤] 已确认（decision=0），等待新会话落地…');
+
+    // 4) 轮询终态（poll 内部完成 navigate → 读 Cookie → 落盘 → 登记账号）
+    let result = { status: 'unknown' };
+    for (let i = 0; i < 12; i++) {
+      await new Promise((r) => setTimeout(r, i === 0 ? 800 : 2000));
+      result = await qrLogin.poll();
+      if (['confirmed', 'expired', 'refused', 'failed'].includes(result.status)) break;
+    }
+    if (result.status !== 'confirmed') {
+      throw new LoginError(`代扫后二维码状态异常：${result.status}（${result.message || ''}）`, 'SCAN_NOT_CONFIRMED');
+    }
+    logs.push(`[成功] ${result.user?.name || result.user?.userId} 新会话已建立并入库`);
+
+    const file = resolveCookieFile(cookieFile);
+    res.json({
+      ok: true,
+      status: 'confirmed',
+      image: qr.image,
+      expireAt: qr.expireAt,
+      user: result.user,
+      accountId: result.accountId,
+      cookieFile: file,
+      cookieFileName: path.basename(file),
+      cookieDownloadUrl: '/api/cookies/download',
+      logs,
+    });
+  }),
+);
+
 // ---------------- 飞书会话自动扫豆包码（全自动，无需手机扫码） ----------------
 
 app.post(
@@ -568,36 +1106,72 @@ app.post(
   asyncRoute(async (req, res) => {
     const logs = [];
     res.locals.logs = logs;
-    const { cookieFile = DEFAULT_COOKIE_FILE, sessionKey = '', phone = '' } = req.body || {};
+    const {
+      cookieFile = DEFAULT_COOKIE_FILE,
+      sessionKey = '',
+      phone = '',
+      profileKey: explicitProfileKey = '',
+      skipLimit = false,
+    } = req.body || {};
     resolveCookieFile(cookieFile);
 
+    // 浏览器 profile 隔离：豆包 SSO 会复用浏览器里已登录的会话，必须按账号隔离才能拿到各自的新会话。
+    // 默认按手机号隔离；批量模式可显式传 profileKey（如飞书 userId）实现「一号一 profile」。
+    const profileKey = String(explicitProfileKey || '').replace(/[^\w-]/g, '')
+      || String(phone || '').replace(/[^\d]/g, '')
+      || crypto.randomBytes(6).toString('hex');
+    const requestProfile = path.join(PROJECT_ROOT, '.doubao-profile-' + profileKey);
+
     // 1. 生成（或复用有效期内的）豆包登录二维码，拿到贯穿全链路的 token
-    const qr = await qrLogin.start({ cookieFile });
+    const qr = await qrLogin.start({ cookieFile, profileDir: requestProfile });
     logs.push('[步骤] 豆包二维码已就绪，开始自动扫码…');
 
     // 2. 飞书会话密钥：优先请求参数，其次取最近一次飞书接码登录保存的会话
     let key = String(sessionKey || '').trim();
+    let feishuCookieJar = null;
     if (!key) {
       const sessions = feishuStore.list();
       const latest = [...sessions].reverse().find((s) => s.suiteSessionKey);
       key = latest ? latest.suiteSessionKey : '';
+      feishuCookieJar = latest ? latest.cookies || null : null;
+    } else {
+      const matched = feishuStore.list().find((s) => s.suiteSessionKey === key);
+      feishuCookieJar = matched ? matched.cookies || null : null;
     }
     if (!key) {
       throw new LoginError('没有可用的飞书会话密钥，请先完成「飞书接码」登录', 'NO_FEISHU_SESSION');
     }
+    // 飞书 web SSO 需要完整 Cookie 罐（swp_csrf_token / QXV0aHpDb250ZXh0 等），
+    // 历史账号只保存了 suiteSessionKey，会在这里被明确拦截并给出可操作提示。
+    const jarKeys = Object.keys(feishuCookieJar || {});
+    if (!jarKeys.some((name) => ['swp_csrf_token', 'QXV0aHpDb250ZXh0', 'passport_web_did'].includes(name))) {
+      throw new LoginError(
+        '该飞书号只保存了会话密钥，缺少完整登录 Cookie，请重新接码登录该飞书号后再一键登录豆包',
+        'FEISHU_COOKIE_MISSING',
+      );
+    }
 
     // 3. 飞书会话自动 authorize → code → lark/login 换豆包会话
-    const data = await feishuQrLogin.autoScan({ token: qr.token, sessionKey: key, cookieFile });
+    const data = await feishuQrLogin.autoScan({
+      token: qr.token,
+      sessionKey: key,
+      cookies: feishuCookieJar,
+      cookieFile,
+      profileDir: requestProfile,
+    });
     logs.push(`[成功] 自动扫码完成：${data.user.name || data.user.userId}，豆包会话已建立`);
 
     // 4. 限制校验：同一手机号最多 1 个豆包账号（记录归属到飞书登录手机号）
+    //    批量模式 skipLimit=true 时跳过限制（目标是每个飞书号各出一个豆包 CK），但仍写记录便于追溯
     const recordPhone = normalizePhone(phone);
-    loginRecords.ensureAllowed({
-      phone: recordPhone,
-      platform: 'doubao',
-      userId: data.user.userId,
-      candidateName: data.user.name,
-    });
+    if (!skipLimit) {
+      loginRecords.ensureAllowed({
+        phone: recordPhone,
+        platform: 'doubao',
+        userId: data.user.userId,
+        candidateName: data.user.name,
+      });
+    }
     await loginRecords
       .record({
         phone: recordPhone,
@@ -610,6 +1184,21 @@ app.post(
         cookieCount: data.cookieCount,
       })
       .catch((err) => logs.push(`[信息] 会话记录写入失败：${err.message}`));
+
+    // 4.5 自动记录飞书 → 豆包绑定关系（供账号页关联展示）
+    try {
+      const owner = feishuStore.list().find((s) => s.suiteSessionKey === key);
+      if (owner?.userId) {
+        await db.upsertBinding({
+          feishuUserId: owner.userId,
+          doubaoUserId: data.user.userId,
+          phone: recordPhone,
+          source: 'auto_scan',
+        });
+      }
+    } catch (err) {
+      logs.push(`[信息] 绑定关系写入失败：${err.message}`);
+    }
 
     // 5. 同步二维码状态，前端轮询 /api/qr/poll 也能看到 confirmed
     qrLogin.markConfirmed(data.user);
@@ -632,7 +1221,665 @@ app.post(
   }),
 );
 
+// ---------------- 飞书账号批量授权豆包（低并发串行） ----------------
+
+app.post(
+  '/api/feishu-batch/start',
+  asyncRoute(async (req, res) => {
+    const { limit = 0 } = req.body || {};
+    const st = feishuDoubaoBatch.start({ limit });
+    res.json({ ok: true, ...st });
+  }),
+);
+
+app.get('/api/feishu-batch/status', (_req, res) => {
+  res.json({ ok: true, ...feishuDoubaoBatch.status() });
+});
+
+app.post('/api/feishu-batch/stop', (_req, res) => {
+  res.json({ ok: true, ...feishuDoubaoBatch.stop() });
+});
+
+// ---------------- 批量接码（输入解析 / 启动 / 状态 / 停止） ----------------
+
+app.post(
+  '/api/batch/parse',
+  asyncRoute(async (req, res) => {
+    const { raw } = req.body || {};
+    const parsed = parseBatchText(raw);
+    if (!parsed.phones.length) {
+      throw new LoginError('没有识别到号码行（每行格式：COM17 13291271597）', 'NO_PHONES');
+    }
+    if (!parsed.links.length) {
+      throw new LoginError('没有识别到接码链接（每行一条 http://.../<token>）', 'NO_LINKS');
+    }
+    res.json({
+      ok: true,
+      phones: parsed.phones,
+      links: parsed.links,
+      pairing: parsed.links.length === 1 ? 'one-for-all' : 'by-index',
+    });
+  }),
+);
+
+app.post(
+  '/api/batch/start',
+  asyncRoute(async (req, res) => {
+    const { raw, phones, links } = req.body || {};
+    let parsed = { phones: phones || [], links: links || [] };
+    if (raw) parsed = parseBatchText(raw);
+    if (!parsed.phones.length) {
+      throw new LoginError('没有识别到号码行（每行格式：COM17 13291271597）', 'NO_PHONES');
+    }
+    if (!parsed.links.length) {
+      throw new LoginError('没有识别到接码链接', 'NO_LINKS');
+    }
+    const tasks = await batchRunner.addTasks({ phones: parsed.phones, links: parsed.links });
+    batchRunner.start();
+    res.json({ ok: true, started: tasks.length, ...batchRunner.status() });
+  }),
+);
+
+app.get(
+  '/api/batch/status',
+  asyncRoute(async (_req, res) => {
+    res.json({ ok: true, ...batchRunner.status(), db: await db.stats() });
+  }),
+);
+
+app.post('/api/batch/stop', (_req, res) => {
+  res.json({ ok: true, ...batchRunner.stop() });
+});
+
+app.post('/api/batch/concurrency', (req, res) => {
+  res.json({ ok: true, ...batchRunner.setConcurrency((req.body || {}).value) });
+});
+
+// 流程开关：是否注册豆包 / 先豆包后飞书 / 是否注册飞书
+app.get(
+  '/api/batch/flow-settings',
+  asyncRoute(async (_req, res) => {
+    res.json({ ok: true, ...(await batchRunner.getFlowSettings()) });
+  }),
+);
+
+app.post(
+  '/api/batch/flow-settings',
+  asyncRoute(async (req, res) => {
+    const next = await batchRunner.setFlowSettings(req.body || {});
+    res.json({ ok: true, ...next });
+  }),
+);
+
+app.post(
+  '/api/batch/clear',
+  asyncRoute(async (_req, res) => {
+    res.json({ ok: true, ...await batchRunner.clearHistory() });
+  }),
+);
+
+// 删除任务（支持批量）：{ ids: [1, 2, ...] }
+app.post(
+  '/api/batch/delete',
+  asyncRoute(async (req, res) => {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids : req.body?.id;
+    if (!ids || (Array.isArray(ids) && !ids.length)) {
+      return res.status(400).json({ ok: false, error: '缺少任务 id' });
+    }
+    res.json({ ok: true, ...await batchRunner.deleteTasks(ids) });
+  }),
+);
+
+// ---------------- 视频生成任务（列表 / 阶段流转 / 审核） ----------------
+
+/**
+ * 生成阶段出口的去水印钩子：只在 generating → post/review 时触发。
+ * 失败默认放行并如实标注；strict=true 时抛业务错误，由 asyncRoute 转 400。
+ */
+async function maybeDewatermarkOnExit(id, fromStage, toStage, payload = {}) {
+  if (fromStage !== 'generating' || !['post', 'review'].includes(toStage)) return null;
+  const override = payload.dewatermark && typeof payload.dewatermark === 'object'
+    ? payload.dewatermark : {};
+  const task = await videoTasks.get(id);
+  const input = await videoTasks.dewatermarkInput(id, override);
+  if (!input.outputPath) {
+    input.outputPath = path.join(PROJECT_ROOT, 'doubao_output', `${task.taskKey}_clean.mp4`);
+  }
+  const result = await videoDewatermark.run(input);
+  await videoTasks.applyDewatermark(id, result);
+  return result;
+}
+
+const DEWATERMARK_CONTRACT = {
+  input: ['vid', 'conversationId', 'account?', 'sourcePath?', 'outputPath?',
+          'fallbackApi?', 'keySeed?', 'timeoutMs?', 'strict?'],
+  output: ['applied', 'clean', 'channel', 'outputPath', 'sourcePath', 'elapsedMs', 'error'],
+  channels: ['get_without_watermark', 'fallback_api+AES', 'original', 'skipped'],
+  trigger: 'generating → post / review（含 advance 与 stage 两种流转），或手动 /:id/dewatermark',
+  onError: '默认保留原视频并标注 error 后放行；strict=true 时不放行并返回 400',
+  note: '输出写入独立 _clean.mp4，不覆盖生成阶段原文件；视频格式与编码保持不变',
+};
+
+// ---------------- 视频管线系统设置（页面可配） ----------------
+
+app.get(
+  '/api/video-settings',
+  asyncRoute(async (_req, res) => {
+    await videoSettingsReady;
+    res.json({ ok: true, settings: videoSettings.get(), defaults: VideoSettingsDefaults });
+  }),
+);
+
+app.post(
+  '/api/video-settings',
+  asyncRoute(async (req, res) => {
+    await videoSettingsReady;
+    const settings = await videoSettings.update(req.body || {});
+    res.json({ ok: true, settings });
+  }),
+);
+
+// 元数据接口：只返回筛选选项 / 阶段定义 / 分页配置 / 去水印契约，不含任何统计汇总。
+app.get(
+  '/api/video-tasks/meta',
+  asyncRoute(async (_req, res) => {
+    res.json({
+      ok: true,
+      ...(await videoTasks.meta()),
+      dewatermark: DEWATERMARK_CONTRACT,
+    });
+  }),
+);
+
+// 统计接口（职责单一）：只返回汇总结果，不接受分页参数；与分页列表接口相互独立。
+app.get(
+  '/api/video-tasks/stats',
+  asyncRoute(async (_req, res) => {
+    res.json({ ok: true, ...(await db.videoTaskStats()) });
+  }),
+);
+
+// 分页接口（职责单一）：只返回指定页数据列表 + 分页游标，不含汇总统计。
+app.get(
+  '/api/video-tasks',
+  asyncRoute(async (req, res) => {
+    const { status, stage, submitter, q, viewStatus, limit, offset } = req.query;
+    res.json({
+      ok: true,
+      ...(await videoTasks.list({
+        status: status ? String(status) : '',
+        stage: stage ? String(stage) : '',
+        submitter: submitter ? String(submitter) : '',
+        q: q ? String(q) : '',
+        viewStatus: viewStatus ? String(viewStatus) : '',
+        limit,
+        offset,
+      })),
+    });
+  }),
+);
+
+// 示例任务已停用：会重新灌入假任务并被自动编排误当真实生成，直接拒绝。
+app.post(
+  '/api/video-tasks/seed',
+  asyncRoute(async (_req, res) => {
+    res.status(410).json({ ok: false, error: '示例任务已停用，请新建真实任务' });
+  }),
+);
+
+// 清空全部任务：先终止正在跑的生成进程，再删库记录，避免异步回调把状态写回已删任务。
+app.post(
+  '/api/video-tasks/clear',
+  asyncRoute(async (_req, res) => {
+    for (const id of videoGenerator.running.keys()) videoGenerator.cancel(id);
+    const { removed } = await videoTasks.clearAll();
+    res.json({ ok: true, removed, total: (await db.videoTaskStats()).total });
+  }),
+);
+
+app.get(
+  '/api/video-tasks/:id',
+  asyncRoute(async (req, res) => {
+    res.json({ ok: true, task: await videoTasks.get(req.params.id) });
+  }),
+);
+
+app.post(
+  '/api/video-tasks',
+  asyncRoute(async (req, res) => {
+    const task = await videoTasks.create(req.body || {});
+    autoDrive(task); // 新任务自动开始全链路（元阶段快速推进 + 真实渲染）
+    res.json({ ok: true, task });
+  }),
+);
+
+app.post(
+  '/api/video-tasks/:id/generate',
+  asyncRoute(async (req, res) => {
+    const { forceAccountId, ignoreQuota } = req.body || {};
+    const options = {
+      forceAccountId: String(forceAccountId || '').trim(),
+      ignoreQuota: Boolean(ignoreQuota),
+    };
+    let current = await videoTasks.get(req.params.id);
+    // 失败任务显式强制重跑：先回到排队，再直接进生成，不经过普通重试的自动调度。
+    if (['failed', 'canceled'].includes(current.status) && (options.forceAccountId || options.ignoreQuota)) {
+      current = await videoTasks.retry(req.params.id, { operator: 'force-generate' });
+    }
+    const task = await videoGenerator.startFrom(videoTasks, req.params.id, options);
+    res.json({ ok: true, task });
+  }),
+);
+
+app.post(
+  '/api/video-tasks/:id/generate-cancel',
+  asyncRoute(async (req, res) => {
+    videoGenerator.cancel(req.params.id);
+    res.json({ ok: true });
+  }),
+);
+
+app.post(
+  '/api/video-tasks/:id/advance',
+  asyncRoute(async (req, res) => {
+    const { note, progress, output, dewatermark } = req.body || {};
+    const before = await videoTasks.get(req.params.id);
+    const dw = await maybeDewatermarkOnExit(req.params.id, before.stage, 'post', { dewatermark });
+    const task = await videoTasks.advance(req.params.id, { note, progress, output });
+    autoDrive(task);
+    res.json({ ok: true, task, dewatermark: dw });
+  }),
+);
+
+app.post(
+  '/api/video-tasks/:id/stage',
+  asyncRoute(async (req, res) => {
+    const { stage, note, progress, output, error, dewatermark } = req.body || {};
+    const before = await videoTasks.get(req.params.id);
+    const target = String(stage || '');
+    const dw = await maybeDewatermarkOnExit(req.params.id, before.stage, target, { dewatermark });
+    const task = await videoTasks.transition(req.params.id, target, { note, progress, output, error });
+    autoDrive(task);
+    res.json({ ok: true, task, dewatermark: dw });
+  }),
+);
+
+/** 手动重跑去水印（失败补偿 / 替换输出）；不改变任务阶段。 */
+app.post(
+  '/api/video-tasks/:id/dewatermark',
+  asyncRoute(async (req, res) => {
+    const payload = req.body || {};
+    const task = await videoTasks.get(req.params.id);
+    const input = await videoTasks.dewatermarkInput(req.params.id, payload);
+    if (!input.outputPath) {
+      input.outputPath = path.join(PROJECT_ROOT, 'doubao_output', `${task.taskKey}_clean.mp4`);
+    }
+    const result = await videoDewatermark.run(input);
+    res.json({ ok: true, task: await videoTasks.applyDewatermark(req.params.id, result), dewatermark: result });
+  }),
+);
+
+app.post(
+  '/api/video-tasks/:id/progress',
+  asyncRoute(async (req, res) => {
+    const { progress, note } = req.body || {};
+    res.json({ ok: true, task: await videoTasks.setProgress(req.params.id, progress, { note }) });
+  }),
+);
+
+app.post(
+  '/api/video-tasks/:id/complete',
+  asyncRoute(async (req, res) => {
+    const { output, note } = req.body || {};
+    res.json({ ok: true, task: await videoTasks.complete(req.params.id, output || {}, { note }) });
+  }),
+);
+
+app.post(
+  '/api/video-tasks/:id/fail',
+  asyncRoute(async (req, res) => {
+    const { error } = req.body || {};
+    res.json({ ok: true, task: await videoTasks.fail(req.params.id, error) });
+  }),
+);
+
+app.post(
+  '/api/video-tasks/:id/review',
+  asyncRoute(async (req, res) => {
+    const { approved, note, output } = req.body || {};
+    res.json({
+      ok: true,
+      task: await videoTasks.review(req.params.id, { approved: Boolean(approved), note, output }),
+    });
+  }),
+);
+
+app.post(
+  '/api/video-tasks/:id/retry',
+  asyncRoute(async (req, res) => {
+    const task = await videoTasks.retry(req.params.id);
+    autoDrive(task); // 重试后重新自动跑全链路
+    res.json({ ok: true, task });
+  }),
+);
+
+app.post(
+  '/api/video-tasks/:id/cancel',
+  asyncRoute(async (req, res) => {
+    videoGenerator.cancel(req.params.id); // 有生成进程在跑则先杀掉
+    const { reason } = req.body || {};
+    res.json({ ok: true, task: await videoTasks.cancel(req.params.id, reason) });
+  }),
+);
+
+app.delete(
+  '/api/video-tasks/:id',
+  asyncRoute(async (req, res) => {
+    res.json({ ok: true, ...(await videoTasks.remove(req.params.id)) });
+  }),
+);
+
+// ---------------- seedance 2.0 Fast 生成配额 ----------------
+
+app.get(
+  '/api/video-quota/status',
+  asyncRoute(async (req, res) => {
+    const accountId = String(req.query.accountId || '').trim();
+    const data = await videoQuota.status({
+      accounts: accountStore.accounts || [],
+      accountId,
+      now: Date.now(),
+    });
+    res.json({ ok: true, ...data });
+  }),
+);
+
+app.get(
+  '/api/video-quota/ledger',
+  asyncRoute(async (req, res) => {
+    const limit = Math.min(Number(req.query.limit) || 50, 200);
+    const offset = Math.max(0, Number(req.query.offset) || 0);
+    const rows = await videoQuota.ledger({
+      accountId: String(req.query.accountId || '').trim(),
+      status: String(req.query.status || '').trim(),
+      limit,
+      offset,
+    });
+    res.json({ ok: true, rows, total: rows.length });
+  }),
+);
+
+// ---------------- 数据库查询（CK 入库情况） ----------------
+
+app.get(
+  '/api/db/stats',
+  asyncRoute(async (_req, res) => {
+    res.json({ ok: true, ...(await db.stats()) });
+  }),
+);
+
+app.get(
+  '/api/db/accounts',
+  asyncRoute(async (req, res) => {
+    const platform = String(req.query.platform || 'feishu');
+    const limit = Math.min(Number(req.query.limit) || 50, 200);
+    if (platform === 'doubao') {
+      res.json({ ok: true, platform, accounts: await db.listDoubaoAccounts(limit) });
+    } else {
+      res.json({ ok: true, platform: 'feishu', accounts: await db.listFeishuAccounts(limit) });
+    }
+  }),
+);
+
+// ---------------- 账号总览（桌面版「账号管理 / 保活」同款信息架构） ----------------
+
+// 计数行：共 X 个账号, X 个有效, X 个有飞书令牌 + 双端账号明细
+app.get(
+  '/api/db/overview',
+  asyncRoute(async (_req, res) => {
+    const doubao = accountStore.list();
+    const dbRows = new Map((await db.listDoubaoAccounts(5000)).map((a) => [String(a.userId), a]));
+    const feishu = await db.listFeishuAccounts(5000);
+    const withCom = doubao.map((a) => {
+      const row = dbRows.get(String(a.userId));
+      return { ...a, com: row?.com || '', phone: row?.phone || '' };
+    });
+    // 计数一律取 SQL 全量统计：feishu 数组可能被 LIMIT 截断，内存 store 也可能落后于 DB
+    const counts = await db.overviewCounts();
+    const counters = {
+      total: counts.doubaoTotal,
+      valid: counts.doubaoValid,
+      larkLinked: withCom.filter((a) => a.accountType === 'lark' || a.lark?.has).length,
+      feishuTotal: counts.feishuTotal,
+      feishuWithSession: counts.feishuWithSession,
+    };
+    res.json({ ok: true, counters, doubao: withCom, feishu });
+  }),
+);
+
+// 批量保活：逐账号串行，返回每账号 [OK]/[失效] 结果（桌面版同款语义）
+app.post(
+  '/api/accounts/keepalive-all',
+  asyncRoute(async (_req, res) => {
+    const results = [];
+    const allAccounts = accountStore.list();
+    // 已失效的号不再参与批量保活（会话已死，探活必然 SESSION_INVALID，白跑）
+    const targets = allAccounts.filter((a) => !a.invalid && isSmsKeepaliveAccount(a));
+    for (const acc of targets) {
+      const logs = [];
+      try {
+        const status = await accountStore.keepalive(acc.id, {
+          log: (line) => logs.push(line),
+        });
+        results.push({
+          id: acc.id, name: acc.name, ok: true,
+          statusText: status?.sessionValid ? '[OK]' : '[失效]',
+          sessionIdTail: status?.sessionIdTail || '', logs: logs.slice(-20),
+        });
+      } catch (err) {
+        results.push({
+          id: acc.id, name: acc.name, ok: false,
+          statusText: '[失效]', message: err.message, logs: logs.slice(-20),
+        });
+      }
+    }
+    res.json({
+      ok: true,
+      summary: {
+        total: results.length,
+        success: results.filter((r) => r.ok).length,
+        failed: results.filter((r) => !r.ok).length,
+        skipped: allAccounts.length - targets.length,
+      },
+      results,
+    });
+  }),
+);
+
+// 导入账号：支持 Cookie 串 / 逐行 / JSON（与桌面版导入一致）
+app.post(
+  '/api/db/import',
+  asyncRoute(async (req, res) => {
+    const { text, name } = req.body || {};
+    const logs = [];
+    let imported = 0;
+    let merged = 0;
+    let skipped = 0;
+    for (const rawLine of String(text || '').split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      let cookies = null;
+      if (line.startsWith('{')) {
+        try { cookies = JSON.parse(line); } catch { cookies = null; }
+      } else if (line.includes('=')) {
+        cookies = {};
+        for (const part of line.split(';')) {
+          const eq = part.indexOf('=');
+          if (eq > 0) cookies[part.slice(0, eq).trim()] = part.slice(eq + 1).trim();
+        }
+      }
+      if (!cookies || !cookies.sessionid) { skipped += 1; logs.push(`[导入] 跳过 1 段（无 sessionid）`); continue; }
+      const file = `doubao_import_${Date.now()}_${imported + merged}.json`;
+      await fsp.writeFile(path.join(cookieDir, file), `${JSON.stringify(cookies, null, 2)}\n`, 'utf8');
+      const result = await accountStore.importCookies(cookies, { name: name || '导入账号', cookieFile: file });
+      // importCookies 内部已直接落库（SQLite 唯一事实源），不再二次写 DB
+      if (result.merged) merged += 1; else imported += 1;
+    }
+    logs.push(`[导入] 导入完成：新增 ${imported}，合并 ${merged}，跳过 ${skipped}`);
+    res.json({ ok: true, imported, merged, skipped, logs });
+  }),
+);
+
+// ---------------- 目录批量 CK 导入（扫描目录 + 逐条验活 + 批量入库） ----------------
+// 每条 CK 独立 profile 验活，串行低并发，验活完立即用完即关；进度写盘可轮询。
+app.post('/api/db/import-dir/start', (req, res) => {
+  const { dir, files } = req.body || {};
+  const result = dirImport.startImport({ dir, files, accountStore });
+  res.json(result);
+});
+
+app.get('/api/db/import-dir/progress', (_req, res) => {
+  res.json(dirImport.getProgress());
+});
+
+app.post('/api/db/import-dir/stop', (_req, res) => {
+  res.json(dirImport.stopImport());
+});
+
+// 批量导出：标准单行 Cookie 串，一行一个账号（与桌面版导出一致）
+app.get('/api/db/export', (_req, res) => {
+  const lines = accountStore.exportLines().filter(Boolean);
+  res.setHeader('content-type', 'text/plain; charset=utf-8');
+  res.setHeader('content-disposition', `attachment; filename="doubao_cookies_${Date.now()}.txt"`);
+  res.send(lines.join('\n'));
+});
+
+// ---------------- IP 代理池（易代理等，页面「代理设置」） ----------------
+
+const browserTransportMod = require('./browser-transport');
+// 豆包浏览器通道不走代理池：易代理短效 IP 寿命仅几分钟，扫码授权是长会话，
+// 代理中途过期会导致页面请求 Failed to fetch。浏览器统一直连（本机网络）。
+browserTransportMod.setProxyProvider(null);
+
+app.get('/api/proxy-settings', (_req, res) => {
+  res.json({ ok: true, config: proxyPool.getConfig() });
+});
+
+app.post('/api/proxy-settings', asyncRoute(async (req, res) => {
+  const config = await proxyPool.updateConfig(req.body || {});
+  // 代理变化后重建共享浏览器实例，让登录/保活通道下次启动即用新代理
+  await browserTransportMod.resetSharedTransports();
+  res.json({ ok: true, config });
+}));
+
+// 提取并测试：经代理请求出口 IP，返回延迟与出口地址
+app.post('/api/proxy-test', asyncRoute(async (_req, res) => {
+  res.json({ ok: true, ...(await proxyPool.test()) });
+}));
+
+// ---------------- 系统统一健康检查（主服务 / 执行器 / 签名服务 / 代理池 / 配额） ----------------
+app.get('/api/system/health', asyncRoute(async (_req, res) => {
+  const net = require('node:net');
+  const genTmp = path.join(PROJECT_ROOT, 'doubao_output', '.gen');
+  const hbPath = path.join(genTmp, 'exec-pool-heartbeat.json');
+
+  // 1) 执行器心跳
+  let execPool = { ok: false, reason: '未检测到心跳文件' };
+  try {
+    const hb = JSON.parse(fs.readFileSync(hbPath, 'utf8'));
+    const ageMs = Date.now() - Number(hb.at || 0);
+    execPool = {
+      ok: ageMs < 20_000 && hb.selfTest?.ok !== false,
+      ageMs,
+      ...hb,
+    };
+  } catch { /* ignore */ }
+
+  // 2) 画布签名服务（端口 3009）
+  const signServer = await new Promise((resolve) => {
+    const t0 = Date.now();
+    const sock = net.createConnection({ host: '127.0.0.1', port: 3009 });
+    let settled = false;
+    const done = (ok, err = '') => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      resolve({ ok, port: 3009, latencyMs: Date.now() - t0, error: err });
+    };
+    sock.setTimeout(1500);
+    sock.once('connect', () => done(true));
+    sock.once('timeout', () => done(false, 'timeout'));
+    sock.once('error', (e) => done(false, e.code || e.message));
+  });
+
+  // 3) 代理池诊断
+  const proxyDiag = proxyPool.getDiagnostics();
+
+  // 4) 配额概览
+  let quotaSummary = null;
+  try {
+    const qs = await videoQuota.status({ accounts: accountStore.accounts || [] });
+    quotaSummary = {
+      totalAccounts: (qs.accounts || []).length,
+      remaining: (qs.summary || []).reduce((acc, s) => acc + Number(s.remaining || 0), 0),
+      blockedCount: (qs.doubaoBlocks || []).length,
+    };
+  } catch { /* ignore */ }
+
+  const overallOk = execPool.ok && signServer.ok;
+  res.json({
+    ok: true,
+    healthy: overallOk,
+    now: Date.now(),
+    server: { ok: true, pid: process.pid, uptimeSec: Math.round(process.uptime()) },
+    execPool,
+    signServer,
+    proxyPool: proxyDiag,
+    quota: quotaSummary,
+  });
+}));
+
+// ---------------- 接码平台（四方 SMS） ----------------
+
+// 查看/更新接码配置，不泄露完整 token
+app.get('/api/sms/status', (_req, res) => res.json({ ok: true, ...smsReceiver.config() }));
+
+app.post('/api/sms/config', asyncRoute(async (req, res) => {
+  const { baseUrl, token } = req.body || {};
+  if (baseUrl) smsReceiver.baseUrl = String(baseUrl).replace(/\/$/, '');
+  if (token) smsReceiver.token = String(token);
+  res.json({ ok: true, ...smsReceiver.config() });
+}));
+
+// 手动拉取一次：立即从平台取出匹配的验证码（供前端预览/调试）
+app.post('/api/sms/fetch', asyncRoute(async (req, res) => {
+  const { phone, since, brand } = req.body || {};
+  const logs = [];
+  res.locals.logs = logs;
+  smsReceiver.setLogger((line) => logs.push(line));
+  const messages = await smsReceiver.fetchMessages();
+  const { pickCode } = require('./sms-receiver');
+  const hit = pickCode(messages, { phone: phone || '', since: Number(since) || 0, brand });
+  logs.push(`[接码] 平台共 ${messages.length} 条短信`);
+  if (!hit) {
+    res.json({ ok: true, found: false, count: messages.length, logs });
+    return;
+  }
+  res.json({ ok: true, found: true, count: messages.length, ...hit, logs });
+}));
+
 // ---------------- 飞书接码登录 ----------------
+
+/** ResetDevice：重置某手机号的独立设备指纹（被风控标记后使用，下次登录生成全新设备）。 */
+app.post(
+  '/api/feishu/reset-device',
+  asyncRoute(async (req, res) => {
+    const { phone } = req.body || {};
+    if (!phone) throw new LoginError('缺少手机号', 'INVALID_PHONE');
+    const reset = await resetDeviceState(phone);
+    res.json({ ok: true, reset, logs: [reset ? `[设备] 已重置 ${phone} 的设备指纹` : '[设备] 该号暂无设备状态文件'] });
+  }),
+);
 
 app.post(
   '/api/feishu/send-code',
@@ -640,15 +1887,21 @@ app.post(
     const { phone } = req.body || {};
     const logs = [];
     res.locals.logs = logs;
-    const client = new FeishuPassport({ logger: (line) => logs.push(line) });
+    const client = new FeishuPassport({
+      phone,
+      logger: (line) => logs.push(line),
+      proxyProvider: () => proxyPool.acquire(),
+      onProxyResult: (url, ok) => (ok ? proxyPool.reportSuccess(url) : proxyPool.reportFailure(url)),
+    });
     let keepAlive = false;
     try {
       await client.credential(phone);
       await client.applyCode();
-      const sessionId = createFeishuSession(client, phone, 'verify');
+      const sessionId = createFeishuSession(client, phone, 'verify', [], { sentAt: Date.now() });
       keepAlive = true;
       logs.push('[成功] 飞书验证码已发送，请在 10 分钟内完成校验');
-      res.json({ ok: true, status: 'sent', sessionId, logs });
+      const smsConfig = smsReceiver.config();
+      res.json({ ok: true, status: 'sent', sessionId, autoCodeAvailable: smsConfig.tokenSet, logs });
     } finally {
       if (!keepAlive) await client.close?.().catch?.(() => {});
     }
@@ -658,13 +1911,28 @@ app.post(
 app.post(
   '/api/feishu/login',
   asyncRoute(async (req, res) => {
-    const { sessionId, code } = req.body || {};
+    const { sessionId, code, auto = false, timeoutMs } = req.body || {};
     const session = takeFeishuSession(sessionId, 'verify');
     const logs = [];
     res.locals.logs = logs;
     session.client.setLogger((line) => logs.push(line));
+    smsReceiver.setLogger((line) => logs.push(line));
+    let usedCode = code;
     try {
-      const data = await session.client.verifyCode(code);
+      if (auto || !usedCode) {
+        logs.push('[接码] 自动接码模式：等待飞书验证码短信');
+        smsReceiver.setLogger((line) => logs.push(line));
+        const hit = await smsReceiver.waitForCode({
+          phone: session.phone,
+          since: session.sentAt || session.createdAt,
+          brand: '豆包|飞书|lark|feishu',
+          timeoutMs: Number(timeoutMs) || 90_000,
+          intervalMs: 2000,
+        });
+        usedCode = hit.code;
+        logs.push(`[接码] 自动获取到验证码 ${usedCode}（来源 ${hit.simnum || '?'}）`);
+      }
+      const data = await session.client.verifyCode(usedCode);
       const users = parseFeishuUsers(data);
       if (!users.length) throw new LoginError('验证码通过，但未返回可登录的飞书账号', 'NO_USER');
       session.step = 'select';
@@ -725,7 +1993,12 @@ app.post(
         suiteSessionKey: entered?.suiteSessionKey || chosen.suiteSessionKey,
         logoutToken: entered?.logoutToken || chosen.logoutToken,
         deviceLoginId: entered?.deviceLoginId || chosen.deviceLoginId,
-      });
+        // 保留登录全程的完整 Cookie 罐：飞书 web SSO 可能要求比 suite_session_key 更全的登录态
+        // CookieJar 必须调用 toJSON()；直接展开只会得到内部 Map，落库后是空对象
+        cookies: typeof session.client.cookies?.toJSON === 'function'
+          ? session.client.cookies.toJSON()
+          : { ...(session.client.cookies || {}) },
+      }, { loginMethod: 'feishu_sms' });
       // 限制校验：同一手机号最多 29 个飞书账号（超出拒绝并提示原因）
       const phone = normalizePhone(session.phone);
       loginRecords.ensureAllowed({
@@ -753,10 +2026,240 @@ app.post(
   }),
 );
 
+// 统一台账（飞书号 + 豆包号）分页列表：分页 / 筛选 / 搜索 / 排序全部在 DB 查询里完成，
+// 前端只接收「当前页数据 + 总数 + 分页信息」，不再全量拉取后本地切片。
+// 页码越界、每页数量异常、总页数计算都在这里兜底。
+const LEDGER_DAY_MS = 24 * 60 * 60 * 1000;
+
+const safeJsonParse = (text, fallback) => {
+  try {
+    return text ? JSON.parse(text) : fallback;
+  } catch {
+    return fallback;
+  }
+};
+
+app.get(
+  '/api/ledger',
+  asyncRoute(async (req, res) => {
+    const q = req.query || {};
+    // 每页数量异常兜底：非法 / 非正数回退 20，超出上限截到 200
+    let pageSize = Number.parseInt(q.pageSize, 10);
+    if (!Number.isInteger(pageSize) || pageSize <= 0) pageSize = 20;
+    pageSize = Math.min(pageSize, 200);
+    // 页码异常兜底：非法 / 小于 1 回到第 1 页
+    let page = Number.parseInt(q.page, 10);
+    if (!Number.isInteger(page) || page < 1) page = 1;
+
+    const filters = {
+      platform: q.platform === 'feishu' || q.platform === 'doubao' ? q.platform : '',
+      method: String(q.method || '').trim(),
+      phone: String(q.phone || '').trim(),
+      hasPhone: q.hasPhone === 'yes' || q.hasPhone === 'no' ? q.hasPhone : '',
+      session: q.session === 'valid' || q.session === 'invalid' ? q.session : '',
+      source: String(q.source || '').trim(),
+      keyword: String(q.keyword || '').trim(),
+      watermark: ['done', 'pending', 'failed'].includes(q.watermark) ? q.watermark : '',
+    };
+
+    const total = await db.countLedgerRows(filters);
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    // 页码越界（数据变少 / 跳页超过末页）：收敛到最后一页再查
+    if (page > totalPages) page = totalPages;
+
+    const [rows, stats] = await Promise.all([
+      db.listLedgerPage(filters, pageSize, (page - 1) * pageSize),
+      db.stats(),
+    ]);
+
+    // 登录方式 / 最近登录：loginRecords 常驻内存，只为当前页几十行做关联，
+    // 不影响「分页在 DB 完成」——排序用的是 DB 里的 updated_at。
+    const loginMap = new Map();
+    for (const r of loginRecords.records) {
+      if (r && r.platform && r.userId) loginMap.set(`${r.platform}:${r.userId}`, r);
+    }
+    const now = Date.now();
+
+    const ledgerRows = rows.map((row) => {
+      const login = loginMap.get(`${row.platform}:${row.user_id}`) || null;
+      if (row.platform === 'feishu') {
+        return {
+          key: `feishu:${row.user_id}`,
+          platform: 'feishu',
+          userId: String(row.user_id || ''),
+          name: row.name || '未命名账号',
+          phone: String(row.phone || (login && login.phone) || ''),
+          com: row.com || '',
+          sessionValid: Boolean(row.suite_session_key),
+          sessionLabel: row.suite_session_key ? '已授权' : '无会话',
+          expiresAt: '',
+          remainingDays: null,
+          cookieCount: null,
+          // 登录方式以账号表 login_method 为准（入口写入，保活/重授权不覆盖）
+          method: row.login_method || '',
+          methodLabel: row.login_method
+            ? (METHOD_LABELS[row.login_method] || row.login_method)
+            : (login && (login.methodLabel || login.loginMethod)) || '',
+          loggedAt: (login && login.loggedAt) || '',
+          note: row.tenant_name || '',
+          phoneCount: Number(row.phone_count) || 0,
+          source: row.source || '',
+          raw: {
+            userId: row.user_id,
+            name: row.name,
+            avatar: row.avatar,
+            tenantName: row.tenant_name,
+            com: row.com,
+            phone: row.phone,
+            source: row.source,
+            hasSession: Boolean(row.suite_session_key),
+          },
+        };
+      }
+      // 豆包号：会话有效性由 sid_guard 剩余窗口推导（与 /api/accounts 同口径）
+      const cookies = safeJsonParse(row.cookies, {});
+      const guard = parseSidGuard(cookies.sid_guard);
+      const expiresAtMs = guard ? guard.expiresAt : null;
+      const remainingMs = expiresAtMs ? expiresAtMs - now : null;
+      const sessionValid = remainingMs === null ? !row.invalid : remainingMs > 0;
+      const larkRaw = safeJsonParse(row.lark, null);
+      const lark = larkRaw && larkRaw.expiresAt
+        ? {
+            has: true,
+            expiresAt: new Date(larkRaw.expiresAt).toISOString(),
+            remainingDays: Math.max(
+              0,
+              Math.round(((larkRaw.expiresAt - now) / LEDGER_DAY_MS) * 10) / 10,
+            ),
+          }
+        : { has: false };
+      return {
+        key: `doubao:${row.user_id || row.cookie_file || row.name || ''}`,
+        platform: 'doubao',
+        accId: String(row.acc_id || ''),
+        userId: String(row.user_id || ''),
+        name: row.name || '未命名账号',
+        phone: String(row.phone || (login && login.phone) || ''),
+        com: row.com || '',
+        sessionValid,
+        sessionLabel: row.invalid ? '已失效' : sessionValid ? '有效' : '未知',
+        expiresAt: expiresAtMs ? new Date(expiresAtMs).toISOString() : '',
+        remainingDays: remainingMs === null ? null : Math.max(0, Math.round((remainingMs / LEDGER_DAY_MS) * 10) / 10),
+        cookieCount: Number(row.cookie_count) || 0,
+        method: row.login_method || '',
+        methodLabel: row.login_method
+          ? (METHOD_LABELS[row.login_method] || row.login_method)
+          : (login && (login.methodLabel || login.loginMethod)) || '',
+        loggedAt: (login && login.loggedAt) || '',
+        note: lark.has ? `飞书令牌剩 ${lark.remainingDays} 天` : '',
+        phoneCount: Number(row.phone_count) || 0,
+          source: row.source || '',
+          loginMethod: row.login_method || '',
+          keepaliveEligible: isSmsKeepaliveAccount({ loginMethod: row.login_method }),
+          watermarkStatus: row.watermark_status || '',
+          // 保活信息：上次保活时间 / 下次计划保活时间 / 保活错误
+          lastKeepaliveAt: Number(row.last_keepalive_at) || 0,
+          nextDueAt: Number(row.next_due_at) || 0,
+          keepaliveError: row.last_error || '',
+        watermarkAt: row.watermark_at ? new Date(row.watermark_at).toISOString() : null,
+        raw: {
+          userId: row.user_id,
+          name: row.name,
+          avatar: row.avatar,
+          invalid: Boolean(row.invalid),
+          com: row.com,
+          phone: row.phone,
+          source: row.source,
+          watermarkStatus: row.watermark_status || '',
+          watermarkAt: row.watermark_at || 0,
+          lark,
+        },
+      };
+    });
+
+    // 豆包号附带 Seedance 2.0 Fast 配额（已用 / 剩余）：只对当前页的豆包号批量查一次，
+    // 避免 N+1；周期（日/周）由账号登录方式决定，resetAt 为该周期重置时间。
+    try {
+      const doubaoRows = ledgerRows.filter((r) => r.platform === 'doubao');
+      if (doubaoRows.length) {
+        const quotaList = await videoQuota.describeMany(
+          doubaoRows.map((r) => ({ accId: r.accId, loginMethod: r.loginMethod, name: r.name })),
+        );
+        const quotaMap = new Map(quotaList.map((q) => [String(q.accountId || ''), q]));
+        for (const r of doubaoRows) {
+          const q = quotaMap.get(String(r.accId || ''));
+          r.quota = q
+            ? {
+                label: q.quotaLabel,
+                period: q.period,
+                limit: q.limit,
+                used: q.used,
+                inFlight: q.inFlight,
+                remaining: q.remaining,
+                paused: q.paused,
+                resetAt: q.resetAt,
+                periodKey: q.periodKey,
+                // 豆包侧风控标记：本地有额度也不能提交，必须让前端看得出来
+                blocked: Boolean(q.doubaoBlocked),
+                blockedUntil: Number(q.doubaoBlockedUntil) || 0,
+                blockedReason: String(q.doubaoBlockReason || ''),
+              }
+            : null;
+        }
+      }
+    } catch (e) {
+      // 配额查询失败不影响账号列表本身
+      console.error(`[ledger] 附带配额信息失败：${e.message}`);
+    }
+
+    res.json({
+      ok: true,
+      rows: ledgerRows,
+      total,
+      page,
+      pageSize,
+      totalPages,
+      feishuCount: stats.feishu,
+      doubaoCount: stats.doubao,
+    });
+  }),
+);
+
 app.get(
   '/api/feishu/accounts',
   asyncRoute(async (_req, res) => {
-    res.json({ ok: true, accounts: feishuStore.list() });
+    // cookies 只在服务端做授权用（auto-scan 要完整 Cookie 罐），不下发到浏览器：
+    // 2000+ 条 × 每条约 1KB 的 Cookie 串会让这个接口变成几 MB 的响应。
+    const accounts = feishuStore.list().map(({ cookies, ...rest }) => rest);
+    let stats = null;
+    try {
+      stats = await db.overviewCounts();
+    } catch {
+      /* 统计失败不影响列表本身 */
+    }
+    res.json({ ok: true, accounts, total: stats ? stats.feishuTotal : accounts.length, stats });
+  }),
+);
+
+// 飞书 → 豆包绑定关系：auto-scan 落库的显式绑定 + 旧数据 lark 令牌推断
+app.get(
+  '/api/accounts/bindings',
+  asyncRoute(async (_req, res) => {
+    const map = new Map();
+    for (const b of await db.listBindings()) map.set(b.feishuUserId, b);
+    for (const a of accountStore.list()) {
+      const uid = a.lark?.larkUid;
+      if (uid && !map.has(uid)) {
+        map.set(uid, {
+          feishuUserId: uid,
+          doubaoUserId: a.userId,
+          phone: '',
+          source: 'lark_token',
+          createdAt: 0,
+        });
+      }
+    }
+    res.json({ ok: true, bindings: [...map.values()] });
   }),
 );
 
@@ -774,6 +2277,97 @@ app.post('/api/feishu/cancel', (req, res) => {
   feishuSessions.delete(id);
   res.json({ ok: true });
 });
+
+// ---------------- 飞书网页注册（ug_register，依据 exe 逆向） ----------------
+
+app.post(
+  '/api/feishu-web/send-code',
+  asyncRoute(async (req, res) => {
+    const { phone } = req.body || {};
+    const logs = [];
+    res.locals.logs = logs;
+    const client = new FeishuWebRegister({
+      logger: (line) => logs.push(line),
+      phone,
+      deviceFile: path.join(DEVICE_DIR, `feishu_web_device_${String(phone).replace(/\D/g, '')}.txt`),
+      proxyProvider: () => proxyPool.acquire(),
+      onProxyResult: (url, ok) => (ok ? proxyPool.reportSuccess(url) : proxyPool.reportFailure(url)),
+    });
+    try {
+      const cookies = await client.sendCode(phone);
+      const sessionId = createWebRegisterSession(client, phone, Date.now());
+      logs.push(`[成功] Web 注册验证码已发送（Cookie ${Object.keys(cookies).length} 个）`);
+      res.json({
+        ok: true,
+        status: 'sent',
+        sessionId,
+        sentAt: Date.now(),
+        autoCodeAvailable: smsReceiver.config().tokenSet,
+        deviceId: client.deviceId,
+        logs,
+      });
+    } catch (err) {
+      logs.push(`[失败] ${err.message}`);
+      throw err;
+    }
+  }),
+);
+
+app.post(
+  '/api/feishu-web/register',
+  asyncRoute(async (req, res) => {
+    const { sessionId, code, auto = false, timeoutMs } = req.body || {};
+    const session = takeWebRegisterSession(sessionId);
+    const client = session.client;
+    const logs = [];
+    res.locals.logs = logs;
+    client.setLogger((line) => logs.push(line));
+    smsReceiver.setLogger((line) => logs.push(line));
+    let usedCode = code;
+    try {
+      if (auto || !usedCode) {
+        logs.push('[接码] 自动接码模式：等待飞书注册验证码短信');
+        const hit = await smsReceiver.waitForCode({
+          phone: session.phone,
+          since: session.sentAt || session.createdAt,
+          brand: '飞书|lark|feishu|豆包',
+          timeoutMs: Number(timeoutMs) || 180_000,
+          intervalMs: 2000,
+        });
+        usedCode = hit.code;
+        logs.push(`[接码] 自动获取到验证码 ${usedCode}（来源 ${hit.simnum || '?'}）`);
+      }
+      const result = await client.register(usedCode);
+      webRegisterSessions.delete(sessionId);
+      logs.push(`[成功] 飞书 Web 注册完成：user_id=${result.userId || '?'}，已获取 session Cookie`);
+      res.json({
+        ok: true,
+        status: 'registered',
+        ...result,
+        logs,
+      });
+    } catch (err) {
+      webRegisterSessions.delete(sessionId);
+      logs.push(`[失败] ${err.message}`);
+      throw err;
+    }
+  }),
+);
+
+app.post('/api/feishu-web/cancel', (req, res) => {
+  webRegisterSessions.delete(String((req.body || {}).sessionId || ''));
+  res.json({ ok: true });
+});
+
+app.post('/api/feishu-web/device/reset', asyncRoute(async (_req, res) => {
+  const client = new FeishuWebRegister({
+    deviceFile: path.join(DEVICE_DIR, 'feishu_web_device.txt'),
+    proxyProvider: () => proxyPool.acquire(),
+    onProxyResult: (url, ok) => (ok ? proxyPool.reportSuccess(url) : proxyPool.reportFailure(url)),
+  });
+  const deviceId = await client.resetDevice();
+  res.json({ ok: true, deviceId });
+}));
 
 // ---------------- 飞书扫豆包码登录豆包 ----------------
 
@@ -855,6 +2449,13 @@ app.get(
   }),
 );
 
+// ---------------- 本地视频产物（成品预览） ----------------
+
+const MEDIA_DIR = path.join(PROJECT_ROOT, 'doubao_output');
+if (fs.existsSync(MEDIA_DIR)) {
+  app.use('/media', express.static(MEDIA_DIR, { maxAge: '5m', fallthrough: true }));
+}
+
 // ---------------- 生产模式：托管前端构建产物 ----------------
 const WEB_DIST = path.resolve(__dirname, '../web/dist');
 if (fs.existsSync(WEB_DIST)) {
@@ -871,12 +2472,17 @@ app.use((req, res) => {
 });
 
 app.use((err, _req, res, _next) => {
-  const business = err instanceof LoginError;
+  const business = err instanceof LoginError || err.isBusiness === true;
   let status = business ? 400 : 500;
   let code = business ? err.code || 'LOGIN_ERROR' : 'INTERNAL_ERROR';
-  let message = business ? err.message : '服务端内部错误';
+  // 非业务异常也要给出可读原因（如浏览器启动超时），否则页面只能看到「服务端内部错误」无法排查
+  let message = business ? err.message : err?.message || '服务端内部错误';
 
-  if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+  if (err && err.name === 'SmsTimeoutError') {
+    status = 408;
+    code = 'SMS_TIMEOUT';
+    message = err.message;
+  } else if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
     status = 504;
     code = 'TIMEOUT';
     message = '请求上游超时，请检查网络或代理';
@@ -901,7 +2507,36 @@ app.use((err, _req, res, _next) => {
   res.status(status).json(body);
 });
 
-app.listen(PORT, () => {
-  console.log(`豆包登录 API 已启动：http://localhost:${PORT}`);
+// 端口被占（多为计划任务每分钟重复拉起的多余实例）：静默退出，不弹未捕获异常窗。
+const server = app.listen(PORT, () => {
+  console.log(`豆包登录 API 已启动：http://localhost:${PORT}（+${Date.now() - BOOT_T0}ms）`);
   console.log(`Cookie 保存目录：${COOKIE_DIR}`);
+
+  // 上次进程被杀时残留的配额预留先释放，避免账号被永久占用一个额度。
+  videoQuota.releaseExpired().catch((e) => console.error(`[video-quota] 清理残留预留失败：${e.message}`));
+
+  // 视频任务自愈：重启后把卡在执行中阶段（脚本/分镜/生成）的任务重新驱动，
+  // 生成进程随旧进程一起被杀的任务不会永远卡住。先等系统设置落库再调度，
+  // 避免用默认值跑第一轮（换号上限/等待时长以页面配置为准）。
+  setTimeout(async () => {
+    await videoSettingsReady;
+    const n = await drivePendingVideoTasks();
+    if (n) console.log(`[video-gen] 重启自愈：${n} 个进行中的视频任务已重新驱动`);
+  }, 15000);
+  const autoDriveTimer = setInterval(async () => {
+    await videoSettingsReady;
+    drivePendingVideoTasks();
+  }, AUTO_DRIVE_TICK_MS);
+  autoDriveTimer.unref();
+});
+
+// 端口被占（多为计划任务每分钟重复拉起的多余实例）：静默退出，不弹未捕获异常窗。
+server.on('error', (err) => {
+  if (err && err.code === 'EADDRINUSE') {
+    // 已有健康实例在跑（计划任务每分钟重复触发会拉起多余实例），静默退出即可。
+    console.log(`[boot] 端口 ${PORT} 已被占用，检测到已有实例在运行，本实例退出。`);
+    process.exit(0);
+  }
+  console.error('[boot] 服务启动失败：', err);
+  process.exit(1);
 });

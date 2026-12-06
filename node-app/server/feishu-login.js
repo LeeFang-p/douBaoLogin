@@ -25,8 +25,21 @@ const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { LoginError } = require('./passport');
+const { loadDeviceState, resetDeviceState } = require('./device-state');
+const { agentFor, maskProxy } = require('./proxy-agent');
 
 const API_HOST = process.env.FEISHU_API_HOST || 'https://accounts.feishu.cn';
+
+// 飞书直连专用 dispatcher：TCP 长连接复用，规避 undici 默认每次新建连接的偶发超时
+let feishuDispatcher = null;
+try {
+  const { Agent } = require('undici');
+  feishuDispatcher = new Agent({
+    keepAliveTimeout: 55 * 1000,
+    keepAliveMaxTimeout: 120 * 1000,
+    connect: { timeout: 10 * 1000 },
+  });
+} catch { /* undici 不可用时退回全局默认 */ }
 const DEFAULT_DEVICE_ID = process.env.FEISHU_DEVICE_ID || '7714143364827892926';
 const DEFAULT_INSTALL_ID = process.env.FEISHU_INSTALL_ID || '7714143364895001872';
 const DEFAULT_FRONT_UUID = process.env.FEISHU_FRONT_UUID || 'a8f65f60-3688-4221-9959-bb91c7ac79dd';
@@ -50,17 +63,34 @@ const b64url = (buf) => Buffer.from(buf).toString('base64url');
 const md5 = (text) => crypto.createHash('md5').update(String(text), 'utf8').digest('hex');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** 生成一次性的 ES256 DPoP proof。 */
-async function makeDpop(apiPath, method = 'POST') {
-  const { publicKey, privateKey } = await crypto.webcrypto.subtle.generateKey(
-    { name: 'ECDSA', namedCurve: 'P-256' },
-    true,
-    ['sign', 'verify'],
-  );
-  const jwk = await crypto.webcrypto.subtle.exportKey('jwk', publicKey);
-  delete jwk.key_ops;
-  delete jwk.ext;
-  const header = { typ: 'dpop+jwt', alg: 'ES256', jwk: { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y } };
+/**
+ * 生成 DPoP proof（ES256）。
+ * 传入 dpopJwk（含私钥 d）时使用与设备状态绑定的固定密钥（对齐 LarkBridge：jwk 内嵌公钥 + jti/htm/htu/iat）；
+ * 未传时退回旧行为（一次性密钥）。
+ */
+async function makeDpop(apiPath, method = 'POST', dpopJwk = null) {
+  let signKey;
+  let pub;
+  if (dpopJwk && dpopJwk.d) {
+    signKey = await crypto.webcrypto.subtle.importKey(
+      'jwk',
+      { ...dpopJwk, key_ops: ['sign'], ext: true },
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['sign'],
+    );
+    pub = { kty: 'EC', crv: 'P-256', x: dpopJwk.x, y: dpopJwk.y };
+  } else {
+    const { publicKey, privateKey } = await crypto.webcrypto.subtle.generateKey(
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      true,
+      ['sign', 'verify'],
+    );
+    signKey = privateKey;
+    const jwk = await crypto.webcrypto.subtle.exportKey('jwk', publicKey);
+    pub = { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y };
+  }
+  const header = { typ: 'dpop+jwt', alg: 'ES256', jwk: pub };
   const payload = {
     jti: crypto.randomUUID(),
     htm: method,
@@ -70,7 +100,7 @@ async function makeDpop(apiPath, method = 'POST') {
   const input = `${b64url(JSON.stringify(header))}.${b64url(JSON.stringify(payload))}`;
   const sig = await crypto.webcrypto.subtle.sign(
     { name: 'ECDSA', hash: 'SHA-256' },
-    privateKey,
+    signKey,
     Buffer.from(input, 'utf8'),
   );
   return `${input}.${b64url(sig)}`;
@@ -98,6 +128,10 @@ function unwrap(payload, action) {
   if (code === 4233) {
     throw new LoginError(`${action}失败：触发飞书风控，请在飞书 App 完成安全验证后重试`, 'RISK_CONTROL');
   }
+  // 4401：当前账号暂时无法登录——号/设备维度的临时限制，按风控长退避处理
+  if (code === 4401) {
+    throw new LoginError(`${action}失败（code=4401）：${message}`, 'RISK_CONTROL');
+  }
   if (code === 4402) {
     throw new LoginError(`${action}失败：登录流程已过期，请重新获取验证码`, 'FLOW_EXPIRED');
   }
@@ -108,15 +142,37 @@ function unwrap(payload, action) {
 }
 
 class FeishuPassport {
-  constructor({ deviceId = DEFAULT_DEVICE_ID, captchaToken = DEFAULT_CAPTCHA, logger = () => {} } = {}) {
+  constructor({ phone, stateDir, deviceId = DEFAULT_DEVICE_ID, captchaToken = DEFAULT_CAPTCHA, logger = () => {}, proxyProvider = null, onProxyResult = null } = {}) {
     this.deviceId = String(deviceId);
-    this.captchaToken = String(captchaToken || '');
+    this.installId = DEFAULT_INSTALL_ID;
     this.frontUuid = DEFAULT_FRONT_UUID;
+    this.dpopJwk = null;
+    this.captchaToken = String(captchaToken || '');
+    this.phone = phone ? String(phone) : '';
+    // 代理接线：proxyProvider 返回本次会话使用的代理地址（代理池 acquire）；
+    // 一个登录会话固定一个代理 IP（中途换 IP 易触发风控），网络失败才轮换。
+    this.proxyProvider = typeof proxyProvider === 'function' ? proxyProvider : null;
+    this.onProxyResult = typeof onProxyResult === 'function' ? onProxyResult : null;
+    this.currentProxyUrl = undefined; // undefined=未取，''=直连，字符串=代理
     this.traceId = crypto.randomBytes(8).toString('hex');
     this.log = logger;
     this.cookies = {};
     // 服务端在 credential 响应头 x-flow-key 中下发后续步骤的流程键；缺失会导致 apply 返回 4402。
     this.flowKey = '';
+    // 每手机号持久化设备指纹（LarkBridge 模式）：传入 phone 即启用，
+    // 状态文件 device_state_{phone}.txt 首次生成后跨次复用（设备身份稳定）。
+    if (phone) {
+      this.stateReady = loadDeviceState(phone, stateDir)
+        .then((s) => {
+          this.deviceId = s.device_id;
+          this.installId = s.install_id;
+          this.frontUuid = s.front_uuid;
+          this.dpopJwk = s.dpop;
+          this.log(`[设备] 已加载独立设备指纹 device_id=${s.device_id}`);
+          return s;
+        })
+        .catch((e) => this.log(`[设备] 状态加载失败，退回内置指纹：${e.message}`));
+    }
     this.tokens = {
       '/accounts/login/credential': this.captchaToken || DEFAULT_CAPTCHA,
       '/accounts/auth/code/apply': APPLY_CAPTCHA,
@@ -125,11 +181,20 @@ class FeishuPassport {
     };
   }
 
+  /** ResetDevice：删除本号设备状态，下次登录会生成全新设备身份。 */
+  async resetDevice() {
+    if (!this.phone) return false;
+    await resetDeviceState(this.phone);
+    return true;
+  }
+
   setLogger(fn) {
     if (typeof fn === 'function') this.log = fn;
   }
 
   async #headers(apiPath, body) {
+    // 等待每号设备状态加载完成（未启用时立即通过）
+    if (this.stateReady) await this.stateReady;
     const headers = {
       'content-type': 'application/json;charset=utf-8',
       accept: '*/*',
@@ -148,7 +213,7 @@ class FeishuPassport {
       'x-lgw-app-version': '7.62.6',
       'x-lgw-terminal-type': '3',
       'x-lgw-device-id': this.deviceId,
-      'x-lgw-install-id': DEFAULT_INSTALL_ID,
+      'x-lgw-install-id': this.installId,
       'x-lgw-app-id': '1161',
       'x-lgw-os-version': '14',
       'x-lgw-device-type': '2509FPN0BC',
@@ -161,7 +226,7 @@ class FeishuPassport {
         `device_id=${this.deviceId};rust_version=af9a03a4_7.62.5;device_name=XIAOMI%202509FPN0BC;` +
         'device_os=Android%2014;device_model=2509FPN0BC;package_name=com.ss.android.lark;' +
         'package_brand=feishu;lark_version=7.62.6;channel=xiaomi_1161_x64;tt_app_id=1161;',
-      'x-passport-dpop': await makeDpop(apiPath),
+      'x-passport-dpop': await makeDpop(apiPath, 'POST', this.dpopJwk),
     };
     const token = this.tokens[apiPath] || this.captchaToken;
     if (token) headers['x-sec-captcha-token'] = token;
@@ -173,15 +238,53 @@ class FeishuPassport {
     return headers;
   }
 
+  /** 解析本请求使用的 dispatcher：代理池可用且取到 IP 时走代理，否则直连。 */
+  async #proxyDispatcher(forceRotate = false) {
+    if (!this.proxyProvider) return feishuDispatcher || null;
+    if (forceRotate || this.currentProxyUrl === undefined) {
+      try {
+        this.currentProxyUrl = String((await this.proxyProvider()) || '');
+      } catch (e) {
+        this.currentProxyUrl = '';
+        this.log(`[代理] 获取代理失败，直连兜底：${e.message}`);
+      }
+      if (this.currentProxyUrl) this.log(`[代理] 本次登录会话使用代理 ${maskProxy(this.currentProxyUrl)}`);
+    }
+    if (!this.currentProxyUrl) return feishuDispatcher || null;
+    return agentFor(this.currentProxyUrl) || (feishuDispatcher || null);
+  }
+
   async #post(apiPath, data, action) {
     const body = JSON.stringify(data);
     const headers = await this.#headers(apiPath, body);
-    const res = await fetch(`${API_HOST}${apiPath}`, {
-      method: 'POST',
-      headers,
-      body,
-      signal: AbortSignal.timeout(20 * 1000),
-    });
+    // 直连 + 长连接：undici 默认每次新建 TCP 连接偶发卡死（实测 ~50% 超时），
+    // 复用持久 Agent 后连接保持打开；网络错误再快速重试兜底。
+    // 配置代理池时：会话固定一个代理 IP，网络失败上报并轮换下一个。
+    let res;
+    let lastErr;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const dispatcher = await this.#proxyDispatcher(attempt > 1);
+      try {
+        res = await fetch(`${API_HOST}${apiPath}`, {
+          method: 'POST',
+          headers,
+          body,
+          signal: AbortSignal.timeout(20 * 1000),
+          ...(dispatcher ? { dispatcher } : {}),
+        });
+        lastErr = undefined;
+        if (this.currentProxyUrl && this.onProxyResult) this.onProxyResult(this.currentProxyUrl, true);
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (this.currentProxyUrl && this.onProxyResult) this.onProxyResult(this.currentProxyUrl, false);
+        // 非网络类中止（如超时之外的主动取消）不重试
+        if (attempt < 3) await new Promise((r) => setTimeout(r, 800 * attempt));
+      }
+    }
+    if (!res) {
+      throw new LoginError(`${action}网络请求失败：${lastErr?.message || 'fetch failed'}`, 'NETWORK_ERROR');
+    }
     const nextFlowKey = res.headers.get('x-flow-key');
     if (nextFlowKey) this.flowKey = nextFlowKey;
     const setCookie = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
@@ -234,9 +337,14 @@ class FeishuPassport {
   }
 }
 
-/** 解析 verify/user_list 里的账号列表。 */
+/** 解析 verify/user_list 里的账号列表（兼容 group_list 分组与选号响应的扁平 user_list）。 */
 function parseFeishuUsers(data) {
-  const groups = Array.isArray(data?.step_info?.group_list) ? data.step_info.group_list : [];
+  const step = data?.step_info || {};
+  const groups = Array.isArray(step.group_list)
+    ? step.group_list
+    : Array.isArray(step.user_list)
+      ? [{ user_list: step.user_list }]
+      : [];
   const users = [];
   groups.forEach((group) => {
     (Array.isArray(group.user_list) ? group.user_list : []).forEach((item, idx) => {
@@ -263,12 +371,41 @@ function parseFeishuUsers(data) {
 
 /** 飞书会话落盘（独立于豆包账号库，避免污染现有账号表）。 */
 class FeishuSessionStore {
-  constructor(file) {
+  /**
+   * @param {string} file JSON 快照路径（仅导出兼容，不再是数据源）
+   * @param {import('./db').Db} [db] SQLite 存储层（传入后成为唯一事实源）
+   */
+  constructor(file, db = null) {
     this.file = file;
+    this.db = db;
     this.sessions = [];
   }
 
   async load() {
+    if (this.db) {
+      // 先取列表：接口要能立刻用（以前是先逐行回填 1000 条快照再取列表，
+      // 远程 PG 上等于 2000 次往返，启动后几十秒内飞书号列表都是空的）
+      this.sessions = await this.db.listFeishuAccounts(5000);
+      // 快照只补缺（老 JSON 里有、DB 里没有的行），一条批量 SQL，失败不影响启动
+      try {
+        const parsed = JSON.parse(await fs.readFile(this.file, 'utf8'));
+        const snapshot = Array.isArray(parsed.sessions) ? parsed.sessions : [];
+        if (snapshot.length) {
+          // 只传 DB 里没有的号：整份快照 2000+ 行（≈1MB）上传在远程 PG 上要 1~3s，
+          // 而绝大多数号早就入库了，纯属重复搬运。
+          const known = new Set(this.sessions.map((s) => String(s.userId || '')));
+          const missing = snapshot.filter((s) => s && s.userId && !known.has(String(s.userId)));
+          if (missing.length) {
+            const inserted = await this.db.backfillFeishuAccounts(missing);
+            if (inserted) this.sessions = await this.db.listFeishuAccounts(5000);
+          }
+        }
+      } catch {
+        /* 没有快照文件则跳过 */
+      }
+      return this.sessions;
+    }
+    // 无 db 时退回纯 JSON 模式（脚本/单测场景）
     try {
       const parsed = JSON.parse(await fs.readFile(this.file, 'utf8'));
       this.sessions = Array.isArray(parsed.sessions) ? parsed.sessions : [];
@@ -278,21 +415,39 @@ class FeishuSessionStore {
     return this.sessions;
   }
 
+  /**
+   * 只重写 JSON 快照（导出兼容）。
+   *
+   * 以前这里会把 sessions 全量再写一遍 DB——配合 upsert 调用后，等于「每登录一个飞书号就
+   * 整表重写 2000+ 行到远程 PG」，登录耗时随账号数线性增长，启动回填也要跑两遍。
+   * DB 写入改由 upsert/remove 单行完成，快照仅本地导出用。
+   */
   async save() {
     await fs.mkdir(path.dirname(this.file), { recursive: true });
     await fs.writeFile(`${this.file}`, `${JSON.stringify({ sessions: this.sessions }, null, 2)}\n`, 'utf8');
   }
 
-  /** 按 userId 幂等写入。 */
-  async upsert(user) {
+  /** 按 userId 幂等写入；meta 可携带 com/phone/source（批量任务归属）。 */
+  async upsert(user, meta = {}) {
     const now = Date.now();
     let item = this.sessions.find((s) => s.userId === user.userId);
+    // 空值不覆盖已有值：网页注册流程 upsert 时 suiteSessionKey/cookies 都是空的，
+    // 直接 Object.assign 会把已登录号的会话密钥抹掉（DB 侧同样保护）。
+    const patch = { ...user, ...meta };
+    // 登录方式同豆包侧：账号创建时一次性定下，后续刷新会话/Cookie 不覆盖
+    if (!patch.loginMethod && item && item.loginMethod) patch.loginMethod = item.loginMethod;
+    for (const k of ['suiteSessionKey', 'logoutToken', 'deviceLoginId']) {
+      if (!patch[k]) delete patch[k];
+    }
+    if (!patch.cookies || !Object.keys(patch.cookies).length) delete patch.cookies;
     if (!item) {
-      item = { ...user, createdAt: now };
+      item = { ...patch, createdAt: now };
       this.sessions.push(item);
     } else {
-      Object.assign(item, user, { createdAt: item.createdAt || now, updatedAt: now });
+      Object.assign(item, patch, { createdAt: item.createdAt || now, updatedAt: now });
     }
+    // 只写这一行，别整表重写
+    if (this.db) await this.db.saveFeishuAccount(item);
     await this.save();
     return item;
   }
@@ -305,6 +460,7 @@ class FeishuSessionStore {
     const before = this.sessions.length;
     this.sessions = this.sessions.filter((s) => s.userId !== userId);
     if (this.sessions.length === before) return false;
+    if (this.db) await this.db.deleteFeishuAccount(String(userId));
     await this.save();
     return true;
   }

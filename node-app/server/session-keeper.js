@@ -19,7 +19,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { LoginError, PassportClient } = require('./passport');
-const { getSharedTransport } = require('./browser-transport');
+// 保活/续期已改为纯 HTTP（不复用浏览器通道），这里不再需要 browser-transport
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 // 剩余不足 7 天时主动续期（豆包 sessionid 有效期 30 天）
@@ -117,16 +117,8 @@ class SessionKeeper {
     }
     const oldSid = String(oldCookies.sessionid);
 
-    log('[续期] 读取落盘 Cookie，注入浏览器 profile');
-    const transport = getSharedTransport({ profileDir: this.profileDir, logger: log });
-    await transport.ensure();
-    await transport.setCookies(oldCookies);
-
-    log('[续期] 重新加载豆包页面，触发前端 SSO 会话校验');
-    await transport.reload();
-
-    log('[续期] 调用账号信息接口，等待 Passport 滑动续期判定');
-    const client = new PassportClient({ transport: 'browser', profileDir: this.profileDir });
+    log('[续期] 直连 Passport 探活（纯 API，不起浏览器）');
+    const client = new PassportClient({ transport: 'direct', cookies: oldCookies });
     client.setLogger(log);
     let payload;
     try {
@@ -147,10 +139,9 @@ class SessionKeeper {
       );
     }
 
-    // 回读浏览器最新 Cookie：sessionid 被轮换即视为续期成功
-    const live = await transport.cookies().catch(() => ({}));
+    // 吸收轮换 Cookie：rawFetch 内 CookieJar.absorb 已把 Set-Cookie 灌进 jar
+    const live = client.cookies.toJSON();
     const merged = { ...oldCookies, ...live };
-    for (const [name, value] of Object.entries(live || {})) client.cookies.set(name, value);
 
     const newSid = String(merged.sessionid || '');
     const rotated = Boolean(newSid) && newSid !== oldSid;

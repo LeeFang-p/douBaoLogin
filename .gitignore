@@ -1,12 +1,39 @@
 # ===== 运行时数据 / 账号凭据（严禁提交）=====
+runtime/
+node-app/runtime/
+backup/
+doubao_output/
+doubao-web-mcp/oss-config.json
+doubao-web-mcp/risk-debug/
+doubao-web-mcp/.venv/
+doubao-web-mcp/.gen_test/
 doubao_cookies*.json
+doubao_com*.json
+doubao_reauth_*.json
+feishu_web_device_*.txt
+acc.json
 doubao_accounts.json
 feishu_sessions.json
 login_records.json
 .doubao-device.json
+# 按手机号归档的设备身份与硬件画像（一台设备一份，含 device_id）
+.doubao-devices/
 .doubao-browser-profile*/
+.doubao-profile-*/
+.doubao-*-profile*/
+.doubao-import-profiles/
+.gen-tmp/
+.tmp-il/
+.video-profile/
+node-app/.gen-tmp/
+node-app/.doubao-profile-*/
+node-app/device_states/
+node-app/.wb_*.json
+node-app/schtask_probe.txt
+/dbexport.json
 node-app/server/.doubao-browser-profile*/
 *.mitm
+captures/canvas-capture/
 
 # ===== 依赖与构建产物 =====
 node_modules/
@@ -23,6 +50,7 @@ network_snapshot.txt
 
 # ===== 本地配置与工具目录 =====
 .workbuddy/
+archive/
 .env
 .env.*
 .DS_Store

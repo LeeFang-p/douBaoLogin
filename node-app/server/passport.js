@@ -15,7 +15,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { loadDevice, deviceParams } = require('./device');
+const { loadDevice, deviceParams, deviceFileFor, fingerprintFileFor } = require('./device');
 const { getSharedTransport, shutdownBrowsers } = require('./browser-transport');
 
 let undici = null;
@@ -33,6 +33,46 @@ const HOME_URL = process.env.DOUBAO_HOME_URL || 'https://www.doubao.com/';
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36';
+
+/**
+ * 把登录接口响应压成可安全写入日志的摘要。
+ * 只保留诊断用的少量标量字段；session_key / access_token / Cookie / 手机号等
+ * 敏感字段只留字段名，不输出值。防止运行日志泄露登录凭据。
+ */
+const LOG_SAFE_KEYS = new Set([
+  'error_code', 'description', 'message', 'status', 'captcha',
+  'verify_center_decision_conf', 'retry_time', 'retry_after', 'sub_account',
+]);
+const LOG_SECRET_KEY = /session|token|cookie|password|secret|phone|mobile|email|avatar|passport|uid|user|key/i;
+function summarizeForLog(value, depth = 0) {
+  if (value === null || value === undefined) return '';
+  if (Array.isArray(value)) {
+    return `[数组 ${value.length}]${depth < 1 && value.length ? ` 首项:${summarizeForLog(value[0], depth + 1)}` : ''}`;
+  }
+  if (typeof value !== 'object') {
+    const s = String(value);
+    return s.length > 120 ? `${s.slice(0, 120)}…` : s;
+  }
+  const parts = [];
+  for (const [k, v] of Object.entries(value)) {
+    if (!LOG_SAFE_KEYS.has(k)) {
+      if (LOG_SECRET_KEY.test(k) || typeof v === 'object') {
+        parts.push(k); // 只留字段名
+      } else {
+        parts.push(`${k}=${summarizeForLog(v, depth + 1)}`);
+      }
+      continue;
+    }
+    if (k === 'sub_account') {
+      parts.push(`sub_account=${Array.isArray(v) ? v.length : 0}项`);
+    } else if (k === 'verify_center_decision_conf') {
+      parts.push('verify_center_decision_conf=有');
+    } else {
+      parts.push(`${k}=${summarizeForLog(v, depth + 1)}`);
+    }
+  }
+  return parts.join(' ').slice(0, 400);
+}
 
 class LoginError extends Error {
   constructor(message, code = 'LOGIN_ERROR') {
@@ -205,12 +245,20 @@ class PassportClient {
     this.timeout = Math.min(Math.max(Number(timeout) || 20, 5), 60) * 1000;
     this.proxy = normalizeProxy(proxy);
     this.cookies = new CookieJar(cookies);
-    this.device = loadDevice(deviceFile);
+    // 设备身份跟着 profile 走：一个账号一份 device_id，不再是全池共用一个。
+    this.deviceFile = deviceFile || deviceFileFor(profileDir);
+    this.device = loadDevice(this.deviceFile, { profileDir });
     this.dispatcher = this.proxy ? new undici.ProxyAgent(this.proxy) : null;
     this.mode = transport === 'direct' ? 'direct' : 'browser';
     this.browser =
       this.mode === 'browser'
-        ? getSharedTransport({ profileDir, proxy: this.proxy, logger: (line) => this.log(line) })
+        ? getSharedTransport({
+            profileDir,
+            proxy: this.proxy,
+            // 硬件画像与 device_id 同源，保证「这台设备」的指纹前后一致
+            fpFile: fingerprintFileFor(this.deviceFile),
+            logger: (line) => this.log(line),
+          })
         : null;
     this.log = () => {};
   }
@@ -264,6 +312,9 @@ class PassportClient {
     const ts = commonTs();
     const traceId = crypto.randomBytes(4).toString('hex');
     const url = new URL(API_HOST + apiPath);
+    // 浏览器通道：设备环境快照从真实页面读，保证 account_sdk_source_info
+    // 与页面 SDK 自己算 a_bogus 时用的那套值完全一致。
+    const env = this.browser ? await this.browser.envSnapshot().catch(() => null) : null;
     const params = {
       passport_jssdk_version: '4.4.6',
       passport_jssdk_type: 'normal',
@@ -274,7 +325,7 @@ class PassportClient {
       multi_login: 1,
       account_sdk_source: 'web',
       ts,
-      ...deviceParams(this.device, traceId),
+      ...deviceParams(this.device, traceId, env),
     };
     for (const [k, v] of Object.entries(params)) url.searchParams.set(k, String(v));
 
@@ -384,7 +435,20 @@ class PassportClient {
     };
     this.log('[步骤] 提交手机号与验证码');
     const payload = await this.request('POST', '/passport/web/sms_login/', data);
-    return payload && payload.data ? payload.data : {};
+    const info = payload && payload.data ? payload.data : {};
+    // 豆包 sms_login 成功有两种响应格式：
+    //   ① { message:'success', data:{ session, session_key, user_id, ... } } —— data 里没有 error_code
+    //   ② { data:{ error_code:0, ... } }
+    // 旧逻辑只看 data.error_code === 0，导致 ① 这种「已经登录成功」被误判成
+    // error_code=undefined 失败。这里归一化成 error_code:0，避免误判与重复发码。
+    if (payload && payload.message === 'success') {
+      return { ...info, error_code: 0 };
+    }
+    // 兜底：data 里带 user_id + session(session_key) 且无错误码，同样视为成功
+    if (info.error_code === undefined && info.user_id && (info.session_key || info.session)) {
+      return { ...info, error_code: 0 };
+    }
+    return info;
   }
 
   async selectAccount(phone, checkResult, account) {
@@ -455,6 +519,9 @@ class PassportClient {
         'RISK_CONTROL',
       );
     }
+    // error_code 缺失（如「未授权对象」）时只输出诊断字段与字段名，
+    // 绝不把 session_key / access_token / 手机号 / Cookie 等敏感原文写进日志。
+    this.log(`[诊断] sms_login 响应摘要：${summarizeForLog(result)}`);
     throw new LoginError(`验证码校验失败（error_code=${err}）：${desc}`, 'API_ERROR');
   }
 

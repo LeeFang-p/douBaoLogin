@@ -1,0 +1,440 @@
+'use strict';
+
+/**
+ * 代理池：统一管理上游请求使用的 IP 代理（如易代理 ydaili.cn）。
+ *
+ * 两种模式（页面「代理设置」可配置，持久化在 PG dl_settings）：
+ *   - fixed：固定代理地址（http://ip:port，或带账号密码 http://user:pass@ip:port）
+ *   - api  ：易代理「API 提取链接」模式 —— 定时调用 API 拉取 ip:port 列表，
+ *             轮换使用；返回 0 条或全部失效时自动直连兜底
+ *
+ * 上游业务（登录/注册/保活/浏览器通道）在没有显式指定 proxy 时，
+ * 统一回落到 proxyPool.acquire()；显式 proxy 优先级更高，不受影响。
+ */
+
+const SETTINGS_KEY = 'proxy_config';
+
+const DEFAULT_CONFIG = {
+  enabled: false,
+  mode: 'fixed',        // fixed | api
+  fixedProxy: '',       // 固定模式：代理地址
+  apiUrl: '',           // API 模式：易代理生成的提取链接
+  authUser: '',         // 可选：API 代理账密认证用户名（非空时自动拼入 http://user:pass@ip:port）
+  authPass: '',         // 可选：API 代理账密认证密码
+  refreshSec: 60,       // API 模式：列表刷新间隔（秒），易代理短效 IP 建议 ≥60
+  extractCount: 8,      // API 模式：兜底提取条数（批量运行时按 ceil(并发/4) 自适应，见 #desiredExtractCount）
+  probeUrl: 'https://myip.ipip.net', // 出口 IP 探测地址
+  // 🔴 2026-12-06：雨动 API 提取链接本机直连超时，必须经本机 Clash(7897) 才能访问。
+  // 该字段=拉取 API 时使用的代理调度器；留空则直连拉取。
+  apiProxy: 'http://127.0.0.1:7897',
+};
+
+/** 单个代理连续失败达到该次数后暂时拉黑（仅 API 模式） */
+const MAX_FAILS = 2;
+
+/** 提取连续失败达到该次数后进入直连冷却 */
+const MAX_EXTRACT_FAILS = 2;
+
+/** 直连冷却时长（毫秒）：冷却期内 acquire() 返回 ''，业务自动直连 */
+const DIRECT_COOLDOWN_MS = 120_000;
+
+function normalizeProxy(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  if (/^https?:\/\//i.test(raw)) return raw;
+  return `http://${raw}`;
+}
+
+class ProxyPool {
+  /**
+   * @param {object} opts
+   * @param {import('./db').Db} [opts.db]      持久化存储；不传则仅内存态
+   * @param {function} [opts.logger]           日志函数
+   */
+  constructor({ db, logger } = {}) {
+    this.db = db || null;
+    this.log = typeof logger === 'function' ? logger : () => {};
+    this.config = { ...DEFAULT_CONFIG };
+    this.loaded = false;
+    // API 模式缓存
+    this.proxies = [];          // [{ url, fails, addedAt }]
+    this.cursor = 0;
+    this.fetchedAt = 0;
+    this.fetching = null;       // 并发去重
+    // 固定模式探测缓存
+    this.fixedProbe = { value: '', ok: true, at: 0 };
+    this._timer = null;
+    this.batchConcurrency = 0; // 批量执行器通知的当前并发路数（0=未知，回落到 extractCount）
+    this.lastError = '';
+    this.lastAuthError = '';
+    this.lastProbeAt = 0;
+    this.extractFails = 0;
+    this.directUntil = 0;
+  }
+
+  /** 业务方（batch-runner）通知当前批量并发数；IP 提取条数按 ceil(并发/4) 自适应。 */
+  setBatchConcurrency(n) {
+    const v = Math.max(0, Math.round(Number(n) || 0));
+    if (v === this.batchConcurrency) return;
+    this.batchConcurrency = v;
+    if (v) {
+      this.log(`代理池：并发 ${v} 路 → 每次刷新提取 ${Math.ceil(v / 4)} 个 IP`);
+      this.fetchedAt = 0; // 缓存失效，下次 acquire 立即按新条数重取
+    }
+  }
+
+  /** 启动时加载持久化配置（未初始化成功也不阻塞，用默认值） */
+  async init() {
+    if (this.db) {
+      try {
+        const saved = await this.db.getSetting(SETTINGS_KEY, null);
+        if (saved && typeof saved === 'object') {
+          this.config = { ...DEFAULT_CONFIG, ...saved };
+        }
+      } catch (err) {
+        this.log(`代理配置读取失败，先用默认值：${err.message}`);
+      }
+    }
+    this.loaded = true;
+    this.#scheduleRefresh();
+    return this.config;
+  }
+
+  getConfig() {
+    // API 模式不回传完整提取链接之外的状态；前端展示当前缓存 IP 数即可
+    const cooldown = Math.max(0, Math.ceil((this.directUntil - Date.now()) / 1000));
+    return {
+      ...this.config,
+      authPass: this.config.authPass ? '***' : '',
+      cacheCount: this.proxies.length,
+      cooldownSec: cooldown,
+      lastError: this.lastError || '',
+      lastAuthError: this.lastAuthError || '',
+    };
+  }
+
+  getDiagnostics() {
+    const cooldown = Math.max(0, Math.ceil((this.directUntil - Date.now()) / 1000));
+    const healthyCount = this.proxies.filter((p) => p.fails < MAX_FAILS).length;
+    return {
+      enabled: !!this.config.enabled,
+      mode: this.config.mode,
+      cacheCount: this.proxies.length,
+      healthyCount,
+      cooldownSec: cooldown,
+      hasAuth: !!(this.config.authUser && this.config.authPass),
+      lastError: this.lastError || '',
+      lastAuthError: this.lastAuthError || '',
+      lastProbeAt: this.lastProbeAt || 0,
+    };
+  }
+
+  async updateConfig(patch = {}) {
+    const next = { ...this.config, ...patch };
+    if (patch.authPass === '***') next.authPass = this.config.authPass;
+    if (next.mode !== 'fixed' && next.mode !== 'api') next.mode = DEFAULT_CONFIG.mode;
+    next.fixedProxy = normalizeProxy(next.fixedProxy);
+    next.apiUrl = String(next.apiUrl || '').trim();
+    next.authUser = String(next.authUser || '').trim();
+    next.authPass = String(next.authPass || '').trim();
+    next.refreshSec = Math.max(30, Math.min(3600, Number(next.refreshSec) || DEFAULT_CONFIG.refreshSec));
+    next.extractCount = Math.max(1, Math.min(20, Math.round(Number(next.extractCount) || DEFAULT_CONFIG.extractCount)));
+    this.config = next;
+    this.lastError = '';
+    this.lastAuthError = '';
+    if (this.db) await this.db.setSetting(SETTINGS_KEY, next);
+    this.log(`代理配置已更新：enabled=${next.enabled} mode=${next.mode}`);
+    // 模式/地址变化：清缓存，立即按新配置取数
+    this.proxies = [];
+    this.cursor = 0;
+    this.fetchedAt = 0;
+    this.fixedProbe = { value: '', ok: true, at: 0 };
+    this.#scheduleRefresh();
+    return this.getConfig();
+  }
+
+  /**
+   * 取一个代理地址（异步）。
+   * @returns {Promise<string>} 代理地址；禁用/不可用时返回 ''（业务直连）
+   */
+  async acquire() {
+    await this.#ensureLoaded();
+    if (!this.config.enabled) return '';
+    if (this.config.mode === 'fixed') return this.config.fixedProxy;
+    // 直连冷却期：API 不可达/代理全挂时不再发放死代理，业务自动直连
+    if (Date.now() < this.directUntil) return '';
+    // api 模式：确保列表新鲜后轮换取下一个
+    await this.#refreshIfNeeded();
+    if (!this.proxies.length) return '';
+    const total = this.proxies.length;
+    for (let i = 0; i < total; i++) {
+      const p = this.proxies[this.cursor % this.proxies.length];
+      this.cursor = (this.cursor + 1) % Math.max(1, this.proxies.length);
+      if (p.fails >= MAX_FAILS) continue;
+      // 🔴 2026-12-06 发放前验活：短效 IP 存活只有几分钟，缓存里的可能已过期
+      // （实测对话链路拿到死 IP 报 436 Proxy Authentication Failed 白跑一趟）。
+      // 探活失败立即拉黑换下一个；全部探活失败 → 返回 '' 直连兜底。
+      try {
+        await this.#probeExitIp(p.url, this.config.probeUrl);
+        this.lastError = '';
+        this.lastAuthError = '';
+        this.lastProbeAt = Date.now();
+        return p.url;
+      } catch (e) {
+        const msg = this.#formatProbeError(e);
+        this.lastError = msg;
+        if (/430|407|Authentication Failed/i.test(msg)) {
+          this.lastAuthError = msg;
+        }
+        this.reportFailure(p.url);
+        this.log(`代理 ${this.#mask(p.url)} 探活失败（${msg}），换下一个`);
+      }
+    }
+    return ''; // 全部被拉黑，直连兜底
+  }
+
+  /** 代理请求失败时上报（API 模式用于拉黑劣质 IP） */
+  reportFailure(url) {
+    const p = this.proxies.find((x) => x.url === url);
+    if (p) {
+      p.fails += 1;
+      if (p.fails >= MAX_FAILS) this.log(`代理 ${this.#mask(url)} 连续失败 ${p.fails} 次，暂时拉黑`);
+    }
+  }
+
+  /** 代理请求成功时清零失败计数 */
+  reportSuccess(url) {
+    const p = this.proxies.find((x) => x.url === url);
+    if (p) p.fails = 0;
+  }
+
+  /**
+   * 测试：取一个代理并探测出口 IP。
+   * @returns {Promise<{ok:boolean, proxy:string, exitIp:string, latencyMs:number, error:string}>}
+   */
+  async test() {
+    await this.#ensureLoaded();
+    const started = Date.now();
+    let proxy = '';
+    try {
+      if (!this.config.enabled) {
+        return { ok: false, proxy: '', exitIp: '', latencyMs: 0, error: '代理未启用' };
+      }
+      proxy = await this.acquire();
+      if (!proxy) {
+        const directIp = await this.#probeDirectIp().catch(() => '');
+        const detail = this.lastAuthError
+          ? `${this.lastAuthError}${directIp ? `（当前本机实际出口 IP：${directIp}，请将该 IP 加入代理白名单或将全局 TUN 改为规则分流）` : ''}`
+          : (this.lastError || (this.config.mode === 'api' ? 'API 未提取到可用 IP' : '固定代理地址为空'));
+        return { ok: false, proxy: '', exitIp: '', directIp, latencyMs: Date.now() - started, error: detail };
+      }
+      const exitIp = await this.#probeExitIp(proxy, this.config.probeUrl);
+      this.lastError = '';
+      this.lastAuthError = '';
+      this.lastProbeAt = Date.now();
+      return { ok: true, proxy: this.#mask(proxy), exitIp, latencyMs: Date.now() - started, error: '' };
+    } catch (err) {
+      if (proxy) this.reportFailure(proxy);
+      const msg = this.#formatProbeError(err);
+      this.lastError = msg;
+      return { ok: false, proxy: this.#mask(proxy), exitIp: '', latencyMs: Date.now() - started, error: msg };
+    }
+  }
+
+  // ---------- 内部实现 ----------
+
+  async #ensureLoaded() {
+    if (!this.loaded) await this.init();
+  }
+
+  async #refreshIfNeeded() {
+    if (this.proxies.length && Date.now() - this.fetchedAt < this.config.refreshSec * 1000) return;
+    if (this.fetching) return this.fetching;
+    const target = await this.#desiredExtractCount();
+    this.fetching = this.#fetchMany(target)
+      .then(async (list) => {
+        // 入池前逐个 TCP 探测，死 IP（未到期就被回收/端口未开）直接丢弃
+        const alive = [];
+        for (const url of list) {
+          if (await this.#tcpAlive(url)) alive.push(url);
+          else this.log(`代理 ${this.#mask(url)} 探测不通，丢弃`);
+        }
+        if (!alive.length) throw new Error(`提取 ${list.length} 个 IP 全部探测失败`);
+        this.proxies = alive.map((url) => ({ url, fails: 0, addedAt: Date.now() }));
+        this.cursor = 0;
+        this.fetchedAt = Date.now();
+        if (this.extractFails) this.log(`代理池恢复：连续失败 ${this.extractFails} 次后重新提取成功`);
+        this.extractFails = 0;
+        this.directUntil = 0;
+        this.log(`代理池刷新：${alive.length}/${list.length} 个 IP 可用`);
+        return undefined;
+      })
+      .catch((err) => {
+        this.extractFails += 1;
+        this.log(`代理 API 提取失败（连续第 ${this.extractFails} 次）：${err.message}`);
+        // 连续失败：清空陈旧缓存 + 进入直连冷却，避免短效 IP 过期后仍被发放拖垮业务
+        if (this.extractFails >= MAX_EXTRACT_FAILS) {
+          if (this.proxies.length) this.log(`代理池：清空 ${this.proxies.length} 个陈旧缓存 IP，直连冷却 ${Math.round(DIRECT_COOLDOWN_MS / 1000)}s 后重试提取`);
+          this.proxies = [];
+          this.cursor = 0;
+          this.directUntil = Date.now() + DIRECT_COOLDOWN_MS;
+        }
+        return undefined;
+      })
+      .finally(() => { this.fetching = null; });
+    return this.fetching;
+  }
+
+  /** 快速 TCP 连通性探测（约 1.2s 超时），验证 ip:port 是否真的可连 */
+  #tcpAlive(proxyUrl, timeoutMs = 1200) {
+    return new Promise((resolve) => {
+      let parsed;
+      try { parsed = new URL(proxyUrl); } catch { resolve(false); return; }
+      const host = parsed.hostname;
+      const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
+      if (!host || !port) { resolve(false); return; }
+      const socket = require('node:net').createConnection({ host, port });
+      let done = false;
+      const finish = (ok) => {
+        if (done) return;
+        done = true;
+        socket.destroy();
+        resolve(ok);
+      };
+      socket.setTimeout(timeoutMs);
+      socket.once('connect', () => finish(true));
+      socket.once('timeout', () => finish(false));
+      socket.once('error', () => finish(false));
+    });
+  }
+
+  /**
+   * 计算本次刷新应提取的 IP 条数：
+   * 优先按批量并发自适应 ceil(并发/4)（并发未知时读 DB 里的 batch_concurrency）；
+   * 都拿不到才回落到页面配置的 extractCount。
+   */
+  async #desiredExtractCount() {
+    let conc = this.batchConcurrency;
+    if (!conc && this.db) {
+      conc = Number(await this.db.getSetting('batch_concurrency', 0).catch(() => 0)) || 0;
+    }
+    if (conc > 0) return Math.max(1, Math.ceil(conc / 4));
+    return Math.max(1, Math.round(Number(this.config.extractCount) || 1));
+  }
+
+  #scheduleRefresh() {
+    if (this._timer) clearInterval(this._timer);
+    if (this.config.enabled && this.config.mode === 'api') {
+      this._timer = setInterval(() => this.#refreshIfNeeded().catch(() => {}), this.config.refreshSec * 1000);
+      if (this._timer.unref) this._timer.unref();
+    }
+  }
+
+  /**
+   * 连续调用提取链接 count 次，合并去重出最多 count 个不同 IP。
+   * 单次调用失败不致命（短效 API 偶发限流），只要凑到至少 1 个即可；
+   * 一次都没成功才抛错。两次调用间隔 300ms，避免触发提取频率限制。
+   */
+  async #fetchMany(count) {
+    const merged = new Set();
+    let lastErr = null;
+    for (let i = 0; i < count; i++) {
+      try {
+        for (const url of await this.#fetchFromApi()) merged.add(url);
+        if (merged.size >= count) break;
+      } catch (err) {
+        lastErr = err;
+      }
+      if (i < count - 1) await new Promise((r) => setTimeout(r, 300));
+    }
+    if (!merged.size) {
+      throw new Error(lastErr ? `全部 ${count} 次提取均失败：${lastErr.message}` : '提取结果为空');
+    }
+    return [...merged].slice(0, count);
+  }
+
+  /** 调用易代理提取链接，兼容纯文本 ip:port / JSON 两种返回 */
+  async #fetchFromApi() {
+    const url = this.config.apiUrl;
+    if (!url) throw new Error('未配置 API 提取链接');
+    // 拉取 API 本身可走代理（雨动 API 本机直连超时，需经 Clash）
+    const fetchOpts = { signal: AbortSignal.timeout(10_000) };
+    if (this.config.apiProxy) {
+      try {
+        const undici = require('undici');
+        fetchOpts.dispatcher = new undici.ProxyAgent(this.config.apiProxy);
+      } catch { /* 调度器构建失败则直连拉取 */ }
+    }
+    const res = await fetch(url, fetchOpts);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const text = await res.text();
+    const found = [];
+    const push = (ip, port) => {
+      if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip) && /^\d{1,5}$/.test(port)) {
+        const auth = (this.config.authUser && this.config.authPass)
+          ? `${encodeURIComponent(this.config.authUser)}:${encodeURIComponent(this.config.authPass)}@`
+          : '';
+        found.push(`http://${auth}${ip}:${port}`);
+      }
+    };
+    try {
+      const data = JSON.parse(text);
+      const arr = Array.isArray(data) ? data : (data.data || data.list || data.result || []);
+      for (const item of arr || []) {
+        if (typeof item === 'string') {
+          const m = item.match(/(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})/);
+          if (m) push(m[1], m[2]);
+        } else if (item && typeof item === 'object') {
+          const ip = item.ip || item.addr || item.host || '';
+          const port = String(item.port || '');
+          push(ip, port);
+        }
+      }
+    } catch {
+      for (const m of text.matchAll(/(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})/g)) push(m[1], m[2]);
+    }
+    // 去重
+    return [...new Set(found)];
+  }
+
+  #formatProbeError(err) {
+    const raw = String(err?.cause?.message || err?.message || err || '');
+    if (/430|407|Proxy Authentication Failed/i.test(raw)) {
+      return `代理白名单/认证失败（${raw}）`;
+    }
+    return raw || '未知代理探测错误';
+  }
+
+  async #probeDirectIp() {
+    const res = await fetch('http://ip.3322.net', { signal: AbortSignal.timeout(5000) });
+    const text = (await res.text()).trim();
+    const m = text.match(/(\d{1,3}(?:\.\d{1,3}){3})/);
+    return m ? m[1] : '';
+  }
+
+  /** 经代理请求出口 IP 探测地址 */
+  async #probeExitIp(proxy, probeUrl) {
+    const undici = require('undici');
+    const agent = new undici.ProxyAgent(proxy);
+    const url = probeUrl || DEFAULT_CONFIG.probeUrl;
+    const res = await fetch(url, {
+      dispatcher: agent,
+      signal: AbortSignal.timeout(10_000),
+      headers: { 'user-agent': 'Mozilla/5.0 (proxy-pool probe)' },
+    });
+    const text = (await res.text()).slice(0, 500);
+    const m = text.match(/(\d{1,3}(?:\.\d{1,3}){3})/);
+    return m ? m[1] : text.trim().slice(0, 64);
+  }
+
+  #mask(url) {
+    try {
+      const u = new URL(url);
+      if (u.password) u.password = '***';
+      if (u.username) u.username = u.username.slice(0, 2) + '***';
+      return u.toString();
+    } catch { return url; }
+  }
+}
+
+module.exports = { ProxyPool, normalizeProxy, DEFAULT_CONFIG, SETTINGS_KEY };

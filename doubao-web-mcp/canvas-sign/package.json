@@ -1,0 +1,10 @@
+{
+  "name": "doubao-canvas-sign",
+  "version": "1.0.0",
+  "private": true,
+  "description": "豆包画布接口风控签名(X-Bogus)本地生成器",
+  "main": "sign_xbogus.js",
+  "dependencies": {
+    "jsdom": "^24.0.0"
+  }
+}

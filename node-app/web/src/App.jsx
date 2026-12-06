@@ -1,21 +1,31 @@
 import React, { useEffect, useRef, useState } from 'react';
+import VideoTasksView from './VideoTasks.jsx';
+import { StatsRow, SectionHeader, MetricGrid, EmptyHint } from './ui.jsx';
 import {
   Alert,
   App as AntApp,
   Button,
+  Checkbox,
   Collapse,
+  Dropdown,
   Form,
   Input,
   InputNumber,
   Layout,
+  List,
   Menu,
   Modal,
+  Pagination,
   Popconfirm,
+  Progress,
   Segmented,
+  Select,
   Space,
+  Steps,
   Switch,
   Table,
   Tag,
+  Tooltip,
   Typography,
 } from 'antd';
 import {
@@ -28,26 +38,36 @@ import {
   LinkOutlined,
   LoginOutlined,
   MobileOutlined,
+  ApiOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
+  PauseCircleFilled,
+  CloseCircleFilled,
+  QrcodeOutlined,
   ReloadOutlined,
   SafetyCertificateOutlined,
+  SearchOutlined,
+  SettingOutlined,
   SyncOutlined,
   TeamOutlined,
   ThunderboltOutlined,
+  DatabaseOutlined,
+  DownOutlined,
+  ImportOutlined,
   UserOutlined,
+  VideoCameraOutlined,
 } from '@ant-design/icons';
 
 const { Title, Text, Paragraph } = Typography;
 const { Sider, Content } = Layout;
 
-async function callApi(path, payload) {
+async function callApi(path, payload, method = 'POST') {
   let res;
   try {
     res = await fetch(path, {
-      method: 'POST',
+      method,
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload || {}),
+      body: method === 'GET' ? undefined : JSON.stringify(payload || {}),
     });
   } catch {
     const err = new Error('无法连接本地服务，请确认后端已启动');
@@ -87,49 +107,173 @@ function stamp() {
   return d.toTimeString().slice(0, 8);
 }
 
-/** 统一页头：状态胶囊 + 标题 + 副标题，三个视图共用同一层级与对齐。 */
-function PageHeader({ status, tone = 'idle', title, subtitle }) {
+/** 登录方式展示名脱敏：界面不展示第三方平台字样，只保留豆包侧语义。 */
+const METHOD_TEXT = {
+  doubao_sms: '验证码登录',
+  doubao_qr: '扫码登录',
+  feishu_auto_doubao: '授权登录',
+  feishu_qr: '授权登录',
+  feishu_sms: '验证码登录',
+  feishu_register: '注册导入',
+  unknown: '历史数据',
+};
+function methodText(method) {
+  return METHOD_TEXT[method] || '历史数据';
+}
+
+/** 顶部纯色导航栏：视图标题映射 */
+const VIEW_TITLE = {
+  login: '登录会话',
+  'video-tasks': '视频任务',
+  accounts: '账号列表',
+  proxy: '代理设置',
+  settings: '系统设置',
+};
+
+/* ---------------- 批量接码：阶段定义与子组件 ---------------- */
+
+const BATCH_STAGES = [
+  ['send_code', '发码'],
+  ['recv_code', '接码'],
+  ['verify', '校验'],
+  ['select', '选号'],
+  ['register', '注册补齐'],
+  ['feishu_saved', '飞书入库'],
+  ['qr', '二维码'],
+  ['scan', '自动扫码'],
+  ['db_save', '豆包入库'],
+];
+
+const BATCH_PLACEHOLDER = `接码链接与号码逐行粘贴，支持混排，例如：
+
+http://sms.szfangmm.com:3000/F3gbB3yvUMVyJ32TEYcmJi
+COM17 13291271597
+COM12 13770814746
+
+· 一条链接可对应多个号码；多行链接时按行序与号码一一配对
+· 每个号码自动完成：发码 → 接码 → 飞书登录 → 飞书 CK 入库 → 自动扫码 → 豆包 CK 入库`;
+
+/** 环形进度：antd Progress 圆环，居中百分比 + 副标题。 */
+function ProgressRing({ percent, size = 92, stroke = 9, tone }) {
+  const clamped = Math.max(0, Math.min(100, Math.round(percent || 0)));
   return (
-    <header className="masthead">
-      {status ? (
-        <div className={`status-pill status-${tone}`} role="status">
-          <span className="status-dot" />
-          {status}
-        </div>
-      ) : null}
-      <Title level={1} className="title">{title}</Title>
-      <Paragraph className="subtitle">{subtitle}</Paragraph>
-    </header>
+    <Progress
+      type="circle"
+      className="batch-ring"
+      percent={clamped}
+      size={size}
+      strokeWidth={stroke}
+      strokeColor={tone || undefined}
+      format={(p) => (
+        <span className="batch-ring-format">
+          <b className="mono">{p}%</b>
+          <i>导入进度</i>
+        </span>
+      )}
+    />
   );
 }
 
-/** 统一统计芯片：数据驱动，自动适配任意数量（替代各页手写的 stats-row）。 */
-function StatsRow({ items }) {
-  return (
-    <div className="stats-row">
-      {items.map((item, i) => (
-        <div className="stat-chip" style={{ '--stagger': `${i * 40}ms` }} key={item.label}>
-          <span className={`stat-num${item.warn ? ' warn' : ''}`}>{item.value}</span>
-          <span className="stat-label">{item.label}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
+/** 单任务行（桌面版 MainForm 明细风格）：COM/号码 + 阶段流水 + 时间与产出 + 日志。 */
+function TaskCard({ task, selected, onSelect, onDelete }) {
+  const stageIndex = BATCH_STAGES.findIndex(([key]) => key === task.stage);
+  const statusMeta = {
+    pending: { icon: <ClockCircleOutlined />, cls: 'pending', text: '排队中' },
+    running: { icon: <SyncOutlined spin />, cls: 'running', text: '执行中' },
+    retrying: { icon: <SyncOutlined spin />, cls: 'pending', text: '等待重试' },
+    success: { icon: <CheckCircleFilled />, cls: 'success', text: '成功' },
+    failed: { icon: <CloseCircleFilled />, cls: 'failed', text: '失败' },
+    stopped: { icon: <PauseCircleFilled />, cls: 'stopped', text: '已停止' },
+  }[task.status] || { icon: <ClockCircleOutlined />, cls: 'pending', text: task.status };
+  const deletable = !['running', 'pending', 'queued', 'retrying'].includes(task.status);
 
-/** 统一区块头：徽标（+可选头像）+ 标题 + 说明 + 右侧操作，收敛 card-head / result-head 两套结构。 */
-function SectionHeader({ icon, badge, tone, avatar, title, desc, action }) {
+  const fmtTime = (ts) => (ts ? new Date(ts).toTimeString().slice(0, 8) : '—');
+  const fmtElapsed = (ms) => {
+    if (!ms) return '—';
+    const s = Math.round(ms / 1000);
+    return s >= 60 ? `${Math.floor(s / 60)}m${s % 60}s` : `${s}s`;
+  };
+  const stageTime = (key) => {
+    const ts = task.stageTimes?.[key];
+    return ts ? new Date(ts).toTimeString().slice(0, 8) : '';
+  };
+
   return (
-    <div className="section-head">
-      {icon ? (
-        <span className={badge ? `section-badge ${tone || ''}` : 'section-icon'}>{icon}</span>
-      ) : null}
-      {avatar}
-      <div className="section-title">
-        <h2>{title}</h2>
-        {desc ? <p>{desc}</p> : null}
+    <div className={`batch-task is-${task.status} view-enter`} key={task.id}>
+      <div className="batch-task-head">
+        {onDelete ? (
+          <Checkbox
+            className="batch-task-check"
+            checked={selected}
+            disabled={!deletable}
+            onChange={(e) => onSelect?.(task.id, e.target.checked)}
+          />
+        ) : null}
+        <span className={`batch-task-icon ${statusMeta.cls}`}>{statusMeta.icon}</span>
+        <div className="batch-task-id">
+          <span className="batch-task-com mono">{task.com || '——'}</span>
+          <span className="batch-task-phone mono">{task.phone}</span>
+          {task.retries ? <Tag className="batch-retry-tag">重试 {task.retries}/3</Tag> : null}
+        </div>
+        <div className="batch-task-msg" title={task.message}>{task.message || statusMeta.text}</div>
+        <div className="batch-task-timing mono">
+          <span title={`创建 ${fmtTime(task.createdAt)}`}>开始 {fmtTime(task.startedAt)}</span>
+          <span>用时 {fmtElapsed(task.elapsed)}</span>
+          {onDelete && deletable ? (
+            <Popconfirm title="删除该任务记录？" okText="删除" cancelText="取消" onConfirm={() => onDelete(task.id)}>
+              <Button className="batch-task-del" type="text" size="small" icon={<DeleteOutlined />} />
+            </Popconfirm>
+          ) : null}
+        </div>
       </div>
-      {action}
+      <Steps
+        className="batch-steps"
+        size="small"
+        current={stageIndex < 0 ? 0 : stageIndex}
+        status={task.status === 'success' ? 'finish' : task.status === 'failed' ? 'error' : 'process'}
+        items={BATCH_STAGES.map(([key, label]) => ({
+          title: (
+            <Tooltip title={stageTime(key) ? `${label} @ ${stageTime(key)}` : `${label}（未到）`}>
+              <span className="batch-step-label">{label}</span>
+            </Tooltip>
+          ),
+          description: stageTime(key) || undefined,
+        }))}
+      />
+      <div className="batch-bars">
+        <div className="batch-bar-row">
+          <span className="batch-bar-label">飞书 {task.feishuSaved || 0}/{task.feishuTarget || 29}{task.feishuName ? ` · ${task.feishuName}` : ''}</span>
+          <Progress
+            size={['100%', 5]}
+            showInfo={false}
+            strokeColor="#7177ea"
+            percent={Math.min(100, Math.round(((task.feishuSaved || 0) / (task.feishuTarget || 29)) * 100)) || 0}
+          />
+        </div>
+        <div className="batch-bar-row">
+          <span className="batch-bar-label">豆包 {task.doubaoSaved || 0}/{task.doubaoTarget || task.feishuTarget || 29}{task.doubaoName ? ` · ${task.doubaoName}` : ''}</span>
+          <Progress
+            size={['100%', 5]}
+            showInfo={false}
+            strokeColor="#555dce"
+            percent={Math.min(100, Math.round(((task.doubaoSaved || 0) / (task.doubaoTarget || task.feishuTarget || 29)) * 100)) || 0}
+          />
+        </div>
+      </div>
+      <div className="batch-task-outputs">
+        <span>CK：{task.cookieFile ? `${task.cookieFile} · ${task.cookieCount} 条` : '—'}</span>
+        {task.smsUrl ? <span className="mono batch-task-sms" title={task.smsUrl}>接码 {task.smsUrl.replace(/^https?:\/\//, '').slice(0, 34)}</span> : null}
+      </div>
+      {task.logs?.length ? (
+        <details className="batch-task-log">
+          <summary>执行日志（{task.logs.length}）</summary>
+          <div className="batch-log-body">
+            {task.logs.slice(-14).map((line, idx) => (
+              <div className="log-line" key={`${idx}-${line}`}>{line}</div>
+            ))}
+          </div>
+        </details>
+      ) : null}
     </div>
   );
 }
@@ -148,8 +292,38 @@ export default function App() {
   const [copyOpen, setCopyOpen] = useState(false);
   const [session, setSession] = useState(null);
   const [accountList, setAccountList] = useState([]);
+  // ---- IP 代理设置（易代理等） ----
+  const [proxyForm] = Form.useForm();
+  const [proxyConfig, setProxyConfig] = useState(null);
+  const [proxyBusy, setProxyBusy] = useState('');
+  const [proxyTest, setProxyTest] = useState(null);
+  // ---- 系统设置（视频管线参数） ----
+  const [sysForm] = Form.useForm();
+  const [sysBusy, setSysBusy] = useState('');
+  const [sysDefaults, setSysDefaults] = useState(null);
+  const [feishuAccounts, setFeishuAccounts] = useState([]);
+  const [bindings, setBindings] = useState([]);
+  // 服务端 SQL 统计（全量计数）：列表可能被 LIMIT 截断、内存 store 也可能落后于 DB，
+  // 顶部数字一律以这里为准，避免「列表长度当成总数」导致的口径不一致。
+  const [acctStats, setAcctStats] = useState(null);
+  // 统一台账：飞书号与豆包号在同一张表里，不再按平台切 tab
+  const [bindBusy, setBindBusy] = useState('');
   const [kaBusy, setKaBusy] = useState('');
-  const [view, setView] = useState('login');
+  const [wmBusy, setWmBusy] = useState(''); // 去水印设置：'' | 账号id | 'all' | 'check'
+  const [ckScanBusy, setCkScanBusy] = useState(''); // CK 代扫：'' | 账号id
+  const [fbBatch, setFbBatch] = useState(null); // 飞书批量授权豆包进度
+  const fbTimerRef = useRef(null);
+  const [view, setView] = useState(() => {
+    // 支持 #video-tasks 之类的深链，刷新后停留在当前视图
+    const hash = window.location.hash.replace('#', '');
+    // 旧书签 #records 已并入账号台账，直接落到 accounts
+    if (hash === 'records') return 'accounts';
+    return ['login', 'batch', 'video-tasks', 'accounts', 'proxy', 'settings'].includes(hash) ? hash : 'login';
+  });
+
+  useEffect(() => {
+    window.history.replaceState(null, '', `#${view}`);
+  }, [view]);
   const [loginMode, setLoginMode] = useState('sms');
   const [autoQr, setAutoQr] = useState(false); // 飞书登录成功后自动授权豆包的展示面板
   const [qr, setQr] = useState(null); // { image, expireAt, status, message, user }
@@ -157,7 +331,43 @@ export default function App() {
   const [feishuSessionId, setFeishuSessionId] = useState('');
   const [accountSource, setAccountSource] = useState('doubao');
   const [feishuSmsForm] = Form.useForm();
+  const [feishuAutoCode, setFeishuAutoCode] = useState(false); // 飞书自动接码开关
+  const [feishuSentAt, setFeishuSentAt] = useState(0); // 飞书发码时间戳
+  const [feishuWebForm] = Form.useForm(); // 飞书网页注册（ug_register）
+  const [feishuWebSessionId, setFeishuWebSessionId] = useState('');
+  const [feishuWebResult, setFeishuWebResult] = useState(null); // { userId, session, cookies }
+  const [feishuWebAutoCode, setFeishuWebAutoCode] = useState(true); // Web 注册默认自动接码
+  const [feishuWebSentAt, setFeishuWebSentAt] = useState(0);
+  const [doubaoAutoCode, setDoubaoAutoCode] = useState(false); // 豆包自动接码开关
+  const [doubaoSentAt, setDoubaoSentAt] = useState(0); // 豆包发码时间戳
   const [collapsed, setCollapsed] = useState(false);
+  // ---- 批量接码 ----
+  const [batchRaw, setBatchRaw] = useState('');
+  const [batchStatus, setBatchStatus] = useState(null); // { running, total, done, failed, pending, tasks, concurrency }
+  const [batchBusy, setBatchBusy] = useState(false);
+  // 清单实时摘要：手机号 / 接码链接 / 目标飞书号（每号 29）
+  const batchSummary = (() => {
+    const lines = batchRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const links = lines.filter((l) => /^https?:\/\//i.test(l)).length;
+    const phones = new Set(lines.flatMap((l) => l.match(/1[3-9]\d{9}/g) || [])).size;
+    return { phones, links, target: phones * 29 };
+  })();
+  // ---- MainForm 同款：登录注册 + 账号管理/保活 ----
+  const [mfPhone, setMfPhone] = useState('');
+  const [mfCode, setMfCode] = useState('');
+  const [mfStatus, setMfStatus] = useState('就绪');
+  const [mfBusy, setMfBusy] = useState('');
+  const [mfCountdown, setMfCountdown] = useState(0);
+  const [mfSessionId, setMfSessionId] = useState('');
+  const [overview, setOverview] = useState(null); // { counters, doubao, feishu }
+  const [kaAllBusy, setKaAllBusy] = useState(false);
+  const importInputRef = useRef(null);
+  const [dirImp, setDirImp] = useState(null); // 目录批量 CK 导入进度
+  const [dirImpBusy, setDirImpBusy] = useState(false);
+  const dirImpNotifiedRef = useRef(''); // 已提示过的导入批次，防止轮询反复弹完成提示
+  const dirImpStartedHereRef = useRef(false); // 仅对当前页面启动的导入弹完成提示（刷新后不回放历史结果）
+  const [dirImpDir, setDirImpDir] = useState(''); // 自定义目录（留空用默认 runtime/cookies）
+  const [ckImportOpen, setCkImportOpen] = useState(false); // 低频工具：CK 导入弹窗
   const copyAreaRef = useRef(null);
   const logRef = useRef(null);
   const resultRef = useRef(null);
@@ -178,9 +388,20 @@ export default function App() {
     }
   }, [result]);
 
+  // 后端偶尔会把接口原始响应塞进日志（含 session_key / access_token 等），
+  // 前端统一做长度截断与敏感值打码，避免运行日志泄露凭据、刷屏。
+  const sanitizeLogText = (raw) => {
+    let s = String(raw ?? '');
+    s = s.replace(/"(session_key|access_token|token|cookie|password|secret|phone|mobile|email|passport|user_id|sec_uid)"\s*:\s*"[^"]*"/gi,
+      (_, k) => `"${k}":"***"`);
+    if (s.length > 260) s = `${s.slice(0, 260)}…（已截断）`;
+    return s;
+  };
+
   const pushLogs = (lines) => {
     if (!Array.isArray(lines) || !lines.length) return;
-    setLogs((prev) => [...prev, ...lines.map((text) => ({ text, time: stamp(), level: levelOf(text) }))]);
+    const cleaned = lines.map(sanitizeLogText);
+    setLogs((prev) => [...prev, ...cleaned.map((text) => ({ text, time: stamp(), level: levelOf(text) }))]);
   };
 
   const loadSession = async () => {
@@ -196,6 +417,7 @@ export default function App() {
   useEffect(() => {
     loadSession();
     loadAccounts();
+    loadAccountMeta();
   }, []);
 
   // 账号列表页 15 秒轮询：自动保活由服务端错峰执行，这里反映其最新状态
@@ -208,6 +430,92 @@ export default function App() {
     return () => clearInterval(timer);
   }, [view]);
 
+  useEffect(() => {
+    if (view === 'proxy') loadProxy();
+    if (view === 'settings') loadVideoSettings();
+  }, [view]);
+
+  // ---------------- IP 代理设置 ----------------
+
+  const loadProxy = async () => {
+    try {
+      const res = await fetch('/api/proxy-settings');
+      const data = await res.json();
+      if (data.ok) {
+        setProxyConfig(data.config);
+        proxyForm.setFieldsValue({
+          enabled: Boolean(data.config.enabled),
+          mode: data.config.mode || 'fixed',
+          fixedProxy: data.config.fixedProxy || '',
+          apiUrl: data.config.apiUrl || '',
+          refreshSec: data.config.refreshSec || 60,
+          extractCount: data.config.extractCount || 8,
+        });
+      }
+    } catch {
+      /* 服务未启动时静默 */
+    }
+  };
+
+  const saveProxy = async (values) => {
+    setProxyBusy('save');
+    try {
+      const data = await callApi('/api/proxy-settings', values);
+      if (!data.ok) throw new Error(data.error || '保存失败');
+      setProxyConfig(data.config);
+      message.success('代理设置已保存');
+    } catch (err) {
+      message.error(err.message || '保存失败');
+    } finally {
+      setProxyBusy('');
+    }
+  };
+
+  const testProxy = async () => {
+    setProxyBusy('test');
+    setProxyTest(null);
+    try {
+      const data = await callApi('/api/proxy-test', {});
+      setProxyTest(data);
+      if (data.ok && data.exitIp) {
+        message.success(`代理可用，出口 IP：${data.exitIp}（${data.latencyMs}ms）`);
+      } else {
+        message.warning(data.error || '代理不可用');
+      }
+    } catch (err) {
+      setProxyTest({ ok: false, error: err.message || '测试失败' });
+    } finally {
+      setProxyBusy('');
+    }
+  };
+
+  // ---------------- 系统设置（视频管线参数） ----------------
+
+  const loadVideoSettings = async () => {
+    try {
+      const res = await fetch('/api/video-settings');
+      const data = await res.json();
+      if (!data.ok) return;
+      setSysDefaults(data.defaults || null);
+      sysForm.setFieldsValue(data.settings || {});
+    } catch {
+      /* 服务未启动时静默 */
+    }
+  };
+
+  const saveVideoSettings = async (values) => {
+    setSysBusy('save');
+    try {
+      const data = await callApi('/api/video-settings', values);
+      sysForm.setFieldsValue(data.settings || {});
+      message.success('系统设置已保存，下一次调度立即生效');
+    } catch (err) {
+      message.error(err.message || '保存失败');
+    } finally {
+      setSysBusy('');
+    }
+  };
+
   const loadAccounts = async () => {
     try {
       const res = await fetch('/api/accounts');
@@ -215,6 +523,51 @@ export default function App() {
       if (data.ok) setAccountList(data.accounts || []);
     } catch {
       /* 服务未启动时静默 */
+    }
+  };
+
+  // 飞书号清单 + 飞书→豆包绑定关系
+  // 服务刚启动时飞书号库还在从远程 PG 拉（2000+ 行），接口会先返回空数组 + 真实总数；
+  // 这里遇到「有总数但列表空」就短暂重试，避免页面把「加载中」显示成「没有飞书号」。
+  const loadAccountMeta = async (attempt = 0) => {
+    try {
+      const [fa, bi] = await Promise.all([
+        fetch('/api/feishu/accounts'),
+        fetch('/api/accounts/bindings'),
+      ]);
+      const [faData, biData] = await Promise.all([fa.json(), bi.json()]);
+      if (faData.ok) {
+        const list = faData.accounts || [];
+        setFeishuAccounts(list);
+        if (faData.stats) setAcctStats(faData.stats);
+        if (!list.length && (faData.total || 0) > 0 && attempt < 8) {
+          setTimeout(() => loadAccountMeta(attempt + 1), 2500);
+        }
+      }
+      if (biData.ok) setBindings(biData.bindings || []);
+    } catch {
+      /* 服务未启动时静默 */
+    }
+  };
+
+  // 未绑定飞书号：一键完成豆包授权并自动建立绑定
+  const bindDoubao = async (f) => {
+    setBindBusy(f.userId);
+    try {
+      const data = await callApi('/api/qr/auto-scan', {
+        sessionKey: f.suiteSessionKey,
+        phone: '',
+        skipLimit: true,
+        profileKey: String(f.userId || ''),
+        cookieFile: `doubao_bind_${String(f.userId || '').slice(-8)}.json`,
+      });
+      if (!data.ok) throw new Error(data.error || '飞书授权豆包失败');
+      message.success(`已绑定豆包：${data.user?.name || data.user?.userId}`);
+      await Promise.all([loadAccounts(), loadAccountMeta()]);
+    } catch (err) {
+      message.error(err.message || '一键登录豆包失败');
+    } finally {
+      setBindBusy('');
     }
   };
 
@@ -230,8 +583,347 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (view === 'records') loadRecords();
+    // 账号台账要展示登录方式/最近登录，进账号页时一并拉登录流水
+    if (view === 'accounts' || view === 'records') loadRecords();
   }, [view]);
+
+  // ---- 批量接码：全局轮询（批量页 / 批量进行中 1.5s，其余 6s） ----
+  useEffect(() => {
+    let stopped = false;
+    const tick = async () => {
+      try {
+        const res = await fetch('/api/batch/status');
+        const data = await res.json();
+        if (!stopped && data.ok) setBatchStatus(data);
+      } catch {
+        /* 服务未启动时静默 */
+      }
+    };
+    tick();
+    const timer = setInterval(tick, view === 'batch' || batchStatus?.running ? 1500 : 6000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [view, batchStatus?.running]);
+
+  // ---- 目录批量 CK 导入：进行中 1.5s 轮询进度 ----
+  useEffect(() => {
+    let stopped = false;
+    const tick = async () => {
+      try {
+        const res = await fetch('/api/db/import-dir/progress');
+        const data = await res.json();
+        if (stopped) return;
+        setDirImp(data);
+        if (data && !data.running) {
+          setDirImpBusy(false);
+          const batchKey = `${data.startedAt || 0}:${data.finishedAt || 0}`;
+          if (
+            data.finishedAt &&
+            data.startedAt &&
+            data.finishedAt >= data.startedAt &&
+            dirImpNotifiedRef.current !== batchKey &&
+            dirImpStartedHereRef.current
+          ) {
+            dirImpNotifiedRef.current = batchKey;
+            dirImpStartedHereRef.current = false;
+            message.success(
+              `CK 导入完成：新增 ${data.valid || 0}，合并 ${data.dup || 0}，失效 ${data.invalid || 0}，跳过 ${data.noSession || 0}`,
+            );
+            loadOverview();
+          }
+        }
+      } catch {
+        /* 服务未启动时静默 */
+      }
+    };
+    tick();
+    // 空闲时只做一次状态同步；运行中才快速轮询，避免历史完成记录被反复弹提示。
+    const timer = dirImpBusy ? setInterval(tick, 1500) : null;
+    return () => {
+      stopped = true;
+      if (timer) clearInterval(timer);
+    };
+  }, [dirImpBusy]);
+
+  const batchStart = async () => {
+    setBatchBusy(true);
+    try {
+      const data = await callApi('/api/batch/start', { raw: batchRaw });
+      message.success(`批量导入已启动：${data.started} 个任务`);
+    } catch (err) {
+      message.error(err.message);
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const batchStop = async () => {
+    try {
+      await callApi('/api/batch/stop', {});
+      message.info('已停止批量导入');
+    } catch (err) {
+      message.error(err.message);
+    }
+  };
+
+  /** 运行中/空闲时动态调整并发路数（1~30）。 */
+  const batchSetConcurrency = async (value) => {
+    try {
+      const data = await callApi('/api/batch/concurrency', { value });
+      message.success(`并发已设为 ${data.concurrency} 路`);
+    } catch (err) {
+      message.error(err.message);
+    }
+  };
+
+  // ---- 批量流程开关：是否注册豆包 / 先豆包后飞书 / 是否注册飞书 ----
+  const [flowSettings, setFlowSettings] = useState({ doubaoFirst: false, registerDoubao: false, registerFeishu: true });
+  useEffect(() => {
+    callApi('/api/batch/flow-settings', null, 'GET')
+      .then((d) => setFlowSettings({ doubaoFirst: !!d.doubaoFirst, registerDoubao: !!d.registerDoubao, registerFeishu: !!d.registerFeishu }))
+      .catch(() => {});
+  }, []);
+  const updateFlowSetting = async (key, value) => {
+    const next = { ...flowSettings, [key]: value };
+    // 前端即时联动约束（后端兜底同样处理）：先豆包需开启豆包注册；不允许同时全关
+    if (key === 'doubaoFirst' && value) next.registerDoubao = true;
+    if (!next.registerDoubao && !next.registerFeishu) next.registerFeishu = true;
+    setFlowSettings(next);
+    try {
+      const data = await callApi('/api/batch/flow-settings', next);
+      setFlowSettings({ doubaoFirst: !!data.doubaoFirst, registerDoubao: !!data.registerDoubao, registerFeishu: !!data.registerFeishu });
+      message.success('流程开关已保存');
+    } catch (err) {
+      message.error(err.message);
+    }
+  };
+
+  /** 一键清空任务列表（已完成/失败/停止的任务）。 */
+  const batchClearTasks = async () => {
+    try {
+      await callApi('/api/batch/clear', {});
+      message.success('任务列表已清空');
+    } catch (err) {
+      message.error(err.message);
+    }
+  };
+
+  // ---- 任务勾选与批量删除 ----
+  const [selectedTaskIds, setSelectedTaskIds] = useState([]);
+  const toggleTaskSelect = (id, checked) => {
+    setSelectedTaskIds((prev) => (checked ? [...new Set([...prev, id])] : prev.filter((n) => n !== id)));
+  };
+  // 轮询刷新后剔除已不存在的 id，避免"幽灵勾选"
+  useEffect(() => {
+    const alive = new Set((batchStatus?.tasks || []).map((t) => t.id));
+    setSelectedTaskIds((prev) => prev.filter((id) => alive.has(id)));
+  }, [batchStatus?.tasks]);
+  /** 删除任务（单个 id 或 id 数组）。 */
+  const batchDeleteTasks = async (ids) => {
+    try {
+      const list = Array.isArray(ids) ? ids : [ids];
+      const res = await callApi('/api/batch/delete', { ids: list });
+      setSelectedTaskIds((prev) => prev.filter((id) => !list.includes(id)));
+      message.success(res?.removed ? `已删除 ${res.removed} 个任务记录` : '已删除');
+    } catch (err) {
+      message.error(err.message);
+    }
+  };
+
+  // ---- MainForm 同款逻辑 ----
+
+  useEffect(() => {
+    if (!mfCountdown) return undefined;
+    const timer = setTimeout(() => setMfCountdown((n) => n - 1), 1000);
+    return () => clearTimeout(timer);
+  }, [mfCountdown]);
+
+  // 账号总览：批量页 8 秒轮询，其余视图静止
+  useEffect(() => {
+    if (view !== 'batch') return undefined;
+    loadOverview();
+    const timer = setInterval(loadOverview, 8000);
+    return () => clearInterval(timer);
+  }, [view]);
+
+  const loadOverview = async () => {
+    try {
+      const res = await fetch('/api/db/overview');
+      const data = await res.json();
+      if (data.ok) setOverview(data);
+    } catch {
+      /* 服务未启动时静默 */
+    }
+  };
+
+  /** 发送验证码（MainForm「发送验证码」按钮）。 */
+  const mfSendCode = async () => {
+    if (!/^1[3-9]\d{9}$/.test(mfPhone)) { message.error('请输入正确的手机号'); return; }
+    setMfBusy('send'); setMfStatus('请求中...');
+    try {
+      const data = await callApi('/api/feishu/send-code', { phone: mfPhone });
+      setMfSessionId(data.sessionId);
+      setMfCountdown(60);
+      setMfStatus(`验证码已发送至 ${mfPhone}，10 分钟内有效`);
+      pushLogs(data.logs);
+      message.success('验证码已发送');
+    } catch (err) {
+      setMfStatus(`错误: ${err.message}`);
+      if (err.logs) pushLogs(err.logs);
+      pushLogs([`[失败] ${err.message}`]);
+    } finally { setMfBusy(''); }
+  };
+
+  /** 一键登录并授权豆包：发码(可选) → 接码/校验 → 选号 → 自动扫码。 */
+  const mfOneClick = async () => {
+    if (!/^1[3-9]\d{9}$/.test(mfPhone)) { message.error('请输入正确的手机号'); return; }
+    setMfBusy('login'); setMfStatus('请求中...');
+    try {
+      let sid = mfSessionId;
+      if (!sid) {
+        const sent = await callApi('/api/feishu/send-code', { phone: mfPhone });
+        sid = sent.sessionId;
+        setMfSessionId(sid);
+        pushLogs(sent.logs);
+      }
+      setMfStatus(mfCode ? '校验验证码...' : '等待验证码短信并自动校验...');
+      const login = await callApi('/api/feishu/login', {
+        sessionId: sid, code: mfCode || undefined, auto: !mfCode, timeoutMs: 100000,
+      });
+      pushLogs(login.logs);
+      setMfStatus('选择飞书账号...');
+      const sel = await callApi('/api/feishu/select', { sessionId: sid, index: 0 });
+      pushLogs(sel.logs);
+      setMfSessionId('');
+      setMfStatus('飞书登录完成，自动扫码授权豆包...');
+      const scan = await callApi('/api/qr/auto-scan', {
+        cookieFile: `doubao_main_${mfPhone}.json`,
+        phone: mfPhone,
+        skipLimit: true,
+        profileKey: sel.account?.userId || '',
+        sessionKey: sel.sessionKey,
+      });
+      pushLogs(scan.logs || []);
+      if (scan.ok) {
+        setMfStatus(`完成：${scan.user?.name || scan.user?.userId}（Cookie ${scan.cookieCount} 条，${scan.cookieFileName}）`);
+        message.success('一键登录并授权豆包完成');
+        loadOverview();
+      } else {
+        setMfStatus(`错误: ${scan.message || '授权失败'}`);
+        message.error(scan.message || '授权失败');
+      }
+    } catch (err) {
+      setMfStatus(`错误: ${err.message}`);
+      if (err.logs) pushLogs(err.logs);
+      pushLogs([`[失败] ${err.message}`]);
+      message.error(err.message);
+    } finally { setMfBusy(''); }
+  };
+
+  /** 重置设备身份（MainForm「重置设备身份」按钮）。 */
+  const mfResetDevice = async () => {
+    setMfBusy('reset'); setMfStatus('请求中...');
+    try {
+      const data = await callApi('/api/feishu-web/device/reset', {});
+      pushLogs(data.logs || [`[成功] 已重置设备身份`]);
+      setMfStatus('已重置设备身份，后续注册将生成新设备画像');
+      message.success('设备身份已重置');
+    } catch (err) {
+      setMfStatus(`错误: ${err.message}`);
+      pushLogs([`[失败] ${err.message}`]);
+    } finally { setMfBusy(''); }
+  };
+
+  /** 批量保活（MainForm「批量保活」按钮）：逐账号串行，汇总 [OK]/[失效]。 */
+  const kaAll = async () => {
+    setKaAllBusy(true); setMfStatus('批量保活中...');
+    try {
+      const res = await fetch('/api/accounts/keepalive-all', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+      });
+      const data = await res.json();
+      if (data.ok) {
+        data.results.forEach((r) => {
+          pushLogs(r.logs);
+          pushLogs([r.ok ? `[成功] ${r.name || r.id} ${r.statusText}` : `[失败] ${r.name || r.id} ${r.statusText} ${r.message || ''}`]);
+        });
+        pushLogs([`[信息] 批量保活完成：成功 ${data.summary.success}，失败 ${data.summary.failed}`]);
+        message.success(`批量保活完成：成功 ${data.summary.success}，失败 ${data.summary.failed}`);
+        loadOverview(); loadAccounts(); refreshLedger();
+        setMfStatus(`批量保活完成：成功 ${data.summary.success}，失败 ${data.summary.failed}`);
+      }
+    } catch (err) {
+      pushLogs([`[失败] ${err.message}`]);
+      message.error(err.message);
+    } finally { setKaAllBusy(false); }
+  };
+
+  /** 导入账号（MainForm「导入账号」）：选择 txt/json 文件，Cookie 串/逐行/JSON 均可。 */
+  const onImportFiles = async (event) => {
+    const files = [...(event.target.files || [])];
+    event.target.value = '';
+    for (const file of files) {
+      try {
+        const text = await file.text();
+        const res = await fetch('/api/db/import', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ text, name: file.name.replace(/\.(txt|json)$/i, '') }),
+        });
+        const data = await res.json();
+        if (data.ok) {
+          pushLogs(data.logs);
+          message.success(`${file.name}：新增 ${data.imported}，合并 ${data.merged}，跳过 ${data.skipped}`);
+        } else message.error(`${file.name} 导入失败`);
+      } catch (err) {
+        message.error(err.message);
+        pushLogs([`[失败] 导入 ${file.name}：${err.message}`]);
+      }
+    }
+    loadOverview();
+  };
+
+  /** 目录批量 CK 导入：扫描目录 → 逐条验活 → 有效入库；串行、可停止。 */
+  const onDirImportStart = async () => {
+    dirImpStartedHereRef.current = true;
+    setDirImpBusy(true);
+    try {
+      const body = dirImpDir.trim() ? { dir: dirImpDir.trim() } : {};
+      const res = await fetch('/api/db/import-dir/start', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        message.success(`已启动：扫描到 ${data.total} 个 CK 文件，串行验活中`);
+        pushLogs([`[步骤] 目录批量 CK 导入启动：${data.total} 个文件，每号独立 profile 验活`]);
+      } else {
+        setDirImpBusy(false);
+        message.error(data.error || '启动失败');
+      }
+    } catch (err) {
+      setDirImpBusy(false);
+      message.error(err.message);
+      pushLogs([`[失败] 目录导入启动：${err.message}`]);
+    }
+  };
+
+  const onDirImportStop = async () => {
+    try {
+      const res = await fetch('/api/db/import-dir/stop', { method: 'POST' });
+      const data = await res.json();
+      message.info(data.ok ? '已请求停止（当前 CK 验活完成后中止）' : (data.error || '停止失败'));
+    } catch (err) {
+      message.error(err.message);
+    }
+  };
+
+  /** 批量导出（MainForm「批量导出」）：标准单行 Cookie 串 txt。 */
+  const mfExport = () => {
+    window.open('/api/db/export');
+    pushLogs(['[信息] 已触发批量导出（标准单行 Cookie 串）']);
+  };
 
   const onKeepalive = async (id) => {
     setKaBusy(id);
@@ -241,14 +933,136 @@ export default function App() {
       if (data.status) {
         setAccountList((prev) => prev.map((a) => (a.id === id ? data.status : a)));
       }
+      refreshLedger();
       message.success('保活完成');
     } catch (err) {
       if (err.logs) pushLogs(err.logs);
       pushLogs([`[失败] ${err.message}`]);
       message.error(err.message);
       loadAccounts();
+      refreshLedger();
     } finally {
       setKaBusy('');
+    }
+  };
+
+  /** 单个账号：CK 代扫（用该账号的网页会话确认新二维码，产出新设备会话并入库）。 */
+  const onScanByCk = async (id) => {
+    setCkScanBusy(id);
+    pushLogs([`[步骤] CK 代扫开始（账号 ${id}）：生成二维码 → CK 确认 → 新会话入库…`]);
+    try {
+      const data = await callApi('/api/qr/scan-by-ck', { id });
+      pushLogs(data.logs);
+      if (data.user?.name) {
+        message.success(`CK 代扫完成：${data.user.name} 新会话已入库`);
+        pushLogs([`[成功] CK 代扫完成：${data.user.name}（新会话 ${data.cookieFileName || ''}）`]);
+      } else {
+        message.success('CK 代扫完成');
+      }
+      loadAccounts();
+      refreshLedger();
+    } catch (err) {
+      if (err.logs) pushLogs(err.logs);
+      pushLogs([`[失败] CK 代扫：${err.message}`]);
+      message.error(`CK 代扫失败：${err.message}`);
+    } finally {
+      setCkScanBusy('');
+    }
+  };
+
+  /** 飞书批量授权豆包：拉进度（running 时由轮询驱动）。 */
+  const loadFbBatch = React.useCallback(async () => {
+    try {
+      const res = await fetch('/api/feishu-batch/status');
+      const data = await res.json();
+      if (data.ok) setFbBatch(data);
+      return data;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const startFbBatch = async () => {
+    try {
+      const data = await callApi('/api/feishu-batch/start', {});
+      setFbBatch(data);
+      message.success('批量授权已启动（串行低并发，可随时停止）');
+      pushLogs(['[步骤] 飞书批量授权豆包已启动']);
+    } catch (err) {
+      message.error(err.message || '启动失败');
+    }
+  };
+
+  const stopFbBatch = async () => {
+    try {
+      await callApi('/api/feishu-batch/stop', {});
+      message.info('已请求停止，当前账号完成后退出');
+    } catch (err) {
+      message.error(err.message || '停止失败');
+    }
+  };
+
+  // 批量授权进行中：2.5s 轮询进度；结束时刷新台账
+  useEffect(() => {
+    loadFbBatch();
+  }, [loadFbBatch]);
+  useEffect(() => {
+    if (fbBatch?.running) {
+      fbTimerRef.current = setInterval(() => {
+        loadFbBatch().then((d) => {
+          if (d && !d.running) {
+            clearInterval(fbTimerRef.current);
+            fbTimerRef.current = null;
+            loadLedger();
+            message.success(
+              `批量授权完成：成功 ${d.success} / 失败 ${d.failed} / 跳过 ${d.skipped}`,
+            );
+          }
+        });
+      }, 2500);
+      return () => clearInterval(fbTimerRef.current);
+    }
+    return undefined;
+  }, [fbBatch?.running, loadFbBatch]);
+
+  /** 单个账号：设置（或检测）去水印 + 合规承诺。 */
+  const onWatermarkApply = async (id, check = false) => {
+    setWmBusy(id);
+    try {
+      const data = await callApi('/api/watermark/apply', { id, check });
+      const ok = data.bizOk;
+      if (check) {
+        if (ok) message.success('检测完成：已设置无水印 + 合规承诺');
+        else message.warning(`检测：未完成（${data.status === 'expired' ? '需重新登录' : data.error || '未设置'}）`);
+      } else {
+        if (ok) message.success('设置完成：无水印 + 合规承诺已开启');
+        else message.error(`设置失败：${data.error || data.status}`);
+      }
+      await loadAccounts();
+      refreshLedger();
+    } catch (err) {
+      message.error(err.message || '操作失败');
+    } finally {
+      setWmBusy('');
+    }
+  };
+
+  /** 批量：对所有豆包账号补设去水印；或仅检测全部状态。 */
+  const onWatermarkBatch = async (mode = 'apply') => {
+    setWmBusy(mode === 'check' ? 'check' : 'all');
+    try {
+      const data = mode === 'check'
+        ? await callApi('/api/watermark/check-all', {})
+        : await callApi('/api/watermark/apply', { all: true });
+      message.success(mode === 'check'
+        ? `检测完成：${data.done}/${data.total} 已设置`
+        : `批量设置完成：成功 ${data.done} / 共 ${data.total}`);
+      await loadAccounts();
+      refreshLedger();
+    } catch (err) {
+      message.error(err.message || '操作失败');
+    } finally {
+      setWmBusy('');
     }
   };
 
@@ -274,7 +1088,12 @@ export default function App() {
   const onKeepaliveAll = async () => {
     setKaBusy('all');
     try {
-      for (const acc of accountList) {
+      const targets = accountList.filter((acc) => acc.keepaliveEligible);
+      if (!targets.length) {
+        message.info('没有豆包验证码登录账号需要保活');
+        return;
+      }
+      for (const acc of targets) {
         try {
           const data = await callApi('/api/accounts/keepalive', { id: acc.id });
           pushLogs(data.logs);
@@ -284,7 +1103,8 @@ export default function App() {
         }
       }
       await loadAccounts();
-      message.success('全部账号保活完成');
+      refreshLedger();
+      message.success(`验证码账号保活完成：${targets.length} 个`);
     } finally {
       setKaBusy('');
     }
@@ -346,8 +1166,9 @@ export default function App() {
       });
       pushLogs(data.logs);
       setSessionId(data.sessionId || '');
+      setDoubaoSentAt(data.sentAt || Date.now());
       setCountdown(Number(data.retryTime) > 0 ? Number(data.retryTime) : 60);
-      message.success('验证码已发送');
+      message.success(doubaoAutoCode ? '验证码已发送，将自动从接码平台获取' : '验证码已发送');
     } catch (err) {
       if (err.logs) pushLogs(err.logs);
       pushLogs([`[失败] ${err.message}`]);
@@ -367,6 +1188,9 @@ export default function App() {
       sendFirst: Boolean(values.sendFirst),
       accountIndex: autoSelect && values.accountIndex !== undefined ? values.accountIndex : null,
       sessionId: sessionId || '',
+      ...(doubaoAutoCode
+        ? { auto: true, since: doubaoSentAt, timeoutMs: 90000 }
+        : {}),
     };
     try {
       const data = await callApi('/api/login', payload);
@@ -382,6 +1206,9 @@ export default function App() {
       loadSession();
       loadAccounts();
       loadRecords();
+      refreshLedger();
+      // 登录成功后服务端会异步补设去水印/合规承诺（几秒），再刷一次才能看到最终状态
+      setTimeout(refreshLedger, 4000);
       message.success('登录成功');
     } catch (err) {
       if (err.logs) pushLogs(err.logs);
@@ -418,6 +1245,8 @@ export default function App() {
         loadSession();
         loadAccounts();
         loadRecords();
+        refreshLedger();
+        setTimeout(refreshLedger, 4000);
         message.success('登录成功');
       }
     } catch (err) {
@@ -472,6 +1301,8 @@ export default function App() {
       loadSession();
       loadAccounts();
       loadRecords();
+      refreshLedger();
+      setTimeout(refreshLedger, 4000);
       message.success(`自动扫码登录成功${data.user?.name ? `（${data.user.name}）` : ''}`);
     } catch (err) {
       if (err.logs) pushLogs(err.logs);
@@ -496,8 +1327,13 @@ export default function App() {
       const data = await callApi('/api/feishu/send-code', { phone });
       pushLogs(data.logs);
       setFeishuSessionId(data.sessionId || '');
+      setFeishuSentAt(data.sentAt || Date.now());
       setCountdown(60);
-      message.success('飞书验证码已发送');
+      message.success(
+        data.autoCodeAvailable && feishuAutoCode
+          ? '飞书验证码已发送，将自动从接码平台获取'
+          : '飞书验证码已发送',
+      );
     } catch (err) {
       if (err.logs) pushLogs(err.logs);
       pushLogs([`[失败] ${err.message}`]);
@@ -513,6 +1349,8 @@ export default function App() {
       const data = await callApi('/api/feishu/login', {
         sessionId: feishuSessionId,
         code: values.code,
+        auto: feishuAutoCode,
+        ...(feishuAutoCode ? { timeoutMs: 90000 } : {}),
       });
       pushLogs(data.logs);
       if (data.status === 'need_select') {
@@ -532,6 +1370,77 @@ export default function App() {
     } catch (err) {
       if (err.logs) pushLogs(err.logs);
       pushLogs([`[失败] ${err.message}`]);
+      message.error(err.message);
+    } finally {
+      setBusy('');
+    }
+  };
+
+  // ---------------- 飞书网页注册（ug_register） ----------------
+
+  const onFeishuWebSendCode = async () => {
+    const phone = feishuWebForm.getFieldValue('phone');
+    if (!/^1\d{10}$/.test(String(phone || '').replace(/\D/g, '').slice(-11))) {
+      message.warning('请先填写正确的 11 位手机号');
+      return;
+    }
+    setBusy('feishu-web-send');
+    try {
+      const data = await callApi('/api/feishu-web/send-code', { phone });
+      pushLogs(data.logs);
+      setFeishuWebSessionId(data.sessionId || '');
+      setFeishuWebSentAt(data.sentAt || Date.now());
+      setCountdown(60);
+      message.success(
+        data.autoCodeAvailable && feishuWebAutoCode
+          ? '验证码已发送，将自动从接码平台获取（等待 3 分钟）'
+          : '验证码已发送',
+      );
+    } catch (err) {
+      if (err.logs) pushLogs(err.logs);
+      pushLogs([`[失败] ${err.message}`]);
+      message.error(err.message);
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const onFeishuWebRegister = async (values) => {
+    setBusy('feishu-web-register');
+    try {
+      const data = await callApi('/api/feishu-web/register', {
+        sessionId: feishuWebSessionId,
+        code: values.code,
+        auto: feishuWebAutoCode,
+        ...(feishuWebAutoCode ? { timeoutMs: 180000 } : {}),
+      });
+      pushLogs(data.logs);
+      setFeishuWebResult({
+        userId: data.userId,
+        session: data.session,
+        cookies: data.cookies,
+        nextStep: data.nextStep,
+      });
+      setFeishuWebSessionId('');
+      setResult(data);
+      loadRecords();
+      message.success(`飞书 Web 注册成功（${data.userId || '—'}）`);
+    } catch (err) {
+      if (err.logs) pushLogs(err.logs);
+      pushLogs([`[失败] ${err.message}`]);
+      message.error(err.message);
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const onResetWebDevice = async () => {
+    setBusy('web-device-reset');
+    try {
+      const data = await callApi('/api/feishu-web/device/reset', {});
+      pushLogs([`[信息] Web 注册设备身份已重置：${data.deviceId}`]);
+      message.success('设备身份已重置');
+    } catch (err) {
       message.error(err.message);
     } finally {
       setBusy('');
@@ -558,6 +1467,8 @@ export default function App() {
           pushLogs([`[成功] 扫码登录成功：${(data.user && data.user.name) || ''}`]);
           loadSession();
           loadAccounts();
+          refreshLedger();
+          setTimeout(refreshLedger, 4000);
           message.success(`登录成功（${(data.user && data.user.name) || ''}）`);
         }
       } catch {
@@ -577,20 +1488,47 @@ export default function App() {
     }
   };
 
-  const recordRows = [];
-  const recordGroups = records?.groups || [];
-  recordGroups.forEach((group) => {
-    group.records.forEach((r, idx) => {
-      recordRows.push({
-        ...r,
-        key: r.id,
-        phoneSpan: idx === 0 ? group.records.length : 0,
-        phoneLabel: group.phone || '未绑定手机号',
-      });
-    });
-  });
-  const doubaoTotal = recordGroups.reduce((n, g) => n + g.doubaoCount, 0);
-  const feishuTotal = recordGroups.reduce((n, g) => n + g.feishuCount, 0);
+  // 相对时间：1 小时内按分钟、24 小时内按小时、30 天内按天，更早退回完整时间
+  const fmtRelTime = (iso) => {
+    if (!iso) return '—';
+    const t = new Date(iso).getTime();
+    if (Number.isNaN(t)) return fmtTime(iso);
+    const diff = Date.now() - t;
+    if (diff < 60_000) return '刚刚';
+    if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+    if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+    if (diff < 30 * 86_400_000) return `${Math.floor(diff / 86_400_000)} 天前`;
+    return fmtTime(iso);
+  };
+
+  // 未来时间：距现在还有多久（额度重置 / 豆包侧受限解除用，fmtRelTime 只适合过去时间）
+  const fmtUntil = (ts) => {
+    const t = typeof ts === 'number' ? ts : new Date(ts).getTime();
+    if (!t || Number.isNaN(t)) return '—';
+    const diff = t - Date.now();
+    if (diff <= 0) return '已到期';
+    if (diff < 3_600_000) return `${Math.max(1, Math.floor(diff / 60_000))} 分钟后`;
+    if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时后`;
+    return `${Math.floor(diff / 86_400_000)} 天后`;
+  };
+
+  // 额度恢复 / 重置时间：Fast 额度按自然日 00:00 重置，零点直接说「0 点」比「X 小时后」更直观
+  const fmtResetAt = (ts, verb = '重置') => {
+    const t = typeof ts === 'number' ? ts : new Date(ts).getTime();
+    if (!t || Number.isNaN(t)) return '—';
+    const d = new Date(t);
+    if (d.getHours() === 0 && d.getMinutes() === 0 && d.getSeconds() === 0) {
+      const now = new Date();
+      const dayDiff = Math.round(
+        (new Date(d.getFullYear(), d.getMonth(), d.getDate())
+          - new Date(now.getFullYear(), now.getMonth(), now.getDate())) / 86400000,
+      );
+      if (dayDiff === 1) return `次日 0 点${verb}`;
+      if (dayDiff === 0) return `今日 0 点${verb}`;
+      return `${d.getMonth() + 1}/${d.getDate()} 0 点${verb}`;
+    }
+    return `${fmtUntil(t)}${verb}`;
+  };
 
   const downloadCookies = () => {
     if (!result) return;
@@ -657,6 +1595,100 @@ export default function App() {
     idle: '就绪',
   }[status];
 
+  // ---- 手机号 → 账号 主从视图 ----
+  const [phoneFilter, setPhoneFilter] = useState(''); // '' = 全部
+  const bindingMap = new Map(bindings.map((b) => [String(b.feishuUserId), b]));
+
+  // ---- 统一台账：飞书号与豆包号合成一张表（后端分页） ----
+  // 行数据由 /api/ledger 在 DB 查询阶段按页返回（当前页数据 + 总数 + 分页信息），
+  // 前端不再一次性拉全量、不再本地切片分页；筛选 / 搜索 / 翻页都作为查询参数下发。
+  const [ledgerSearch, setLedgerSearch] = useState('');
+  const [ledgerData, setLedgerData] = useState({
+    rows: [],
+    total: 0,
+    page: 1,
+    pageSize: 20,
+    totalPages: 1,
+    feishuCount: 0,
+    doubaoCount: 0,
+  });
+  const [ledgerPage, setLedgerPage] = useState(1);
+  const [ledgerPageSize, setLedgerPageSize] = useState(20);
+  const [ledgerPlatform, setLedgerPlatform] = useState(''); // '' = 全部
+  const [ledgerMethod, setLedgerMethod] = useState('doubao_sms'); // 默认只显示豆包手机验证码登录的账号；'' = 全部
+  const [ledgerWatermark, setLedgerWatermark] = useState(''); // '' = 全部
+  const [ledgerHasPhone, setLedgerHasPhone] = useState(''); // '' = 全部 | yes | no
+  const [ledgerSession, setLedgerSession] = useState(''); // '' = 全部 | valid | invalid
+  const [ledgerSource, setLedgerSource] = useState(''); // '' = 全部
+  const [ledgerFoldSamePhone, setLedgerFoldSamePhone] = useState(false);
+  const [ledgerExpandedPhones, setLedgerExpandedPhones] = useState([]);
+  const [ledgerLoading, setLedgerLoading] = useState(false);
+  // 台账刷新触发器：登录 / 保活 / 去水印 / 代扫等任何会改动账号状态的操作，
+  // 结束后 +1 让下方分页 effect 重新查询 —— 否则列表一直停在操作前的旧快照
+  // （用户重新登录成功后仍显示「已失效」就是这么来的）。
+  const [ledgerTick, setLedgerTick] = useState(0);
+  const refreshLedger = () => setLedgerTick((n) => n + 1);
+  const ledgerKw = ledgerSearch.trim().toLowerCase();
+
+  // 同号折叠只作用于当前服务端分页，避免把跨页号码误合并成一条。
+  const ledgerVisibleRows = ledgerFoldSamePhone
+    ? ledgerData.rows.filter((r, i, rows) => {
+        if (!r.phone) return true;
+        return rows.findIndex((x) => x.phone === r.phone) === i
+          || ledgerExpandedPhones.includes(r.phone);
+      })
+    : ledgerData.rows;
+
+  const loadLedger = async (override = {}) => {
+      const params = {
+        page: override.page ?? ledgerPage,
+        pageSize: override.pageSize ?? ledgerPageSize,
+        keyword: ledgerSearch.trim(),
+        platform: 'doubao', // 账号列表只展示豆包账号，不混入其它平台
+        method: override.method ?? ledgerMethod,
+      watermark: override.watermark ?? ledgerWatermark,
+      hasPhone: ledgerHasPhone,
+      session: ledgerSession,
+      source: ledgerSource,
+      phone: phoneFilter,
+    };
+    setLedgerLoading(true);
+    try {
+      const res = await fetch(`/api/ledger?${new URLSearchParams(params)}`);
+      const data = await res.json();
+      if (data.ok) {
+        setLedgerData({
+          rows: data.rows || [],
+          total: data.total || 0,
+          page: data.page || 1,
+          pageSize: data.pageSize || 20,
+          totalPages: data.totalPages || 1,
+          feishuCount: data.feishuCount || 0,
+          doubaoCount: data.doubaoCount || 0,
+        });
+        // 服务端对越界页码做了收敛，回写保持受控分页一致
+        if (data.page && data.page !== ledgerPage) setLedgerPage(data.page);
+      }
+    } catch {
+      /* 服务未启动时静默 */
+    } finally {
+      setLedgerLoading(false);
+    }
+  };
+
+  // 搜索 / 筛选变化回到第 1 页
+  useEffect(() => {
+    setLedgerPage(1);
+  }, [ledgerSearch, ledgerPlatform, ledgerMethod, ledgerWatermark, ledgerHasPhone, ledgerSession, ledgerSource, phoneFilter]);
+
+  // 统一分页查询入口：260ms 防抖，搜索连续输入只发最后一次请求；
+  // 页码 / 页大小 / 筛选变化都会经过这里重新查询
+  useEffect(() => {
+    const t = setTimeout(() => { loadLedger(); }, 260);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ledgerPage, ledgerPageSize, ledgerPlatform, ledgerMethod, ledgerWatermark, ledgerHasPhone, ledgerSession, ledgerSource, phoneFilter, ledgerSearch, ledgerTick]);
+
   return (
     <Layout className="app-layout">
       <div className="blob blob-a" aria-hidden="true" />
@@ -673,8 +1705,12 @@ export default function App() {
         trigger={null}
       >
         <div className="sider-brand">
-          <span className="brand-dot" aria-hidden="true" />
-          {!collapsed && <span className="brand-text">豆包登录台</span>}
+          <span className="app-icon" aria-hidden="true">Q</span>
+          {!collapsed && (
+            <span className="brand-title">
+              <span className="brand-text">Qora 工作台</span>
+            </span>
+          )}
           <Button
             type="text"
             size="small"
@@ -684,72 +1720,117 @@ export default function App() {
             onClick={() => setCollapsed((v) => !v)}
           />
         </div>
+        {collapsed ? (
+          <nav className="rail-nav" aria-label="主导航">
+            <Tooltip title="登录会话" placement="right">
+              <button type="button" className={`rail-item ${view === 'login' ? 'active' : ''}`} onClick={() => setView('login')}>
+                <LoginOutlined />
+              </button>
+            </Tooltip>
+            {/* 批量接码入口已按需求下线（飞书链路），代码保留可随时恢复
+            <Tooltip title="批量接码" placement="right">
+              <button type="button" className={`rail-item ${view === 'batch' ? 'active' : ''}`} onClick={() => setView('batch')}>
+                <ThunderboltOutlined />
+              </button>
+            </Tooltip>
+            */}
+            <span className="rail-divider" aria-hidden="true" />
+            <Tooltip title="视频任务" placement="right">
+              <button type="button" className={`rail-item ${view === 'video-tasks' ? 'active' : ''}`} onClick={() => setView('video-tasks')}>
+                <VideoCameraOutlined />
+              </button>
+            </Tooltip>
+            <Tooltip title="账号列表" placement="right">
+              <button type="button" className={`rail-item ${view === 'accounts' ? 'active' : ''}`} onClick={() => setView('accounts')}>
+                <TeamOutlined />
+              </button>
+            </Tooltip>
+            <Tooltip title="代理设置" placement="right">
+              <button type="button" className={`rail-item ${view === 'proxy' ? 'active' : ''}`} onClick={() => setView('proxy')}>
+                <ApiOutlined />
+              </button>
+            </Tooltip>
+            <Tooltip title="系统设置" placement="right">
+              <button type="button" className={`rail-item ${view === 'settings' ? 'active' : ''}`} onClick={() => setView('settings')}>
+                <SettingOutlined />
+              </button>
+            </Tooltip>
+          </nav>
+        ) : (
         <Menu
           className="sider-menu"
           mode="inline"
-          inlineCollapsed={collapsed}
           selectedKeys={[view]}
           onClick={({ key }) => setView(key)}
           items={[
             {
               type: 'group',
               label: '登录',
-              children: [{ key: 'login', icon: <LoginOutlined />, label: '登录会话' }],
+              children: [
+                { key: 'login', icon: <LoginOutlined />, label: <span className="mi">登录会话</span> },
+                // 批量接码入口已下线（飞书链路），需要时恢复此行：
+                // { key: 'batch', icon: <ThunderboltOutlined />, label: <span className="mi">批量接码</span> },
+              ],
             },
             {
               type: 'group',
               label: '管理',
               children: [
-                {
-                  key: 'records',
-                  icon: <ClockCircleOutlined />,
-                  label: '会话记录',
-                },
-                {
-                  key: 'accounts',
-                  icon: <TeamOutlined />,
-                  label: `账号列表${accountList.length ? ` · ${accountList.length}` : ''}`,
-                },
+                { key: 'video-tasks', icon: <VideoCameraOutlined />, label: <span className="mi">视频任务</span> },
+                { key: 'accounts', icon: <TeamOutlined />, label: <span className="mi">账号列表</span> },
+                { key: 'proxy', icon: <ApiOutlined />, label: <span className="mi">代理设置</span> },
+                { key: 'settings', icon: <SettingOutlined />, label: <span className="mi">系统设置</span> },
               ],
             },
           ]}
         />
+        )}
         <div className="sider-foot">
           <span className="live-dot" aria-hidden="true" />
-          {!collapsed && '自动保活巡检中'}
+          {!collapsed && (
+            <span className="foot-text">
+              自动保活巡检中
+              <span className="foot-ver">v2.0</span>
+            </span>
+          )}
         </div>
       </Sider>
 
       <Content className="app-content">
-        <main className="shell">
+        <header className="top-nav" aria-label="顶部导航">
+          <div className="top-nav-brand">
+            <span className="top-nav-logo" aria-hidden="true">Q</span>
+            <span className="top-nav-title">{VIEW_TITLE[view] || '工作台'}</span>
+          </div>
+          <nav className="top-nav-links" aria-label="快捷入口">
+            <button type="button" className={`top-nav-link${view === 'login' ? ' active' : ''}`} onClick={() => setView('login')}>
+              <LoginOutlined /><span>登录会话</span>
+            </button>
+            <button type="button" className={`top-nav-link${view === 'video-tasks' ? ' active' : ''}`} onClick={() => setView('video-tasks')}>
+              <VideoCameraOutlined /><span>视频任务</span>
+            </button>
+            <button type="button" className={`top-nav-link${view === 'accounts' ? ' active' : ''}`} onClick={() => setView('accounts')}>
+              <TeamOutlined /><span>账号列表</span>
+            </button>
+            <button type="button" className={`top-nav-link${view === 'proxy' ? ' active' : ''}`} onClick={() => setView('proxy')}>
+              <ApiOutlined /><span>代理设置</span>
+            </button>
+            <button type="button" className={`top-nav-link${view === 'settings' ? ' active' : ''}`} onClick={() => setView('settings')}>
+              <SettingOutlined /><span>系统设置</span>
+            </button>
+          </nav>
+        </header>
+        <main className={`shell${view === 'video-tasks' ? ' shell-wide' : ''}`}>
           {view === 'login' ? (
             <div className="view-enter" key="view-login">
-              <PageHeader
-                status={statusText}
-                tone={status}
-                title="豆包登录"
-                subtitle="豆包手机验证码 / 飞书验证码两种登录方式，登录成功自动保存 Cookie 并保留会话记录"
-              />
-
               <div className="grid">
                 <section className="card form-card">
             <SectionHeader
               icon={<MobileOutlined />}
               title="账号信息"
-              desc="接口参数依据抓包还原，签名与编码在前端算法层复现"
             />
 
-            <Segmented
-              block
-              className="login-mode"
-              value={loginMode}
-              onChange={setLoginMode}
-              options={[
-                { label: '豆包手机验证码', value: 'sms', icon: <MobileOutlined /> },
-                { label: '飞书验证码', value: 'feishu-sms', icon: <MobileOutlined /> },
-              ]}
-            />
-
+            {/* 前端只保留豆包手机验证码登录（飞书模式代码保留在后端与下方，未删除） */}
             {autoQr ? (
               <div className="qr-panel">
                 {qr && qr.image ? (
@@ -842,22 +1923,41 @@ export default function App() {
                     />
                   </Form.Item>
                   <Form.Item
-                    label="飞书验证码"
-                    name="code"
-                    rules={[
-                      { required: true, message: '请输入验证码' },
-                      { pattern: /^\d{6}$/, message: '验证码为 6 位数字' },
-                    ]}
+                    label="自动接码"
+                    className="auto-code-switch"
+                    tooltip="开启后无需手动填写验证码，登录时自动从接码平台（四方 SMS）获取该手机号的最新验证码"
                   >
-                    <Input
-                      size="large"
-                      className="soft-input code-input"
-                      placeholder="6 位数字"
-                      maxLength={6}
-                      inputMode="numeric"
-                      autoComplete="one-time-code"
+                    <Switch
+                      checked={feishuAutoCode}
+                      onChange={(v) => {
+                        setFeishuAutoCode(v);
+                        if (!v) feishuSmsForm.setFieldValue('code', '');
+                      }}
+                      disabled={Boolean(busy)}
                     />
+                    <span className="auto-code-label">
+                      {feishuAutoCode ? '自动获取验证码（接码平台）' : '手动输入验证码'}
+                    </span>
                   </Form.Item>
+                  {!feishuAutoCode && (
+                    <Form.Item
+                      label="飞书验证码"
+                      name="code"
+                      rules={[
+                        { required: true, message: '请输入验证码' },
+                        { pattern: /^\d{6}$/, message: '验证码为 6 位数字' },
+                      ]}
+                    >
+                      <Input
+                        size="large"
+                        className="soft-input code-input"
+                        placeholder="6 位数字"
+                        maxLength={6}
+                        inputMode="numeric"
+                        autoComplete="one-time-code"
+                      />
+                    </Form.Item>
+                  )}
                   <div className="actions">
                     <Button
                       type="primary"
@@ -883,6 +1983,130 @@ export default function App() {
                   </div>
                   <p className="footnote">
                     <SafetyCertificateOutlined /> 飞书会话密钥（suite_session_key）保存在本机 feishu_sessions.json
+                  </p>
+                </Form>
+              </div>
+            ) : loginMode === 'feishu-web' ? (
+              <div className="feishu-panel">
+                <Alert
+                  type="info"
+                  showIcon
+                  className="web-register-tip"
+                  message="飞书网页注册链路（ug_register）"
+                  description="与 App 登录链路不同，可尝试 App 链路收不到短信的号码。"
+                />
+                <Form
+                  form={feishuWebForm}
+                  layout="vertical"
+                  requiredMark={false}
+                  onFinish={onFeishuWebRegister}
+                >
+                  <Form.Item
+                    label="手机号"
+                    name="phone"
+                    rules={[
+                      { required: true, message: '请输入手机号' },
+                      { pattern: /^(\+?86)?1\d{10}$/, message: '请输入正确的 11 位手机号' },
+                    ]}
+                  >
+                    <Input
+                      size="large"
+                      className="soft-input"
+                      prefix={<span className="prefix">+86</span>}
+                      placeholder="13800138000"
+                      inputMode="numeric"
+                      maxLength={14}
+                      allowClear
+                      suffix={
+                        <Button
+                          type="link"
+                          size="small"
+                          className="inline-send"
+                          loading={busy === 'feishu-web-send'}
+                          disabled={countdown > 0 || Boolean(busy)}
+                          onClick={onFeishuWebSendCode}
+                        >
+                          {countdown > 0 ? `${countdown}s 后重发` : '获取验证码'}
+                        </Button>
+                      }
+                    />
+                  </Form.Item>
+                  <Form.Item label="自动接码" className="auto-code-switch">
+                    <Switch
+                      checked={feishuWebAutoCode}
+                      onChange={(v) => {
+                        setFeishuWebAutoCode(v);
+                        if (!v) feishuWebForm.setFieldValue('code', '');
+                      }}
+                      disabled={Boolean(busy)}
+                    />
+                    <span className="auto-code-label">
+                      {feishuWebAutoCode ? '自动获取验证码（等待 3 分钟）' : '手动输入验证码'}
+                    </span>
+                  </Form.Item>
+                  {!feishuWebAutoCode && (
+                    <Form.Item
+                      label="飞书验证码"
+                      name="code"
+                      rules={[
+                        { required: true, message: '请输入验证码' },
+                        { pattern: /^\d{6}$/, message: '验证码为 6 位数字' },
+                      ]}
+                    >
+                      <Input
+                        size="large"
+                        className="soft-input code-input"
+                        placeholder="6 位数字"
+                        maxLength={6}
+                        inputMode="numeric"
+                        autoComplete="one-time-code"
+                      />
+                    </Form.Item>
+                  )}
+                  <div className="actions">
+                    <Button
+                      type="primary"
+                      size="large"
+                      htmlType="submit"
+                      loading={busy === 'feishu-web-register'}
+                      icon={<LoginOutlined />}
+                      className="primary-btn"
+                    >
+                      注册并获取飞书会话
+                    </Button>
+                    <Button
+                      size="large"
+                      icon={<ReloadOutlined />}
+                      onClick={() => {
+                        feishuWebForm.resetFields();
+                        setFeishuWebSessionId('');
+                        setFeishuWebResult(null);
+                      }}
+                      disabled={Boolean(busy)}
+                    >
+                      重置
+                    </Button>
+                    <Button size="large" icon={<SyncOutlined />} onClick={onResetWebDevice} disabled={Boolean(busy)}>
+                      重置设备身份
+                    </Button>
+                  </div>
+                  {feishuWebResult ? (
+                    <Alert
+                      type="success"
+                      showIcon
+                      className="web-register-result"
+                      message="飞书注册完成"
+                      description={
+                        <div>
+                          <div>user_id：{feishuWebResult.userId || '—'}</div>
+                          <div>session Cookie：{feishuWebResult.session ? `${feishuWebResult.session.slice(0, 12)}…` : '—'}</div>
+                          <div>next_step：{feishuWebResult.nextStep || '—'}</div>
+                        </div>
+                      }
+                    />
+                  ) : null}
+                  <p className="footnote">
+                    <SafetyCertificateOutlined /> 设备身份保存在 feishu_web_device.txt，重置后将生成新 device_id 与 DPoP 密钥
                   </p>
                 </Form>
               </div>
@@ -921,20 +2145,43 @@ export default function App() {
               </Form.Item>
 
               <Form.Item
+                label="自动接码"
+                className="auto-code-switch"
+                tooltip="开启后无需手动填写验证码，登录时自动从接码平台（四方 SMS）获取该手机号的最新验证码"
+              >
+                <Switch
+                  checked={doubaoAutoCode}
+                  onChange={(v) => {
+                    setDoubaoAutoCode(v);
+                    if (!v) form.setFieldValue('code', '');
+                  }}
+                  disabled={Boolean(busy)}
+                />
+                <span className="auto-code-label">
+                  {doubaoAutoCode ? '自动获取验证码（接码平台）' : '手动输入验证码'}
+                </span>
+              </Form.Item>
+
+              <Form.Item
                 label="短信验证码"
                 name="code"
-                rules={[
-                  { required: true, message: '请输入验证码' },
-                  { pattern: /^\d{6}$/, message: '验证码为 6 位数字' },
-                ]}
+                rules={
+                  doubaoAutoCode
+                    ? []
+                    : [
+                        { required: true, message: '请输入验证码' },
+                        { pattern: /^\d{6}$/, message: '验证码为 6 位数字' },
+                      ]
+                }
               >
                 <Input
                   size="large"
                   className="soft-input code-input"
-                  placeholder="6 位数字"
+                  placeholder={doubaoAutoCode ? '自动接码，无需填写' : '6 位数字'}
                   maxLength={6}
                   inputMode="numeric"
                   autoComplete="one-time-code"
+                  disabled={doubaoAutoCode}
                   suffix={
                     <Button
                       type="link"
@@ -1043,7 +2290,6 @@ export default function App() {
             <SectionHeader
               icon={<ThunderboltOutlined />}
               title="运行日志"
-              desc="实时展示会话初始化、验证码校验与 Cookie 落盘"
               action={
                 <Button type="text" size="small" onClick={() => setLogs([])} disabled={!logs.length}>
                   清空
@@ -1088,32 +2334,14 @@ export default function App() {
                 }
               />
 
-              <div className="result-grid">
-                <div className="metric">
-                  <span className="metric-label">
-                    <UserOutlined /> 用户 ID
-                  </span>
-                  <span className="metric-value">{(result.user && result.user.userId) || result.account?.userId || '—'}</span>
-                </div>
-                <div className="metric">
-                  <span className="metric-label">
-                    <MobileOutlined /> 手机号
-                  </span>
-                  <span className="metric-value">{(result.user && result.user.mobile) || '已绑定'}</span>
-                </div>
-                <div className="metric">
-                  <span className="metric-label">
-                    <KeyOutlined /> sec_uid
-                  </span>
-                  <span className="metric-value mono">{(result.user && result.user.secUid) || '—'}</span>
-                </div>
-                <div className="metric">
-                  <span className="metric-label">
-                    <SafetyCertificateOutlined /> 保存位置
-                  </span>
-                  <span className="metric-value mono small">{result.cookieFile}</span>
-                </div>
-              </div>
+              <MetricGrid
+                items={[
+                  { icon: <UserOutlined />, label: '用户 ID', value: (result.user && result.user.userId) || result.account?.userId || '—' },
+                  { icon: <MobileOutlined />, label: '手机号', value: (result.user && result.user.mobile) || '已绑定' },
+                  { icon: <KeyOutlined />, label: 'sec_uid', value: (result.user && result.user.secUid) || '—', small: true },
+                  { icon: <SafetyCertificateOutlined />, label: '保存位置', value: result.cookieFile, small: true },
+                ]}
+              />
 
               <div className="result-actions">
                 <Button type="primary" icon={<DownloadOutlined />} onClick={downloadCookies}>
@@ -1130,409 +2358,916 @@ export default function App() {
           ) : null}
               </div>
             </div>
-          ) : view === 'records' ? (
-            <div className="view-enter" key="view-records">
-              <PageHeader
-                status="会话归档"
-                title="会话记录"
-                subtitle="所有登录会话保留记录 · 同一手机号最多 1 个豆包账号 + 29 个飞书账号，超出将拒绝登录"
-              />
-
+          ) : view === 'batch' ? (
+            <div className="view-enter" key="view-batch">
               <StatsRow
                 items={[
-                  { value: records?.total ?? 0, label: '会话总数' },
-                  { value: records?.phoneCount ?? 0, label: '绑定手机号' },
-                  { value: doubaoTotal, label: '豆包账号 · 每号限 1' },
-                  { value: feishuTotal, label: '飞书账号 · 每号限 29' },
+                  { value: batchStatus?.total || 0, label: '任务总数' },
+                  { value: batchStatus?.done || 0, label: '成功', tone: 'ok' },
+                  { value: batchStatus?.failed || 0, label: '失败', tone: 'bad' },
+                  { value: batchStatus?.pending || 0, label: '排队' },
+                  {
+                    value: (batchStatus?.tasks || []).filter((t) => t.status === 'running').length,
+                    label: '执行中',
+                    tone: 'ok',
+                  },
+                  { value: batchStatus?.concurrency || 3, label: '并发路数' },
                 ]}
               />
 
-              <section className="card accounts-card span-2">
-                <SectionHeader
-                  icon={<ClockCircleOutlined />}
-                  title="登录会话归档"
-                  desc="按手机号 → 平台 → 账号 → 登录方式归类，重复登录同一账号自动合并更新"
-                  action={
-                    <Button icon={<SyncOutlined />} onClick={loadRecords}>
-                      刷新
+              {/* 批量接码主卡：清单输入 + 全局进度，一屏收纳 */}
+              <section className="card batch-main-card">
+                <div className="batch-main-grid">
+                  <div className="batch-compose">
+                    <SectionHeader
+                      icon={<ThunderboltOutlined />}
+                      title="导入清单"
+                      desc="每行一条：接码链接，或「COM 口 + 手机号」"
+                    />
+                    <Input.TextArea
+                      className="batch-input"
+                      value={batchRaw}
+                      onChange={(e) => setBatchRaw(e.target.value)}
+                      placeholder={BATCH_PLACEHOLDER}
+                      autoSize={{ minRows: 7, maxRows: 14 }}
+                    />
+                    <div className="batch-summary">
+                      <span className={`batch-chip ${batchSummary.phones ? 'on' : ''}`}>手机号 {batchSummary.phones}</span>
+                      <span className={`batch-chip ${batchSummary.links ? 'on' : ''}`}>接码链接 {batchSummary.links}</span>
+                      <span className={`batch-chip ${batchSummary.target ? 'on' : ''}`}>目标飞书号 {batchSummary.target}</span>
+                      <span className="batch-chip on batch-conc-chip">
+                        并发
+                        <Select
+                          size="small"
+                          variant="borderless"
+                          popupMatchSelectWidth={false}
+                          style={{ width: 64 }}
+                          value={batchStatus?.concurrency || 3}
+                          onChange={batchSetConcurrency}
+                          options={[1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 30].map((n) => ({ value: n, label: `${n} 路` }))}
+                        />
+                      </span>
+                    </div>
+                    <div className="batch-flow-switches" style={{ display: 'flex', flexWrap: 'wrap', gap: 16, alignItems: 'center', margin: '4px 0 10px' }}>
+                      <Tooltip title="开启后每个手机号先注册豆包（验证码首登即注册）并提取豆包 CK，成功后才进入飞书注册；失败则任务直接失败">
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <span style={{ fontSize: 13 }}>先豆包后飞书</span>
+                          <Switch
+                            size="small"
+                            checked={flowSettings.doubaoFirst}
+                            disabled={!flowSettings.registerDoubao}
+                            onChange={(v) => updateFlowSetting('doubaoFirst', v)}
+                          />
+                        </span>
+                      </Tooltip>
+                      <Tooltip title="开启后每个手机号先用验证码注册/登录豆包并提取 CK（原生手机号豆包号）">
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <span style={{ fontSize: 13 }}>注册豆包</span>
+                          <Switch
+                            size="small"
+                            checked={flowSettings.registerDoubao}
+                            onChange={(v) => updateFlowSetting('registerDoubao', v)}
+                          />
+                        </span>
+                      </Tooltip>
+                      <Tooltip title="关闭后跳过飞书登录/注册与豆包授权（仅配合「注册豆包」提取原生 CK）">
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <span style={{ fontSize: 13 }}>注册飞书</span>
+                          <Switch
+                            size="small"
+                            checked={flowSettings.registerFeishu}
+                            onChange={(v) => updateFlowSetting('registerFeishu', v)}
+                          />
+                        </span>
+                      </Tooltip>
+                    </div>
+                    <div className="batch-actions">
+                      {batchStatus?.running ? (
+                        <Popconfirm title="停止后清空剩余队列，已完成的任务保留。" onConfirm={batchStop}>
+                          <Button danger size="large" icon={<PauseCircleFilled />}>停止队列</Button>
+                        </Popconfirm>
+                      ) : (
+                        <Button
+                          type="primary"
+                          size="large"
+                          icon={<ThunderboltOutlined />}
+                          loading={batchBusy}
+                          disabled={!batchRaw.trim()}
+                          onClick={batchStart}
+                        >
+                          开始批量接码
+                        </Button>
+                      )}
+                      <span className="batch-hint">
+                        {batchStatus?.running
+                          ? `队列执行中 · 待处理 ${batchStatus.pending || 0} 个`
+                          : '自动完成飞书接码 → 豆包授权，按队列串行执行，每号间隔约 12 秒'}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="batch-progress-side">
+                    <ProgressRing
+                      percent={
+                        batchStatus?.total
+                          ? Math.round(((batchStatus.done || 0) + (batchStatus.failed || 0)) / batchStatus.total * 100)
+                          : 0
+                      }
+                    />
+                    <div className="batch-progress-meta">
+                      <div className="batch-meta-row">
+                        <span className="batch-meta-num mono">{batchStatus?.done || 0}</span>
+                        <span className="batch-meta-label">成功</span>
+                        <span className="batch-meta-num mono warn">{batchStatus?.failed || 0}</span>
+                        <span className="batch-meta-label">失败</span>
+                        <span className="batch-meta-num mono">{batchStatus?.pending || 0}</span>
+                        <span className="batch-meta-label">排队</span>
+                      </div>
+                      {batchStatus?.tasks?.find((t) => t.status === 'running') ? (
+                        <div className="batch-current">
+                          <span className="live-dot" aria-hidden="true" />
+                          正在处理 {(() => {
+                            const t = batchStatus.tasks.find((x) => x.status === 'running');
+                            return `${t.com || ''} ${t.phone} · ${t.message || t.stage || '执行中'}`;
+                          })()}
+                        </div>
+                      ) : (
+                        <div className="batch-current idle">{batchStatus?.total ? '队列空闲' : '尚无任务'}</div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              {/* 任务列表：逐阶段时间戳 + 用时 + 产出，每卡自带可展开日志 */}
+              <section className="card accounts-card">
+                <div className="batch-task-head">
+                  <SectionHeader
+                    icon={<ClockCircleOutlined />}
+                    title="任务列表"
+                    desc={batchStatus?.tasks?.length ? `共 ${batchStatus.tasks.length} 个任务` : undefined}
+                  />
+                  {batchStatus?.tasks?.length ? (
+                    <Space size={8}>
+                      {selectedTaskIds.length ? (
+                        <Popconfirm
+                          title={`删除所选 ${selectedTaskIds.length} 个任务记录？`}
+                          onConfirm={() => batchDeleteTasks(selectedTaskIds)}
+                        >
+                          <Button size="small" danger icon={<DeleteOutlined />}>删除所选</Button>
+                        </Popconfirm>
+                      ) : null}
+                      <Popconfirm title="清空全部任务记录？（执行中的任务不受影响）" onConfirm={batchClearTasks}>
+                        <Button size="small" icon={<DeleteOutlined />}>一键清理</Button>
+                      </Popconfirm>
+                    </Space>
+                  ) : null}
+                </div>
+                {batchStatus?.tasks?.length ? (
+                  <div className="batch-task-list">
+                    {batchStatus.tasks.map((t) => (
+                      <TaskCard
+                        task={t}
+                        key={t.id}
+                        selected={selectedTaskIds.includes(t.id)}
+                        onSelect={toggleTaskSelect}
+                        onDelete={batchDeleteTasks}
+                      />
+                    ))}
+                  </div>
+                ) : (
+                  <EmptyHint
+                    icon={<ClockCircleOutlined />}
+                    title="暂无任务"
+                    sub="在上方粘贴清单后点击「开始批量接码」，任务会按队列串行执行并实时展示阶段进度"
+                  />
+                )}
+              </section>
+            </div>
+          ) : view === 'video-tasks' ? (
+            <VideoTasksView />
+          ) : view === 'proxy' ? (
+            <div className="view-enter" key="view-proxy">
+              <section className="card span-2">
+                <SectionHeader icon={<ApiOutlined />} title="IP 代理（易代理 ydaili.cn 等）" />
+
+                <Form
+                  form={proxyForm}
+                  layout="vertical"
+                  onFinish={saveProxy}
+                  disabled={proxyBusy === 'save'}
+                  className="proxy-form"
+                >
+                  <div className="advanced-grid">
+                    <Form.Item label="启用代理" name="enabled" valuePropName="checked" className="grid-item">
+                      <Switch />
+                    </Form.Item>
+                    <Form.Item label="接入方式" name="mode" className="grid-item">
+                      <Segmented
+                        options={[
+                          { label: '固定地址', value: 'fixed' },
+                          { label: 'API 提取', value: 'api' },
+                        ]}
+                      />
+                    </Form.Item>
+                    <Form.Item
+                      noStyle
+                      shouldUpdate={(p, c) => p.mode !== c.mode || p.enabled !== c.enabled}
+                    >
+                      {({ getFieldValue }) => {
+                        const mode = getFieldValue('mode');
+                        const enabled = getFieldValue('enabled');
+                        if (!enabled) {
+                          return <div className="grid-item" />;
+                        }
+                        if (mode === 'fixed') {
+                          return (
+                            <Form.Item
+                              label="代理地址"
+                              name="fixedProxy"
+                              className="grid-item"
+                              rules={[{ required: true, message: '填写 ip:port 或 http://ip:port' }]}
+                            >
+                              <Input placeholder="http://ip:port（可带账号密码 http://user:pass@ip:port）" allowClear />
+                            </Form.Item>
+                          );
+                        }
+                        return (
+                          <>
+                            <Form.Item
+                              label="API 提取链接"
+                              name="apiUrl"
+                              className="grid-item"
+                              rules={[{ required: true, message: '粘贴易代理生成的 API 提取链接' }]}
+                            >
+                              <Input placeholder="http://api.ydaili.cn/api/getip?..." allowClear />
+                            </Form.Item>
+                            <Form.Item label="刷新间隔（秒）" name="refreshSec" className="grid-item">
+                              <InputNumber min={30} max={3600} style={{ width: '100%' }} />
+                            </Form.Item>
+                            <Form.Item
+                              label="每次提取条数"
+                              name="extractCount"
+                              className="grid-item"
+                              tooltip="批量运行时自动按 ceil(并发/4) 提取 IP（如并发 30 → 8 个），此项仅作并发未知时的兜底值"
+                            >
+                              <InputNumber min={1} max={20} style={{ width: '100%' }} />
+                            </Form.Item>
+                          </>
+                        );
+                      }}
+                    </Form.Item>
+                  </div>
+
+                  <Space size={12} wrap>
+                    <Button type="primary" htmlType="submit" loading={proxyBusy === 'save'}>
+                      保存设置
                     </Button>
-                  }
+                    <Button loading={proxyBusy === 'test'} onClick={testProxy}>
+                      提取并测试
+                    </Button>
+                    {proxyConfig?.mode === 'api' && proxyConfig?.cacheCount ? (
+                      <Text type="secondary">代理池当前缓存 {proxyConfig.cacheCount} 个 IP</Text>
+                    ) : null}
+                    {proxyConfig?.cooldownSec > 0 ? (
+                      <Tag color="warning">API 不可达，直连冷却中 {proxyConfig.cooldownSec}s 后自动重试</Tag>
+                    ) : null}
+                  </Space>
+                </Form>
+
+                {proxyTest ? (
+                  <div style={{ marginTop: 16 }}>
+                    {proxyTest.ok ? (
+                      <Alert
+                        type="success"
+                        showIcon
+                        message={`代理可用 · 出口 IP ${proxyTest.exitIp} · 延迟 ${proxyTest.latencyMs}ms`}
+                        description={proxyTest.proxy ? <span className="mono small">经 {proxyTest.proxy}</span> : null}
+                      />
+                    ) : (
+                      <Alert type="error" showIcon message="代理不可用，本次请求将直连" description={proxyTest.error} />
+                    )}
+                  </div>
+                ) : (
+                  <div style={{ marginTop: 16 }}>
+                    <Text type="secondary" className="small">
+                      登录、注册、保活等上游请求在未单独填写代理时自动走这里；代理失效自动直连，不影响业务稳定性。
+                    </Text>
+                  </div>
+                )}
+              </section>
+            </div>
+          ) : view === 'settings' ? (
+            <div className="view-enter" key="view-settings">
+              <section className="card span-2">
+                <SectionHeader icon={<SettingOutlined />} title="视频管线参数" />
+
+                <Alert
+                  type="info"
+                  showIcon
+                  style={{ marginBottom: 16 }}
+                  message="保存后立即生效，无需重启服务"
+                  description="调度类参数在下一次任务调度时读取；日志类参数在下一条日志写入时生效。"
                 />
 
-                <Table
-                  className="account-table"
-                  rowKey="key"
-                  size="middle"
-                  dataSource={recordRows}
-                  locale={{ emptyText: '暂无会话记录，完成一次登录后自动归档' }}
-                  pagination={{
-                    pageSize: 10,
-                    showSizeChanger: true,
-                    pageSizeOptions: [10, 20, 50],
-                    showTotal: (total, range) => `共 ${total} 条会话 · 当前 ${range[0]}-${range[1]}`,
-                  }}
-                  columns={[
-                    {
-                      title: '手机号',
-                      key: 'phone',
-                      width: 160,
-                      render: (_, row) => ({
-                        children: (
-                          <div className="cell-phone">
-                            <span className="cell-name mono">{row.phoneLabel}</span>
-                            {row.phone ? (
-                              <span className="row-sub">
-                                豆包 {recordGroups.find((g) => g.phone === row.phone)?.doubaoCount ?? 0} / 1 ·
-                                飞书 {recordGroups.find((g) => g.phone === row.phone)?.feishuCount ?? 0} / 29
-                              </span>
-                            ) : (
-                              <span className="row-sub">历史迁移记录</span>
-                            )}
-                          </div>
-                        ),
-                        props: { rowSpan: row.phoneSpan },
-                      }),
-                    },
-                    {
-                      title: '平台',
-                      dataIndex: 'platform',
-                      key: 'platform',
-                      width: 90,
-                      filters: [
-                        { text: '豆包', value: 'doubao' },
-                        { text: '飞书', value: 'feishu' },
-                      ],
-                      onFilter: (value, row) => row.platform === value,
-                      render: (_, row) => (
-                        <Tag color={row.platform === 'doubao' ? 'blue' : 'purple'}>
-                          {row.platform === 'doubao' ? '豆包' : '飞书'}
-                        </Tag>
-                      ),
-                    },
-                    {
-                      title: '账号',
-                      key: 'account',
-                      width: 200,
-                      render: (_, row) => (
-                        <div className="cell-account">
-                          {row.avatar ? (
-                            <img className="row-avatar-img" src={row.avatar} alt="" />
-                          ) : (
-                            <span className="row-avatar" aria-hidden="true">
-                              {(row.name || '?').slice(0, 1)}
-                            </span>
-                          )}
-                          <div className="cell-meta">
-                            <span className="cell-name">{row.name || '未命名账号'}</span>
-                            <span className="row-sub mono">UID ···{row.userId ? String(row.userId).slice(-6) : '——'}</span>
-                          </div>
-                        </div>
-                      ),
-                    },
-                    {
-                      title: '登录方式',
-                      dataIndex: 'methodLabel',
-                      key: 'methodLabel',
-                      width: 200,
-                      render: (_, row) => <span className="method-label">{row.methodLabel || row.loginMethod}</span>,
-                    },
-                    {
-                      title: '最近登录',
-                      dataIndex: 'loggedAt',
-                      key: 'loggedAt',
-                      width: 170,
-                      sorter: (a, b) => String(a.loggedAt || '').localeCompare(String(b.loggedAt || '')),
-                      defaultSortOrder: 'descend',
-                      render: (_, row) => <span className="row-sub">{fmtTime(row.loggedAt)}</span>,
-                    },
-                    {
-                      title: 'Cookie',
-                      dataIndex: 'cookieCount',
-                      key: 'cookieCount',
-                      width: 90,
-                      render: (_, row) => (row.platform === 'doubao' ? `${row.cookieCount ?? '—'} 条` : '—'),
-                    },
-                  ]}
-                />
+                <Form
+                  form={sysForm}
+                  layout="vertical"
+                  onFinish={saveVideoSettings}
+                  disabled={sysBusy === 'save'}
+                  className="proxy-form"
+                >
+                  <div className="advanced-grid">
+                    <Form.Item
+                      label="换号上限（次）"
+                      name="maxSwitchAttempts"
+                      className="grid-item"
+                      tooltip="生成失败后最多换几个账号尝试；耗尽即判任务失败。范围 1~30"
+                    >
+                      <InputNumber min={1} max={30} style={{ width: '100%' }} />
+                    </Form.Item>
+                    <Form.Item
+                      label="无资源等待（分钟）"
+                      name="resourceWaitMinutes"
+                      className="grid-item"
+                      tooltip="没有可用账号或配额时，任务进入「待调度」并等待这么久后自动重试（不算失败）。范围 1~1440"
+                    >
+                      <InputNumber min={1} max={1440} style={{ width: '100%' }} />
+                    </Form.Item>
+                    <Form.Item
+                      label="账号冷却（分钟）"
+                      name="accountCooldownMinutes"
+                      className="grid-item"
+                      tooltip="限流/风控类错误后该账号暂停调度的时长。范围 1~10080"
+                    >
+                      <InputNumber min={1} max={10080} style={{ width: '100%' }} />
+                    </Form.Item>
+                    <Form.Item
+                      label="额度冷却（分钟）"
+                      name="quotaCooldownMinutes"
+                      className="grid-item"
+                      tooltip="豆包回「额度已用完」时的冷却时长。额度按每天 2 条免费计算，不采信豆包原文里的「12月13日恢复」「本月额度」，所以只做短冷却后重试。范围 1~1440"
+                    >
+                      <InputNumber min={1} max={1440} style={{ width: '100%' }} />
+                    </Form.Item>
+                    <Form.Item
+                      label="日志保留条数"
+                      name="logLimit"
+                      className="grid-item"
+                      tooltip="单个任务最多保留多少条运行日志，超出后丢弃最早的。范围 10~200"
+                    >
+                      <InputNumber min={10} max={200} style={{ width: '100%' }} />
+                    </Form.Item>
+                    <Form.Item
+                      label="只记关键日志"
+                      name="conciseLogs"
+                      valuePropName="checked"
+                      className="grid-item"
+                      tooltip="开启后仅记录关键事件（创建、提交渲染、换号、待调度、成功、失败、重试、取消）；阶段流转与进度更新只进阶段轨迹"
+                    >
+                      <Switch checkedChildren="精简" unCheckedChildren="完整" />
+                    </Form.Item>
+                  </div>
+
+                  <div style={{ margin: '4px 0 12px' }}>
+                    <Text strong>生成链路</Text>
+                    <Text type="secondary" className="small" style={{ marginLeft: 8 }}>
+                      选画布链路后新任务改走画布接口（纯 API），进行中的任务不受影响
+                    </Text>
+                  </div>
+                  <div className="advanced-grid">
+                    <Form.Item
+                      label="链路"
+                      name="chain"
+                      className="grid-item"
+                      tooltip="画布优先（推荐）：先走画布接口，失败自动用对话链路兜底。画布链路：POST /creativity/canvas_workspace/tool/exec（自带无水印直链）。对话链路：POST /chat/completion + ability_type=17（原有稳定链路）"
+                    >
+                      <Select
+                        options={[
+                          { value: 'canvas-first', label: '画布优先，失败对话兜底（推荐）' },
+                          { value: 'canvas', label: '仅画布链路（canvas tool/exec）' },
+                          { value: 'conversation', label: '仅对话链路（chat/completion）' },
+                        ]}
+                      />
+                    </Form.Item>
+                  </div>
+
+                  <div style={{ margin: '4px 0 12px' }}>
+                    <Text strong>画布链路参数</Text>
+                    <Text type="secondary" className="small" style={{ marginLeft: 8 }}>
+                      仅在选择画布链路时生效
+                    </Text>
+                  </div>
+                  <div className="advanced-grid">
+                    <Form.Item
+                      label="画布模型"
+                      name="canvasModel"
+                      className="grid-item"
+                      tooltip="提交参数 use_model，例如 seedance_v2.0"
+                    >
+                      <Input placeholder="seedance_v2.0" />
+                    </Form.Item>
+                    <Form.Item
+                      label="时长（秒）"
+                      name="canvasDuration"
+                      className="grid-item"
+                      tooltip="提交参数 video_param.duration。范围 1~60"
+                    >
+                      <InputNumber min={1} max={60} style={{ width: '100%' }} />
+                    </Form.Item>
+                    <Form.Item
+                      label="比例"
+                      name="canvasRatio"
+                      className="grid-item"
+                      tooltip="提交参数 video_param.ratio"
+                    >
+                      <Select
+                        options={['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'].map((v) => ({ value: v, label: v }))}
+                      />
+                    </Form.Item>
+                    <Form.Item
+                      label="轮询间隔（秒）"
+                      name="canvasPollIntervalSec"
+                      className="grid-item"
+                      tooltip="画布没有独立进度接口，靠反复拉 doc/get 判断出片。范围 3~120"
+                    >
+                      <InputNumber min={3} max={120} style={{ width: '100%' }} />
+                    </Form.Item>
+                    <Form.Item
+                      label="出片超时（秒）"
+                      name="canvasPollTimeoutSec"
+                      className="grid-item"
+                      tooltip="单次尝试等待出片的最长时间。范围 60~3600"
+                    >
+                      <InputNumber min={60} max={3600} style={{ width: '100%' }} />
+                    </Form.Item>
+                    <Form.Item
+                      label="上送参考图"
+                      name="canvasUseRefImage"
+                      valuePropName="checked"
+                      className="grid-item"
+                      tooltip="任务带参考图时是否上传并作为 attachment_type=1 附带"
+                    >
+                      <Switch checkedChildren="上送" unCheckedChildren="忽略" />
+                    </Form.Item>
+                    <Form.Item
+                      label="上送参考视频"
+                      name="canvasUseRefVideo"
+                      valuePropName="checked"
+                      className="grid-item"
+                      tooltip="任务带参考视频时是否上传到 VOD 并作为 attachment_type=2 附带"
+                    >
+                      <Switch checkedChildren="上送" unCheckedChildren="忽略" />
+                    </Form.Item>
+                  </div>
+
+                  <Space size={12} wrap>
+                    <Button type="primary" htmlType="submit" loading={sysBusy === 'save'}>
+                      保存设置
+                    </Button>
+                    <Button onClick={loadVideoSettings} disabled={sysBusy === 'save'}>
+                      重新读取
+                    </Button>
+                    {sysDefaults ? (
+                      <Button
+                        onClick={() => sysForm.setFieldsValue(sysDefaults)}
+                        disabled={sysBusy === 'save'}
+                      >
+                        恢复默认
+                      </Button>
+                    ) : null}
+                  </Space>
+                </Form>
+
+                <div style={{ marginTop: 16 }}>
+                  <Text type="secondary" className="small">
+                    「待调度」表示此刻没有可用账号或配额，任务会按上面的等待时长自动重试；只有连续生成失败达到换号上限才会判为失败。
+                  </Text>
+                </div>
               </section>
             </div>
           ) : (
             <div className="view-enter" key="view-accounts">
-              <PageHeader
-                status={kaBusy === 'all' ? '正在保活' : '自动保活'}
-                tone={kaBusy === 'all' ? 'busy' : 'idle'}
-                title="账号列表"
-                subtitle="错峰自动保活（3~5 天/账号）· 飞书令牌同步续签 · 每账号独立浏览器指纹"
-              />
-
               <StatsRow
                 items={[
-                  { value: accountList.length, label: '账号总数' },
-                  { value: accountList.filter((a) => a.sessionValid && !a.invalid).length, label: '会话有效' },
-                  {
-                    value: accountList.filter(
-                      (a) => !a.invalid && a.sessionRemainingDays !== null && a.sessionRemainingDays < 7,
-                    ).length,
-                    label: '7 天内到期',
-                    warn: true,
-                  },
-                  { value: accountList.filter((a) => a.accountType === 'lark').length, label: '飞书号' },
-                  { value: accountList.filter((a) => a.accountType === 'doubao').length, label: '豆包号' },
+                  { value: acctStats?.doubaoTotal ?? 0, label: '账号总数' },
+                  { value: acctStats?.doubaoValid ?? 0, label: '会话有效', tone: 'ok' },
+                  { value: acctStats?.doubaoInvalid ?? 0, label: '会话失效', warn: true },
                 ]}
               />
 
               <section className="card accounts-card span-2">
                 <SectionHeader
                   icon={<TeamOutlined />}
-                  title="账号管理"
-                  desc="服务端每 30 分钟巡检一次，到期自动错峰续签"
+                  title="豆包账号"
+                  desc="额度为 Seedance 2.0 Fast 生成额度，每天 0 点重置；只有成功出片才扣减"
                   action={
-                    <Button
-                      type="primary"
-                      icon={<SyncOutlined />}
-                      loading={kaBusy === 'all'}
-                      onClick={onKeepaliveAll}
-                      disabled={!accountList.length}
-                    >
-                      全部保活
-                    </Button>
+                    <Space size={8}>
+                      <Button icon={<ImportOutlined />} onClick={() => setCkImportOpen(true)}>
+                        导入 CK
+                      </Button>
+                      <Button icon={<SyncOutlined />} onClick={() => { loadLedger(); loadAccountMeta(); }}>
+                        刷新
+                      </Button>
+                    </Space>
                   }
                 />
 
-                <Table
-                  className="account-table"
-                  rowKey="id"
-                  size="middle"
-                  dataSource={accountList}
-                  locale={{ emptyText: '暂无账号，完成一次登录后会自动加入列表' }}
-                  pagination={{
-                    pageSize: 8,
-                    showSizeChanger: true,
-                    pageSizeOptions: [8, 16, 32],
-                    showQuickJumper: true,
-                    showTotal: (total, range) => `共 ${total} 个账号 · 当前 ${range[0]}-${range[1]}`,
-                  }}
-                  columns={[
-                    {
-                      title: '账号',
-                      key: 'name',
-                      width: 200,
-                      render: (_, acc) => (
-                        <div className="cell-account">
-                          <span className="row-avatar" aria-hidden="true">
-                            {(acc.name || '?').slice(0, 1)}
-                          </span>
-                          <div className="cell-meta">
-                            <span className="cell-name">
-                              {acc.name}
-                              {acc.invalid ? <Tag color="error" className="row-invalid">已失效</Tag> : null}
-                            </span>
-                            <span className="row-sub mono">
-                              UID ···{acc.userIdTail || '——'} · sid ···{acc.sessionIdTail || '——'}
-                              {acc.mobile ? ` · ${acc.mobile}` : ''}
-                            </span>
-                          </div>
-                        </div>
-                      ),
-                    },
-                    {
-                      title: '类型',
-                      key: 'accountType',
-                      width: 100,
-                      filters: [
-                        { text: '飞书号', value: 'lark' },
-                        { text: '豆包号', value: 'doubao' },
-                      ],
-                      onFilter: (value, acc) => acc.accountType === value,
-                      render: (_, acc) => (
-                        <Tag color={acc.accountType === 'lark' ? 'geekblue' : 'cyan'}>
-                          {acc.accountType === 'lark' ? '飞书号' : '豆包号'}
-                        </Tag>
-                      ),
-                    },
-                    {
-                      title: '会话到期',
-                      key: 'sessionExpiresAt',
-                      width: 190,
-                      sorter: (a, b) =>
-                        (a.sessionExpiresAt ? Date.parse(a.sessionExpiresAt) : 0) -
-                        (b.sessionExpiresAt ? Date.parse(b.sessionExpiresAt) : 0),
-                      render: (_, acc) => (
-                        <div className="cell-expiry">
-                          <span className="mono small">
-                            {acc.sessionExpiresAt ? new Date(acc.sessionExpiresAt).toLocaleString('zh-CN') : '未知'}
-                          </span>
-                          <Tag
-                            color={
-                              acc.invalid
-                                ? 'error'
-                                : acc.sessionRemainingDays !== null && acc.sessionRemainingDays < 7
-                                  ? 'warning'
-                                  : acc.sessionValid
+                <div className="acct-table-wrap">
+                    <div className="ledger-toolbar">
+                      <Space size={8} wrap>
+                        <Input
+                          allowClear
+                          prefix={<SearchOutlined style={{ color: 'var(--ink-3)' }} />}
+                          placeholder="搜手机号 / 账号 / UID"
+                          value={ledgerSearch}
+                          onChange={(e) => setLedgerSearch(e.target.value)}
+                          style={{ width: 260 }}
+                        />
+                        <Select
+                          aria-label="会话筛选"
+                          value={ledgerSession}
+                          onChange={setLedgerSession}
+                          style={{ width: 130 }}
+                          options={[
+                            { value: '', label: '全部会话' },
+                            { value: 'valid', label: '会话有效' },
+                            { value: 'invalid', label: '会话无效' },
+                          ]}
+                        />
+                      </Space>
+                    </div>
+
+                    <Table
+                      className="account-table ledger-table"
+                      rowKey="key"
+                      size="middle"
+                      key={phoneFilter || 'all'}
+                      dataSource={ledgerVisibleRows}
+                      loading={ledgerLoading}
+                      scroll={{ x: 1240 }}
+                      rowClassName={(r) => `ledger-row ledger-row-${r.platform}${r.raw?.invalid ? ' ledger-row-dead' : ''}`}
+                      locale={{
+                        emptyText: ledgerKw
+                          ? `没有匹配「${ledgerSearch}」的账号`
+                          : phoneFilter
+                            ? '该手机号下暂无关联账号'
+                            : '暂无账号 · 完成一次豆包短信登录后会自动加入列表',
+                      }}
+                      onChange={(_pagination, filters) => {
+                        // 筛选下沉到服务端：只接收筛选值变化，由分页 effect 重新查询
+                        setLedgerMethod((filters.method || [])[0] || '');
+                        setLedgerWatermark((filters.watermark || [])[0] || '');
+                      }}
+                      pagination={{
+                        current: ledgerPage,
+                        pageSize: ledgerPageSize,
+                        total: ledgerData.total,
+                        showSizeChanger: true,
+                        pageSizeOptions: [20, 50, 100],
+                        showQuickJumper: true,
+                        showTotal: (total, range) =>
+                          `共 ${total} 个账号 · 当前 ${range[0]}-${range[1]}`,
+                        onChange: (p, ps) => {
+                          setLedgerPage(p);
+                          setLedgerPageSize(ps);
+                        },
+                      }}
+                      columns={[
+                        {
+                          title: '账号',
+                          key: 'name',
+                          width: 240,
+                          render: (_, r) => (
+                            <div className="cell-account">
+                              <span className="row-avatar" aria-hidden="true">
+                                {(r.name || '?').slice(0, 1)}
+                              </span>
+                              <div className="cell-meta">
+                                <span className="cell-name">
+                                  {r.name}
+                                  {r.platform === 'doubao' && r.raw.invalid ? (
+                                    <Tag color="error" className="row-invalid">已失效</Tag>
+                                  ) : null}
+                                  {Number(r.phoneCount) > 1 ? (
+                                    <Tooltip title={`本页同手机号共 ${r.phoneCount} 个账号`}>
+                                      <Tag color="blue" className="small">同号 {r.phoneCount}</Tag>
+                                    </Tooltip>
+                                  ) : null}
+                                </span>
+                                <span className="row-sub mono">
+                                  {r.phone
+                                    ? `${r.phone} · UID ···${r.userId ? r.userId.slice(-8) : '——'}`
+                                    : `UID ···${r.userId ? r.userId.slice(-8) : '——'}`}
+                                </span>
+                              </div>
+                            </div>
+                          ),
+                        },
+                        {
+                          title: '会话',
+                          key: 'session',
+                          width: 140,
+                          render: (_, r) => {
+                            const reason = String(r.keepaliveError || '').trim();
+                            const dead = r.raw?.invalid || r.sessionLabel === '已失效';
+                            const tag = (
+                              <Tag
+                                color={
+                                  r.sessionValid
                                     ? 'success'
-                                    : 'default'
+                                    : r.sessionLabel === '已失效'
+                                      ? 'error'
+                                      : 'default'
+                                }
+                                className="count-tag"
+                              >
+                                {r.sessionLabel}
+                              </Tag>
+                            );
+                            return (
+                              <div className="cell-expiry">
+                                {dead && reason ? (
+                                  <Tooltip title={`已失效：${reason}（重新登录后自动恢复调度）`}>
+                                    {tag}
+                                  </Tooltip>
+                                ) : (
+                                  tag
+                                )}
+                                {dead ? (
+                                  <span className="row-sub" style={{ color: 'var(--danger)' }}>
+                                    需重新登录
+                                  </span>
+                                ) : r.remainingDays !== null && r.remainingDays !== undefined ? (
+                                  <span className="row-sub">剩 {r.remainingDays} 天</span>
+                                ) : null}
+                              </div>
+                            );
+                          },
+                        },
+                        {
+                          title: (
+                            <Tooltip title="Seedance 2.0 Fast 生成额度：按账号登录方式统计周期（验证码直登按自然日），只有成功出片才扣减">
+                              <span>额度（Fast）</span>
+                            </Tooltip>
+                          ),
+                          key: 'quota',
+                          width: 150,
+                          render: (_, r) => {
+                            if (r.platform !== 'doubao') return <span className="row-sub">—</span>;
+                            const q = r.quota;
+                            if (!q) return <span className="row-sub">—</span>;
+                            const unit = q.period === 'week' ? '本周' : '今日';
+                            if (q.blocked) {
+                              return (
+                                <Tooltip
+                                  title={`${q.blockedReason || '豆包侧已限制该账号提交生成'}${q.blockedUntil ? `；${fmtResetAt(q.blockedUntil, '恢复')}（${fmtTime(q.blockedUntil)}）` : ''}`}
+                                >
+                                  <div className="cell-quota">
+                                    <Tag color="error" className="count-tag">豆包侧受限</Tag>
+                                    <span className="row-sub">
+                                      本地剩 {q.remaining} 条{q.blockedUntil ? ` · ${fmtResetAt(q.blockedUntil, '恢复')}` : ''}
+                                    </span>
+                                  </div>
+                                </Tooltip>
+                              );
                             }
-                          >
-                            {acc.sessionRemainingDays !== null
-                              ? `剩 ${acc.sessionRemainingDays} 天`
-                              : acc.invalid
-                                ? '失效'
-                                : '未知'}
-                          </Tag>
-                        </div>
-                      ),
-                    },
-                    {
-                      title: '飞书令牌',
-                      key: 'lark',
-                      width: 190,
-                      render: (_, acc) =>
-                        acc.lark && acc.lark.has ? (
-                          <div className="cell-expiry">
-                            <span className="mono small">
-                              {new Date(acc.lark.expiresAt).toLocaleString('zh-CN')}
+                            const tone = q.remaining <= 0 ? 'error' : q.remaining === 1 ? 'warning' : 'default';
+                            return (
+                              <Tooltip
+                                title={`${q.label}：${q.period === 'week' ? '每自然周' : '每自然日'}上限 ${q.limit} 条，已用 ${q.used} 条${q.inFlight ? `，渲染中 ${q.inFlight} 条（未出片不扣）` : ''}${q.resetAt ? `；${fmtResetAt(q.resetAt, '重置')}` : ''}`}
+                              >
+                                <div className="cell-quota">
+                                  <Tag color={tone} className="count-tag">
+                                    {unit} {q.used}/{q.limit}
+                                  </Tag>
+                                  <span className="row-sub">
+                                    剩 {q.remaining} 条{q.inFlight ? ` · 渲染中 ${q.inFlight}` : ''}
+                                  </span>
+                                </div>
+                              </Tooltip>
+                            );
+                          },
+                        },
+                        {
+                          title: '保活',
+                          key: 'keepalive',
+                          width: 140,
+                          render: (_, r) => {
+                            if (r.platform !== 'doubao' || !r.keepaliveEligible) {
+                              return <span className="row-sub">—</span>;
+                            }
+                            const last = Number(r.lastKeepaliveAt) || 0;
+                            const next = Number(r.nextDueAt) || 0;
+                            const err = r.keepaliveError;
+                            return (
+                              <div className="cell-expiry">
+                                {err ? (
+                                  <Tag color="error" className="count-tag">保活异常</Tag>
+                                ) : next > Date.now() ? (
+                                  <Tag color="processing" className="count-tag">计划中</Tag>
+                                ) : (
+                                  <Tag className="count-tag">待保活</Tag>
+                                )}
+                                <span className="row-sub">
+                                  {last ? `上次 ${fmtRelTime(last)}` : '尚未保活'}
+                                  {next ? ` · 下次 ${fmtRelTime(next)}` : ''}
+                                </span>
+                              </div>
+                            );
+                          },
+                        },
+                        {
+                          title: '去水印',
+                          key: 'watermark',
+                          width: 110,
+                          // 筛选在服务端完成（filteredValue 受控），不再对当前页做本地过滤
+                          filters: [
+                            { text: '已设置', value: 'done' },
+                            { text: '未设置', value: 'pending' },
+                            { text: '失败', value: 'failed' },
+                          ],
+                          filteredValue: ledgerWatermark ? [ledgerWatermark] : null,
+                          render: (_, r) => {
+                            if (r.platform !== 'doubao') return <span className="row-sub">—</span>;
+                            const s = r.watermarkStatus;
+                            const tag = s === 'done'
+                              ? <Tag color="success" className="count-tag">无水印</Tag>
+                              : s === 'expired'
+                                ? <Tag color="warning" className="count-tag">需重新登录</Tag>
+                                : s === 'failed'
+                                  ? <Tag color="error" className="count-tag">失败</Tag>
+                                  : <Tag className="count-tag">未设置</Tag>;
+                            return (
+                              <div className="cell-expiry">
+                                {tag}
+                                {s === 'done' && r.watermarkAt ? (
+                                  <span className="row-sub">{fmtRelTime(r.watermarkAt)}</span>
+                                ) : null}
+                              </div>
+                            );
+                          },
+                        },
+                        {
+                          title: '登录方式',
+                          key: 'method',
+                          width: 110,
+                          filters: [
+                            { text: '验证码登录', value: 'doubao_sms' },
+                            { text: '扫码登录', value: 'doubao_qr' },
+                            { text: '授权登录', value: 'feishu_auto_doubao' },
+                            { text: '历史数据', value: 'unknown' },
+                          ],
+                          filteredValue: ledgerMethod ? [ledgerMethod] : null,
+                          render: (_, r) => (
+                            <span className={`method-label method-${r.method || 'unknown'}`}>
+                              {methodText(r.method)}
                             </span>
-                            <Tag color={acc.lark.remainingDays < 2 ? 'warning' : 'geekblue'}>
-                              剩 {acc.lark.remainingDays} 天
-                            </Tag>
-                          </div>
-                        ) : (
-                          <Tag>未签发</Tag>
-                        ),
-                    },
-                    {
-                      title: '保活',
-                      key: 'keepalive',
-                      width: 190,
-                      render: (_, acc) => (
-                        <div className="cell-expiry">
-                          <span className="row-sub">
-                            上次 {acc.lastKeepAliveAt ? new Date(acc.lastKeepAliveAt).toLocaleString('zh-CN') : '—'}
-                          </span>
-                          <span className="row-sub">
-                            下次 {acc.nextCheckAt ? new Date(acc.nextCheckAt).toLocaleString('zh-CN') : '—'}
-                          </span>
-                        </div>
-                      ),
-                    },
-                    {
-                      title: 'Cookie',
-                      key: 'cookieCount',
-                      width: 80,
-                      align: 'center',
-                      sorter: (a, b) => a.cookieCount - b.cookieCount,
-                      render: (_, acc) => <span className="mono small">{acc.cookieCount}</span>,
-                    },
-                    {
-                      title: '操作',
-                      key: 'actions',
-                      width: 130,
-                      render: (_, acc) => (
-                        <div className="row-actions">
-                          <Button
-                            size="small"
-                            icon={<SyncOutlined />}
-                            loading={kaBusy === acc.id}
-                            onClick={() => onKeepalive(acc.id)}
-                          >
-                            保活
-                          </Button>
-                          <Popconfirm
-                            title="移除账号"
-                            description="只从列表移除，不删除 Cookie 文件"
-                            okText="移除"
-                            cancelText="取消"
-                            onConfirm={() => onDeleteAccount(acc.id)}
-                          >
-                            <Button size="small" danger icon={<DeleteOutlined />} aria-label="移除账号" />
-                          </Popconfirm>
-                        </div>
-                      ),
-                    },
-                  ]}
-                />
+                          ),
+                        },
+                        {
+                          title: '最近登录',
+                          key: 'loggedAt',
+                          width: 125,
+                          sorter: (a, b) =>
+                            String(a.loggedAt || '').localeCompare(String(b.loggedAt || '')),
+                          render: (_, r) => (
+                            <span className="row-sub" title={r.loggedAt ? fmtTime(r.loggedAt) : ''}>
+                              {r.loggedAt ? fmtRelTime(r.loggedAt) : '—'}
+                            </span>
+                          ),
+                        },
+                        {
+                          title: '操作',
+                          key: 'actions',
+                          width: 220,
+                          render: (_, r) => (
+                            <div className="row-actions">
+                              <Tooltip title="用该账号的网页会话确认新二维码，产出新设备会话并入库">
+                                <Button
+                                  size="small"
+                                  icon={<QrcodeOutlined />}
+                                  loading={ckScanBusy === r.raw.id}
+                                  onClick={() => onScanByCk(r.raw.id)}
+                                >
+                                  代扫
+                                </Button>
+                              </Tooltip>
+                              <Tooltip title="重新设置无水印 + 合规承诺">
+                                <Button
+                                  size="small"
+                                  icon={<SafetyCertificateOutlined />}
+                                  loading={wmBusy === r.raw.id}
+                                  onClick={() => onWatermarkApply(r.raw.id)}
+                                >
+                                  设置
+                                </Button>
+                              </Tooltip>
+                              <Popconfirm
+                                title="移除账号"
+                                description="只从列表移除，不删除 Cookie 文件"
+                                okText="移除"
+                                cancelText="取消"
+                                onConfirm={() => onDeleteAccount(r.raw.id)}
+                              >
+                                <Button
+                                  size="small"
+                                  danger
+                                  icon={<DeleteOutlined />}
+                                  aria-label="移除账号"
+                                />
+                              </Popconfirm>
+                            </div>
+                          ),
+                        },
+                      ]}
+                    />
+                  </div>
               </section>
 
-              {session && session.exists ? (
-                <section className="card session-card span-2">
-                  <SectionHeader
-                    badge
-                    tone={session.loggedIn ? 'ok' : 'bad'}
-                    icon={<SafetyCertificateOutlined />}
-                    title="全局登录态保活"
-                    desc={
-                      session.loggedIn
-                        ? session.needsRefresh
-                          ? '会话即将过期，建议立即续期'
-                          : '参考豆包客户端的滑动续期机制，临近过期自动轮换 sessionid'
-                        : session.message || '登录态已失效，请重新登录'
-                    }
-                    action={
-                      <Tag
-                        color={session.loggedIn ? (session.needsRefresh ? 'warning' : 'success') : 'error'}
-                        className="count-tag"
-                      >
-                        {session.loggedIn
-                          ? session.needsRefresh
-                            ? '即将过期'
-                            : `剩余 ${session.remainingDays ?? '?'} 天`
-                          : '已失效'}
-                      </Tag>
-                    }
-                  />
-
-                  <div className="result-grid">
-                    <div className="metric">
-                      <span className="metric-label">
-                        <ClockCircleOutlined /> 到期时间
-                      </span>
-                      <span className="metric-value mono small">
-                        {session.expiresAt ? new Date(session.expiresAt).toLocaleString('zh-CN') : '未知'}
-                      </span>
-                    </div>
-                    <div className="metric">
-                      <span className="metric-label">
-                        <KeyOutlined /> sessionid 尾号
-                      </span>
-                      <span className="metric-value mono small">{session.sessionIdTail || '—'}</span>
-                    </div>
-                    <div className="metric">
-                      <span className="metric-label">
-                        <UserOutlined /> 有效期
-                      </span>
-                      <span className="metric-value">{session.ttlDays ? `${session.ttlDays} 天` : '—'}</span>
-                    </div>
-                    <div className="metric">
-                      <span className="metric-label">
-                        <SafetyCertificateOutlined /> Cookie 数量
-                      </span>
-                      <span className="metric-value">{session.cookieCount ?? '—'}</span>
-                    </div>
-                  </div>
-
-                  <div className="result-actions">
-                    <Button
-                      type="primary"
-                      icon={<SyncOutlined />}
-                      loading={busy === 'session'}
-                      disabled={!session.loggedIn}
-                      onClick={onRefreshSession}
-                    >
-                      立即续期
-                    </Button>
-                    <Text type="secondary" className="tiny">
-                      服务端每 6 小时巡检一次，剩余不足 7 天自动续期
-                    </Text>
-                  </div>
-                </section>
-              ) : null}
             </div>
           )}
 
           <footer className="footer">
-            Node.js + Express + React + Ant Design · 签名算法与抓包逐字节一致
+            账号管理工具
           </footer>
         </main>
+
+        {/* 低频工具弹窗：目录批量 CK 导入，主界面只保留触发按钮 */}
+        <Modal
+          title="目录批量 CK 导入"
+          open={ckImportOpen}
+          onCancel={() => setCkImportOpen(false)}
+          footer={null}
+          destroyOnClose
+          width={560}
+        >
+          <p className="small" style={{ color: 'var(--ink-3)', margin: '0 0 12px' }}>
+            扫描目录下所有 doubao_*.json，逐条验活，只入库有效会话；串行执行、用完即关。
+          </p>
+          <Input
+            allowClear
+            placeholder="留空 = 默认 runtime/cookies；可填其它目录绝对路径"
+            value={dirImpDir}
+            onChange={(e) => setDirImpDir(e.target.value)}
+            disabled={dirImpBusy}
+          />
+          <div style={{ marginTop: 14 }}>
+            {dirImpBusy ? (
+              <Button danger icon={<PauseCircleFilled />} onClick={onDirImportStop}>停止</Button>
+            ) : (
+              <Button type="primary" icon={<ImportOutlined />} onClick={onDirImportStart}>开始导入</Button>
+            )}
+          </div>
+          {dirImp && (dirImp.total > 0 || dirImp.running) && (
+            <div style={{ marginTop: 16 }}>
+              <Progress
+                percent={dirImp.total ? Math.round((dirImp.done / dirImp.total) * 100) : 0}
+                status={dirImp.running ? 'active' : (dirImp.failed ? 'exception' : 'success')}
+                size="small"
+              />
+              <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap', marginTop: 8, fontSize: 13 }}>
+                <span>进度：{dirImp.done}/{dirImp.total}</span>
+                <span style={{ color: 'var(--ok-color, #52c41a)' }}>有效入库：{dirImp.valid || 0}</span>
+                <span>合并：{dirImp.dup || 0}</span>
+                <span style={{ color: 'var(--warn-color, #faad14)' }}>失效：{dirImp.invalid || 0}</span>
+                <span>失败：{dirImp.failed || 0}</span>
+              </div>
+              {!!dirImp.logs?.length && (
+                <div
+                  style={{
+                    marginTop: 8, maxHeight: 140, overflow: 'auto', fontSize: 12,
+                    background: 'var(--ink-0)', padding: 8, borderRadius: 6, whiteSpace: 'pre-wrap',
+                  }}
+                >
+                  {dirImp.logs.slice(-20).join('\n')}
+                </div>
+              )}
+            </div>
+          )}
+        </Modal>
+
+        {view !== 'batch' && batchStatus && (batchStatus.running || batchStatus.total > 0) ? (
+          <button
+            type="button"
+            className={`batch-float ${batchStatus.running ? 'is-running' : ''}`}
+            onClick={() => setView('batch')}
+            aria-label="查看批量导入进度"
+          >
+            <ProgressRing
+              size={40}
+              stroke={5}
+              percent={batchStatus.total
+                ? Math.round(((batchStatus.done || 0) + (batchStatus.failed || 0)) / batchStatus.total * 100)
+                : 0}
+            />
+            <span className="batch-float-text">
+              <span className="batch-float-title">批量导入</span>
+              <span className="batch-float-sub">
+                {batchStatus.done || 0} 成功 · {batchStatus.failed || 0} 失败 · {batchStatus.pending || 0} 排队
+              </span>
+            </span>
+          </button>
+        ) : null}
       </Content>
 
       <Modal
@@ -1572,28 +3307,26 @@ export default function App() {
         <div className="sheet-grabber" aria-hidden="true" />
         <h3 className="sheet-title">选择要登录的账号</h3>
         <p className="sheet-desc">该手机号绑定了 {accounts ? accounts.length : 0} 个账号</p>
-        <div className="account-list">
-          {accounts
-            ? accounts.map((item) => (
-                <button
-                  type="button"
-                  key={item.secUid || item.index}
-                  className="account-item"
-                  disabled={busy === 'select'}
-                  onClick={() => onChooseAccount(item.index)}
-                >
-                  <span className="account-avatar">
-                    {item.avatar ? <img src={item.avatar} alt="" /> : (item.name || '?').slice(0, 1)}
-                  </span>
-                  <span className="account-meta">
-                    <span className="account-name">{item.name}</span>
-                    <span className="account-type">{item.type}账号</span>
-                  </span>
-                  <span className="account-index">#{item.index}</span>
-                </button>
-              ))
-            : null}
-        </div>
+        <List
+          className="account-list"
+          dataSource={accounts || []}
+          rowKey={(item) => item.secUid || item.index}
+          renderItem={(item) => (
+            <List.Item
+              className="account-item"
+              onClick={() => onChooseAccount(item.index)}
+              actions={[<span className="account-index mono" key="idx">#{item.index}</span>]}
+            >
+              <span className="account-avatar">
+                {item.avatar ? <img src={item.avatar} alt="" /> : (item.name || '?').slice(0, 1)}
+              </span>
+              <List.Item.Meta
+                title={<span className="account-name">{item.name}</span>}
+                description={<span className="account-type">{item.type}账号</span>}
+              />
+            </List.Item>
+          )}
+        />
         <Button block size="large" onClick={cancelSelect} className="sheet-cancel">
           取消
         </Button>

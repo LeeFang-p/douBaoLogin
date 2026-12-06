@@ -21,6 +21,7 @@
  */
 
 const crypto = require('node:crypto');
+const { Agent } = require('undici');
 const { getSharedTransport } = require('./browser-transport');
 const { commonTs, LoginError } = require('./passport');
 const { FEISHU_CLIENT_ID } = require('./feishu-login');
@@ -44,6 +45,10 @@ const LARK_WEBVIEW_UA =
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const b64url = (buf) => Buffer.from(buf).toString('base64url');
+
+// 本地 Clash 等代理随时可能退出；全局 fetch 若走环境代理会直接失败。
+// 单独保留一个直连 dispatcher，作为代理请求失败后的兜底通道。
+const DIRECT_DISPATCHER = new Agent({ connect: { timeout: 15_000 } });
 
 function parseUser(data) {
   const raw = data && typeof data === 'object' ? data : {};
@@ -142,7 +147,7 @@ class FeishuQrLogin {
   }
 
   /** lark/login 换豆包会话 + 落盘登记（手动粘贴回跳与自动扫码共用）。 */
-  async #doExchange({ code, redirectUri, verifier, cookieFile } = {}) {
+  async #doExchange({ code, redirectUri, verifier, cookieFile, profileDir } = {}) {
     if (!code) throw new LoginError('缺少飞书授权 code', 'NO_CODE');
     const form = {
       code,
@@ -150,7 +155,7 @@ class FeishuQrLogin {
       redirect_uri: redirectUri,
       code_verifier: verifier,
     };
-    const transport = getSharedTransport({ profileDir: this.profileDir });
+    const transport = getSharedTransport({ profileDir: profileDir || this.profileDir });
     const target = `https://accounts.doubao.com${LARK_LOGIN_PATH}?${SDK_PARAMS}&ts=${commonTs()}`;
     this.log('[飞书扫码] 正在用授权 code 换取豆包会话…');
     const { status, text } = await transport.request({ url: target, method: 'POST', form });
@@ -182,7 +187,7 @@ class FeishuQrLogin {
     const file = cookieFile || this.pending?.cookieFile || 'doubao_cookies.json';
     let accountId = '';
     if (typeof this.onAccount === 'function') {
-      accountId = await this.onAccount({ user, cookies, cookieFile: file }).catch((err) => {
+      accountId = await this.onAccount({ user, cookies, cookieFile: file, loginMethod: 'feishu_qr' }).catch((err) => {
         this.log(`[飞书扫码] 账号登记失败：${err.message}`);
         return '';
       });
@@ -202,12 +207,23 @@ class FeishuQrLogin {
    * 自动扫码：用飞书接码登录保存的会话密钥（suite_session_key = 飞书 web `session` cookie，
    * 已由抓包证实）自动完成飞书 OAuth authorize → code → lark/login，全程无需人工扫码。
    * token 为豆包 get_qrcode 下发的二维码 token，贯穿 redirect_uri 让 check_qrconnect 变 confirmed。
+   * cookies 为可选的全量 Cookie 罐（飞书 App 登录全程累积），优先使用；仅传 sessionKey 时走旧逻辑。
    */
-  async autoScan({ token, sessionKey, cookieFile } = {}) {
+  async autoScan({ token, sessionKey, cookieFile, profileDir, cookies } = {}) {
     if (!token) throw new LoginError('缺少豆包二维码 token', 'NO_TOKEN');
-    if (!sessionKey) {
+    const effectiveProfile = profileDir || this.profileDir;
+    // 组装登录态 Cookie：全量罐优先，suite_session_key 兜底补 session / session_list
+    const jar = { ...(cookies || {}) };
+    if (sessionKey) {
+      jar.session = jar.session || sessionKey;
+      jar.session_list = jar.session_list || sessionKey;
+    }
+    if (!Object.keys(jar).length) {
       throw new LoginError('缺少飞书会话密钥，请先完成「飞书接码」登录', 'NO_FEISHU_SESSION');
     }
+    const cookieHeader = Object.entries(jar)
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
 
     const verifier = crypto.randomUUID();
     const challenge = b64url(crypto.createHash('sha256').update(verifier).digest());
@@ -223,43 +239,129 @@ class FeishuQrLogin {
       `&scope=${encodeURIComponent('doubao:userinfo:readonly')}`;
 
     this.log('[自动扫码] 用飞书会话自动完成 OAuth 授权…');
-    let res;
-    try {
-      res = await fetch(authorizeUrl, {
-        headers: {
-          cookie: `session=${sessionKey}; session_list=${sessionKey}`,
-          'user-agent': LARK_WEBVIEW_UA,
-          accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          referer: 'https://www.doubao.com/',
-        },
-        redirect: 'manual',
-        signal: AbortSignal.timeout(20 * 1000),
-      });
-    } catch (err) {
-      throw new LoginError(`飞书授权请求失败：${err.message}`, 'AUTHORIZE_FAILED');
+
+    // 路径 A：部分会话 authorize 会直接 302 回跳带 code（旧链路）。
+    // 依次尝试多个 UA：会话可能与签发时的端类型绑定（App WebView / 桌面浏览器）。
+    let code = '';
+    let authorizeStatus = 0;
+    const uaList = [LARK_WEBVIEW_UA,
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36'];
+    for (const ua of uaList) {
+      try {
+        const options = {
+          headers: {
+            cookie: cookieHeader,
+            'user-agent': ua,
+            accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            referer: 'https://www.doubao.com/',
+          },
+          redirect: 'manual',
+        };
+        let res;
+        try {
+          res = await fetch(authorizeUrl, { ...options, signal: AbortSignal.timeout(20 * 1000) });
+        } catch (proxyErr) {
+          // 环境代理可能已退出：立即用直连重试一次，避免整条一键登录链路被代理拖垮
+          res = await fetch(authorizeUrl, {
+            ...options,
+            dispatcher: DIRECT_DISPATCHER,
+            signal: AbortSignal.timeout(20 * 1000),
+          });
+        }
+        authorizeStatus = res.status;
+        const location = res.headers.get('location');
+        if (location) {
+          try {
+            // Location 可能是相对路径，必须带 base 解析
+            code = new URL(location, 'https://accounts.feishu.cn/').searchParams.get('code') || '';
+            if (!code && new URL(location, 'https://accounts.feishu.cn/').pathname.includes('/accounts/page/login')) {
+              this.log('[自动扫码] authorize 302 到登录页（当前 UA 会话不被认可），换 UA 重试…');
+              continue;
+            }
+          } catch {
+            /* 非 URL 回跳 */
+          }
+          if (code) break;
+        } else if (res.status === 200) {
+          // 200 说明落在确认页/授权页，交给路径 B 处理
+          break;
+        }
+      } catch (err) {
+        this.log(`[自动扫码] 直连授权请求异常：${err.message}`);
+      }
     }
 
-    const location = res.headers.get('location');
-    if (!location) {
-      throw new LoginError(
-        `飞书授权未回跳（HTTP ${res.status}），飞书会话可能已失效，请重新「飞书接码」登录后再试`,
-        'NO_REDIRECT',
-      );
-    }
-    let code = '';
-    try {
-      code = new URL(location).searchParams.get('code') || '';
-    } catch {
-      /* 非 URL 回跳 */
-    }
+    // 路径 B：飞书 Web 注册的新会话会返回「确认页」而非自动回跳，需要浏览器上下文
+    // 显式 POST /authen/v1/confirm（依赖页面 JS 生成的 open_csrf_token，纯 HTTP 拿不到）。
+    // 依据 exe 的 WebView2 授权流程还原。
     if (!code) {
-      throw new LoginError(
-        '飞书授权回跳缺少 code，会话可能已失效，请重新「飞书接码」登录',
-        'NO_CODE',
-      );
+      this.log('[自动扫码] 飞书返回确认页，改用浏览器通道完成授权确认…');
+      const transport = getSharedTransport({ profileDir: effectiveProfile });
+
+      // 1) 把飞书登录态全量注入 feishu.cn 域（仅 session 会不够，服务端会踢回登录页）
+      await transport.setCookiesForDomain(jar, '.feishu.cn');
+
+      // 2) 在浏览器里打开授权页，让页面 JS 生成 flow key / csrf
+      await transport.navigateAny(authorizeUrl, 6000);
+      const html = (await transport.outerHtml()) || '';
+      const flowMatch = html.match(/"X-Auth-Flow-Key"\s*:\s*"([^"]+)"/);
+      const uidMatch = html.match(/"user_id"\s*:\s*"(\d+)"/);
+      const feCookies = await transport.cookiesForDomain('feishu.cn');
+      const csrf = feCookies.open_csrf_token || '';
+
+      if (!flowMatch) {
+        throw new LoginError(
+          `浏览器授权页未找到 X-Auth-Flow-Key（HTTP ${authorizeStatus}），飞书会话可能已失效`,
+          'NO_FLOW_KEY',
+        );
+      }
+      if (!csrf) {
+        throw new LoginError('未获取到 open_csrf_token，无法完成授权确认', 'NO_CSRF');
+      }
+
+      // 3) 浏览器上下文发 confirm（exe IL 还原的精确 body / headers）
+      const confirmBody = JSON.stringify({
+        app_id: FEISHU_CLIENT_ID,
+        user_id: uidMatch ? uidMatch[1] : '',
+        scope:
+          'auth:user.id:read doubao:suitemanagement:manage doubao:userinfo:readonly offline_access',
+      });
+      const confirm = await transport.pageFetch({
+        url: 'https://accounts.feishu.cn/open-apis/authen/v1/confirm',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Auth-Flow-Key': flowMatch[1],
+          'open-csrf-token': csrf,
+        },
+        body: confirmBody,
+      });
+      let payload = {};
+      try {
+        payload = JSON.parse(confirm.text || '{}');
+      } catch {
+        /* ignore */
+      }
+      if (payload.code !== 0 || !payload.data || !payload.data.redirect_uri) {
+        throw new LoginError(
+          `飞书授权确认失败：${payload.message || String(confirm.text || '').slice(0, 120)}`,
+          'CONFIRM_FAILED',
+        );
+      }
+      const callback = String(payload.data.redirect_uri).replace(/\\u0026/g, '&');
+      try {
+        code = new URL(callback).searchParams.get('code') || '';
+      } catch {
+        /* ignore */
+      }
+      if (!code) {
+        throw new LoginError('授权确认回跳缺少 code，请稍后重试', 'NO_CODE');
+      }
+      this.log('[自动扫码] 浏览器授权确认完成，已拿到 code');
     }
+
     this.log('[自动扫码] 已拿到飞书授权 code，正在换取豆包会话…');
-    return this.#doExchange({ code, redirectUri, verifier, cookieFile });
+    return this.#doExchange({ code, redirectUri, verifier, cookieFile, profileDir: effectiveProfile });
   }
 
   /**

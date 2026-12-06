@@ -1,0 +1,770 @@
+# -*- coding: utf-8 -*-
+"""画布视频生成 CLI 桥（纯 API，不走 CDP）：给 node-app 的 video-generator.js 调用。
+
+与 video_generate_cli.py 输出契约完全一致，Node 侧可无缝切换。
+
+链路（2026-12-06 抓包实证）：
+  POST /creativity/canvas_workspace/doc/create        建画布 → cws + conversation_id
+  POST /creativity/canvas_workspace/doc/get           取 idgen_session（节点 id 前缀）
+  POST /alice/resource/prepare_upload                 STS 凭证
+  GET  /top/v1?Action=ApplyImageUpload                上传地址
+  POST https://{tos}/upload/v1/{uri}                  直传二进制
+  POST /top/v1?Action=CommitImageUpload               提交
+  POST /creativity/canvas_workspace/doc/actions       建视频生成器节点(type=101)
+  POST /creativity/canvas_workspace/tool/exec         提交生成（★唯一需要风控签名的接口）
+  POST /creativity/canvas_workspace/doc/get           轮询（item_ids 只拉单节点）
+  成品：asset.video_info.video_model.video_list.video_1.main_url（base64，lr=unwatermarked）
+
+签名：/creativity/canvas_workspace/tool/exec 强制风控签名。浏览器用 a_bogus，
+      服务端同样接受 X-Bogus（实测等价），由 canvas-sign/sign_xbogus.js 本地离线计算。
+
+用法：
+  python canvas_video_cli.py \
+    --cookies <cookies.json> --prompt "..." \
+    --model seedance_v2.0 --duration 15 --ratio 16:9 --wait 900 \
+    --out-dir <dir> --base doubao_canvas \
+    --progress <progress.json> --result <result.json> \
+    [--ref-image a.jpg] [--ref-video a.mp4]
+"""
+
+import argparse
+import base64
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import time
+import uuid
+import zlib
+from pathlib import Path
+
+import httpx
+
+HERE = Path(__file__).resolve().parent
+SIGN_SCRIPT = HERE / "canvas-sign" / "sign_xbogus.js"
+# 常驻签名服务（sign-server.mjs）：DOUBAO_SIGNER_URL 可指向别处，DOUBAO_SIGNER_URL=off 彻底禁用走子进程
+_SIGNER_URL_ENV = os.environ.get("DOUBAO_SIGNER_URL", "http://127.0.0.1:3009/sign").strip()
+SIGNER_URL = _SIGNER_URL_ENV if _SIGNER_URL_ENV.lower() != "off" else ""
+_SIGNER_DISABLED = not SIGNER_URL
+
+BASE = "https://www.doubao.com"
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
+)
+
+CANVAS_TYPE_VIDEO = 50          # 画布类型：视频生成
+ITEM_TYPE_VIDEO = 102           # 节点类型：视频/视频生成器
+TRIGGER_SCENE = "infinite_canvas_video_generator"
+DEFAULT_DEVICE_ID = "7715323918311425555"
+DEFAULT_WEB_ID = "7715835148335679012"
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+class Progress:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.t0 = time.time()
+        self.state = {}
+
+    def write(self, **kw):
+        self.state.update(kw)
+        self.state["elapsed"] = int(time.time() - self.t0)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+            tmp.write_text(json.dumps(self.state, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except Exception:
+            pass
+
+
+class ResultWriter:
+    def __init__(self, path):
+        self.path = Path(path)
+
+    def write(self, obj):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.path)
+
+
+def image_size(path):
+    """读 PNG/JPEG/WEBP 头拿宽高，避免依赖 PIL。"""
+    try:
+        data = Path(path).read_bytes()
+    except Exception:
+        return 0, 0
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        w, h = struct.unpack(">II", data[16:24])
+        return int(w), int(h)
+    if data[:2] == b"\xff\xd8":  # JPEG
+        i = 2
+        while i < len(data) - 9:
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            marker = data[i + 1]
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                h, w = struct.unpack(">HH", data[i + 5:i + 9])
+                return int(w), int(h)
+            seg = struct.unpack(">H", data[i + 2:i + 4])[0]
+            i += 2 + seg
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return 0, 0
+    return 0, 0
+
+
+class CanvasClient:
+    def __init__(self, cookies, device_id, web_id, proxy=None):
+        self.cookies = cookies
+        self.device_id = device_id
+        self.web_id = web_id
+        self.http = httpx.Client(
+            timeout=httpx.Timeout(120.0, connect=30.0),
+            follow_redirects=True,
+            proxy=proxy or None,
+            # 直连时不要读系统代理（本机 Clash 设了 HTTPS_PROXY，会劫持请求卡在 submitting）
+            trust_env=bool(proxy),
+        )
+        self._sign_cache = None
+
+    # ---------------- 基础设施 ----------------
+    def _params(self):
+        return {
+            "version_code": "20800",
+            "language": "zh",
+            "device_platform": "web",
+            "doubao_device_platform": "web",
+            "aid": "497858",
+            "os": "windows",
+            "real_aid": "497858",
+            "pkg_type": "release_version",
+            "device_id": self.device_id,
+            "pc_version": "3.48.5",
+            "doubao_pc_version": "3.48.5",
+            "web_id": self.web_id,
+            "tea_uuid": self.web_id,
+            "region": "CN",
+            "sys_region": "CN",
+            "samantha_web": "1",
+            "web_platform": "browser",
+            "use-olympus-account": "1",
+            "web_tab_id": str(uuid.uuid4()),
+        }
+
+    def _headers(self, cws=None):
+        return {
+            "User-Agent": UA,
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/plain, */*",
+            "Origin": BASE,
+            "Referer": f"{BASE}/canvas/{cws}" if cws else f"{BASE}/chat/",
+            "Cookie": "; ".join(f"{k}={v}" for k, v in self.cookies.items()),
+            "x-tt-passport-csrf-token": (
+                self.cookies.get("passport_csrf_token")
+                or self.cookies.get("passport_csrf_token_default")
+                or ""
+            ),
+        }
+
+    def post(self, path, payload, cws=None, signed=False, timeout=120.0):
+        params = self._params()
+        if signed:
+            params["X-Bogus"] = self.signature()
+        r = self.http.post(
+            BASE + path,
+            params=params,
+            content=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=self._headers(cws),
+            timeout=timeout,
+        )
+        body = r.text
+        if not body.strip():
+            # 空响应 = 被风控拦截（源站 200 + text/plain + 0 字节）
+            raise CanvasError("risk", f"{path} 返回空响应（风控拦截），HTTP {r.status_code}")
+        try:
+            return r.json()
+        except Exception:
+            raise CanvasError("error", f"{path} 返回非 JSON（HTTP {r.status_code}）：{body[:300]}")
+
+    def signature(self):
+        """本地用 webmssdk 算 X-Bogus（服务端与 a_bogus 等价）。
+
+        两级策略（2026-12-06 按 website 项目架构升级）：
+          ① 优先调常驻签名服务 sign-server.mjs（http://127.0.0.1:3009/sign，
+             env DOUBAO_SIGNER_URL 可覆盖），毫秒级；
+          ② 服务未启动/超时则回退一次性子进程 sign_xbogus.js（原路径，1~2s）。
+        """
+        # ① 常驻服务
+        if not _SIGNER_DISABLED:
+            try:
+                r = httpx.post(SIGNER_URL, json={}, timeout=3.0)
+                if r.status_code == 200:
+                    sig = str(r.json().get("X-Bogus", "")).strip()
+                    if sig:
+                        self._sign_cache = sig
+                        return sig
+            except Exception:
+                pass  # 服务不在：静默回退子进程
+        # ② 一次性子进程（兜底）
+        if not SIGN_SCRIPT.exists():
+            raise CanvasError("risk", f"签名脚本缺失：{SIGN_SCRIPT}")
+        try:
+            p = subprocess.run(
+                ["node", str(SIGN_SCRIPT)],
+                capture_output=True, text=True, timeout=60,
+            )
+        except Exception as e:
+            raise CanvasError("risk", f"签名进程启动失败：{e}")
+        sig = (p.stdout or "").strip()
+        if p.returncode != 0 or not sig:
+            raise CanvasError("risk", f"签名生成失败：{(p.stderr or '')[:300]}")
+        self._sign_cache = sig
+        return sig
+
+    # ---------------- 画布 ----------------
+    def create_workspace(self, title="自动生成"):
+        ext = json.dumps(
+            {"agent_task_param": json.dumps({"runtime_type": 1}), "mode_id": "3",
+             "model_item_key": "9", "reasoning_effort": "8"}, ensure_ascii=False)
+        j = self.post("/creativity/canvas_workspace/doc/create",
+                      {"req": {"conversation_id": "0", "title": title,
+                               "initial_assets": [], "create_new_conversation": True,
+                               "conversation_init_ext": ext}})
+        self._check(j, "doc/create")
+        d = j["data"]
+        return d["snapshot"]["canvas_workspace_id"], d["conversation_id"]
+
+    def get_idgen(self, cws, conv):
+        j = self.post("/creativity/canvas_workspace/doc/get",
+                      {"req": {"conversation_id": conv, "canvas_workspace_id": cws,
+                               "need_idgen_session": True}}, cws=cws)
+        self._check(j, "doc/get(idgen)")
+        d = j["data"]
+        return d.get("idgen_session"), (d.get("snapshot") or {}).get("version")
+
+    def add_video_node(self, cws, conv, idgen, version):
+        item_id = f"{self._rand8()}-{idgen}-0202"
+        action = {
+            "type": 101, "base_version": "0",
+            "target_item": {
+                "id": item_id, "type": ITEM_TYPE_VIDEO, "title": "视频", "frame_id": "",
+                "transform": {"x": 0, "y": 0, "width": 2048, "height": 2048,
+                              "rotation": 0, "z_index": 0,
+                              "flip_horizontal": False, "flip_vertical": False},
+                "status": 1, "version": 1, "created_by": 2, "ext": {},
+                "asset": {"asset_key": "", "asset_short_url": "", "type": 2,
+                          "ext": {}, "status": 0, "video_info": {}},
+            },
+        }
+        j = self.post("/creativity/canvas_workspace/doc/actions",
+                      {"req": {"canvas_workspace_id": cws, "workspace_version": str(version),
+                               "actions": [action]}}, cws=cws)
+        self._check(j, "doc/actions")
+        d = j["data"] or {}
+        return item_id, d.get("workspace_version") or version
+
+    # ---------------- 素材上传 ----------------
+    def upload_image(self, path):
+        """图片：prepare_upload(rt=2) → ApplyImageUpload → PUT → Commit，返回 tos uri。"""
+        data = Path(path).read_bytes()
+        name = Path(path).name
+        ext = name.rsplit(".", 1)[-1].lower() if "." in name else "jpg"
+        crc = format(zlib.crc32(data) & 0xFFFFFFFF, "08x")
+
+        j = self.post("/alice/resource/prepare_upload",
+                      {"tenant_id": "5", "scene_id": "5", "resource_type": 2})
+        self._check(j, "prepare_upload(image)")
+        d = j["data"]
+        service_id = d["service_id"]
+        tok = d["upload_auth_token"]
+
+        apply_url = (
+            f"{BASE}/top/v1?Action=ApplyImageUpload&Version=2018-08-01"
+            f"&ServiceId={service_id}&NeedFallback=true"
+            f"&FileSize={len(data)}&FileExtension=.{ext}&s=jdnfglwfkl"
+        )
+        r = self.http.get(apply_url, headers=self._aws_headers("GET", apply_url, "", tok))
+        body = r.json()
+        res = body.get("Result")
+        if not res:
+            err = (body.get("ResponseMetadata") or {}).get("Error") or {}
+            raise CanvasError("error", f"ApplyImageUpload 失败：{err.get('Code')} {err.get('Message')}")
+        addr = res["UploadAddress"]
+        store = addr["StoreInfos"][0]
+        store_uri, tos_auth, session_key = store["StoreUri"], store["Auth"], addr["SessionKey"]
+        hosts = addr.get("UploadHosts") or ["tos-mya2lf.vodupload.com"]
+
+        up = self.http.post(
+            f"https://{hosts[0]}/upload/v1/{store_uri}",
+            content=data,
+            headers={"Authorization": tos_auth, "Content-CRC32": crc},
+            timeout=httpx.Timeout(300.0, connect=30.0),
+        )
+        try:
+            upj = up.json()
+        except Exception:
+            raise CanvasError("error", f"TOS 上传返回非 JSON：{up.text[:200]}")
+        if upj.get("code") != 2000:
+            raise CanvasError("error", f"TOS 上传失败：{upj.get('message', upj)}")
+
+        commit_url = f"{BASE}/top/v1?Action=CommitImageUpload&Version=2018-08-01&ServiceId={service_id}"
+        cbody = json.dumps({"SessionKey": session_key})
+        hh = self._aws_headers("POST", commit_url, cbody, tok)
+        hh["Content-Type"] = "application/json"
+        cr = self.http.post(commit_url, content=cbody, headers=hh)
+        cj = cr.json()
+        results = (cj.get("Result") or {}).get("Results") or []
+        if not results or results[0].get("UriStatus") != 2000:
+            raise CanvasError("error", f"CommitImageUpload 失败：{str(cj)[:300]}")
+
+        w, h = image_size(path)
+        # 注册资源：抓包里上传完必须 register 一次（scene_id=148），否则提交生成时
+        # 服务端拿不到资源归属，会直接回「生成失败，请重试」
+        import hashlib
+        fmt = {"jpg": "jpeg", "jpeg": "jpeg", "png": "png", "webp": "webp"}.get(ext, ext)
+        reg = self.post("/alice/resource/register", {
+            "tenant_id": 5,
+            "scene_id": 148,
+            "resource_list": [{
+                "uri": store_uri,
+                "resource_type": 2,
+                "meta": {"image_meta": {
+                    "data": {"md5": hashlib.md5(data).hexdigest(), "identifier": str(uuid.uuid4())},
+                    "parse_extra": {},
+                    "image_info": {"width": w, "height": h, "format": fmt,
+                                   "size": len(data), "file_name": name},
+                }},
+            }],
+        })
+        rid = None
+        if isinstance(reg, dict) and reg.get("code") == 0:
+            rid = ((reg.get("data") or {}).get(store_uri) or {}).get("resource_id")
+        else:
+            # 注册失败不阻断：提交时 attachments 只引用 uri，实测非必需
+            log(f"[warn] 资源注册未成功（继续）：{reg.get('code') if isinstance(reg, dict) else reg} "
+                f"{reg.get('msg') if isinstance(reg, dict) else ''}")
+        log(f"图片已上传：{store_uri} ({w}x{h}) resource_id={rid or '-'}")
+        return {"uri": store_uri, "width": w, "height": h, "name": name, "resource_id": rid}
+
+    def upload_video(self, path):
+        """视频：prepare_upload(rt=4, tenant=4/scene=133) → VOD ApplyUpload → PUT → Commit。"""
+        data = Path(path).read_bytes()
+        name = Path(path).name
+        crc = format(zlib.crc32(data) & 0xFFFFFFFF, "08x")
+
+        j = self.post("/alice/resource/prepare_upload",
+                      {"tenant_id": "4", "scene_id": "133", "resource_type": 4})
+        self._check(j, "prepare_upload(video)")
+        d = j["data"]
+        service_id = d["service_id"]
+        tok = d["upload_auth_token"]
+
+        apply_url = (
+            f"{BASE}/top/v1?Action=ApplyUpload&Version=2021-01-01"
+            f"&ServiceId={service_id}&FileSize={len(data)}&FileType=video"
+        )
+        r = self.http.get(apply_url, headers=self._aws_headers("GET", apply_url, "", tok))
+        body = r.json()
+        res = body.get("Result")
+        if not res:
+            err = (body.get("ResponseMetadata") or {}).get("Error") or {}
+            raise CanvasError("error", f"ApplyUpload(video) 失败：{err.get('Code')} {err.get('Message')}")
+        store_uri = res.get("StoreUri") or (res.get("InnerUploadAddress") or {}).get("StoreInfos", [{}])[0].get("StoreUri")
+        session_key = res.get("SessionKey")
+        auth = res.get("Auth") or (res.get("InnerUploadAddress") or {}).get("StoreInfos", [{}])[0].get("Auth")
+        hosts = res.get("UploadHosts") or ["vodupload.com"]
+
+        up = self.http.post(
+            f"https://{hosts[0]}/upload/v1/{store_uri}",
+            content=data,
+            headers={"Authorization": auth or "", "Content-CRC32": crc},
+            timeout=httpx.Timeout(600.0, connect=30.0),
+        )
+        try:
+            upj = up.json()
+        except Exception:
+            raise CanvasError("error", f"VOD 上传返回非 JSON：{up.text[:200]}")
+        if upj.get("code") not in (2000, 0):
+            raise CanvasError("error", f"VOD 上传失败：{upj.get('message', upj)}")
+
+        commit_url = f"{BASE}/top/v1?Action=CommitUpload&Version=2021-01-01&ServiceId={service_id}"
+        cbody = json.dumps({"SessionKey": session_key})
+        hh = self._aws_headers("POST", commit_url, cbody, tok)
+        hh["Content-Type"] = "application/json"
+        cr = self.http.post(commit_url, content=cbody, headers=hh)
+        cj = cr.json()
+        vid = (((cj.get("Result") or {}).get("Results") or [{}])[0] or {}).get("Vid") or ""
+        if not vid:
+            # 兜底：从 store_uri 里推 vid
+            vid = (store_uri or "").rsplit("/", 1)[-1]
+        log(f"视频已上传：vid={vid}")
+        return {"vid": vid, "store_uri": store_uri, "name": name}
+
+    def _aws_headers(self, method, url, body, tok):
+        from doubao_client import _aws_sign_v4  # 复用现有的 AWS V4 签名
+        return _aws_sign_v4(method, url, body, tok["access_key"], tok["secret_key"], tok["session_token"])
+
+    # ---------------- 提交与轮询 ----------------
+    def submit(self, cws, conv, item_id, version, prompt, model, duration, ratio, attachments):
+        rid = f"canvas-video:{item_id}:{uuid.uuid4()}"
+        payload = {"req": {
+            "canvas_workspace_id": cws,
+            "biding_item": {
+                "id": item_id, "type": ITEM_TYPE_VIDEO, "title": "视频",
+                "transform": {"x": 0, "y": 0, "width": 2048, "height": 2048,
+                              "rotation": 0, "z_index": 0,
+                              "flip_horizontal": False, "flip_vertical": False},
+                "status": 1, "version": 1, "created_by": 2, "ext": {},
+                "asset": {"asset_key": "", "asset_short_url": "", "type": 2,
+                          "ext": {}, "status": 0, "video_info": {}},
+            },
+            "execute_request": {
+                "request_id": rid,
+                "operation": {
+                    "canvas_type": CANVAS_TYPE_VIDEO,
+                    "generate_type": 1,
+                    "prompt": prompt,
+                    "attachments": attachments,
+                    "use_model": model,
+                    "video_param": {"duration": duration, "ratio": ratio},
+                },
+                "canvas_context": {"conversation_id": conv, "trigger_scene": TRIGGER_SCENE},
+            },
+            "callback_args": str(uuid.uuid4()),
+            "workspace_version": str(version),
+        }}
+        j = self.post("/creativity/canvas_workspace/tool/exec", payload, cws=cws, signed=True, timeout=180.0)
+        self._check(j, "tool/exec")
+        d = j["data"] or {}
+        snap = d.get("task_snapshot") or {}
+        log(f"已提交：canvas_id={snap.get('canvas_id')} task_status={snap.get('task_status')}")
+        return {"request_id": rid, "task": snap, "workspace_version": d.get("workspace_version")}
+
+    def poll(self, cws, conv, item_id, wait_s, interval_s, progress):
+        t0 = time.time()
+        while time.time() - t0 < wait_s:
+            try:
+                j = self.post("/creativity/canvas_workspace/doc/get",
+                              {"req": {"conversation_id": conv, "canvas_workspace_id": cws,
+                                       "item_ids": [item_id], "need_idgen_session": False}},
+                              cws=cws, timeout=60.0)
+            except CanvasError as e:
+                log(f"轮询异常（继续）：{e}")
+                time.sleep(interval_s)
+                continue
+            if j.get("code") == 0:
+                items = ((j["data"].get("snapshot") or {}).get("doc") or {}).get("items") or {}
+                it = items.get(item_id) or {}
+                asset = it.get("asset") or {}
+                vi = asset.get("video_info") or {}
+                if vi:
+                    return {"video_info": vi, "meta": asset.get("meta") or {}}
+                # 服务端已判失败时立即退出，不能干等到超时（实测 gen_task_info.code=3
+                # 「生成失败，请重试」，此前会空转满 --wait 才报超时，白占账号）
+                gt = asset.get("gen_task_info") or {}
+                gcode = gt.get("code")
+                if gcode not in (None, 0):
+                    gmsg = gt.get("message") or f"生成失败(code={gcode})"
+                    raise CanvasError(
+                        "render_failed" if gcode == 3 else "error",
+                        f"画布任务失败：{gmsg}（code={gcode}）",
+                    )
+                key = asset.get("asset_key") or ""
+                progress.write(phase="rendering", vid="", note=("排队中" if not key else "渲染中"))
+            time.sleep(interval_s)
+        raise CanvasError("server_busy", f"轮询 {wait_s}s 未出片")
+
+    # ---------------- 工具 ----------------
+    @staticmethod
+    def _rand8():
+        import random
+        import string
+        return "".join(random.choices(string.ascii_letters + string.digits, k=8))
+
+    @staticmethod
+    def _map_code(code, msg):
+        """画布接口错误码 → 与 video-generator/classify_error 对齐的稳定错误码。"""
+        text = f"{code} {msg}"
+        if code in (710012000, 710012001, 710012002) or "不合法" in text or "登录已过期" in text:
+            return "auth"
+        if any(k in text for k in ("额度", "配额", "quota", "次数已用完", "已达上限")):
+            return "daily_quota"
+        if any(k in text for k in ("付费", "会员", "订阅", "paid")):
+            return "paid_wall"
+        if any(k in text for k in ("繁忙", "busy", "限流", "rate limit", "710022004", "710022002")):
+            return "server_busy"
+        if any(k in text for k in ("风控", "risk", "验证", "2156", "shark")):
+            return "risk"
+        if any(k in text for k in ("审核", "违规", "敏感", "内容不合规")):
+            return "content_rejected"
+        return "error"
+
+    @staticmethod
+    def _check(j, where):
+        if not isinstance(j, dict):
+            raise CanvasError("error", f"{where} 返回异常：{j}")
+        code = j.get("code")
+        if code == 0:
+            return
+        msg = j.get("msg") or j.get("message") or ""
+        raise CanvasError(CanvasClient._map_code(code, msg), f"{where} 失败：code={code} {msg}")
+
+
+class CanvasError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--cookies", required=True)
+    ap.add_argument("--prompt", required=True)
+    ap.add_argument("--model", default="seedance_v2.0")
+    ap.add_argument("--duration", type=int, default=15)
+    ap.add_argument("--ratio", default="16:9")
+    ap.add_argument("--wait", type=int, default=900)
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--base", default="doubao_canvas")
+    ap.add_argument("--progress", required=True)
+    ap.add_argument("--result", required=True)
+    ap.add_argument("--device-id", default="")
+    ap.add_argument("--web-id", default="")
+    ap.add_argument("--proxy", default="")
+    ap.add_argument("--poll-interval", type=int, default=10)
+    ap.add_argument("--ref-image", action="append", default=[], help="参考图路径，可多次")
+    ap.add_argument("--ref-video", action="append", default=[], help="参考视频路径，可多次")
+    # 雨云 OSS 托管（与 video_generate_cli.py 对齐）：不传参则读 oss-config.json
+    ap.add_argument("--oss-endpoint", default="", help="OSS 端点，缺省读 oss-config.json")
+    ap.add_argument("--oss-bucket", default="")
+    ap.add_argument("--oss-ak", default="")
+    ap.add_argument("--oss-sk", default="")
+    ap.add_argument("--no-oss", action="store_true", help="跳过 OSS 上传")
+    args = ap.parse_args()
+
+    progress = Progress(args.progress)
+    result = ResultWriter(args.result)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        ck = json.loads(Path(args.cookies).read_text(encoding="utf-8"))
+        if isinstance(ck, dict) and isinstance(ck.get("cookies"), dict):
+            ck = ck["cookies"]
+    except Exception as e:
+        result.write({"ok": False, "code": "error", "error": f"cookies 读取失败：{e}"})
+        return 2
+
+    device_id = args.device_id or ck.get("_device_id") or DEFAULT_DEVICE_ID
+    web_id = args.web_id or ck.get("_web_id") or DEFAULT_WEB_ID
+
+    # 代理处理：与 video_generate_cli.py 的约定一致 —— "--proxy direct" 表示强制直连，
+    # 需要清掉本机系统级 HTTPS_PROXY（Clash 会劫持），否则 httpx trust_env 会走本地代理卡住。
+    proxy_val = None
+    if args.proxy and args.proxy.strip().lower() == "direct":
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                  "http_proxy", "https_proxy", "all_proxy"):
+            os.environ.pop(k, None)
+        os.environ["NO_PROXY"] = "*"
+        os.environ["no_proxy"] = "*"
+    elif args.proxy:
+        proxy_val = args.proxy.strip()
+
+    cli = CanvasClient(ck, device_id, web_id, proxy=proxy_val)
+
+    progress.write(phase="submitting", note="创建画布")
+    try:
+        cws, conv = cli.create_workspace()
+        progress.write(phase="submitting", conversationId=conv, note="画布已创建")
+        log(f"画布：{cws}  会话：{conv}")
+
+        idgen, version = cli.get_idgen(cws, conv)
+        item_id, version = cli.add_video_node(cws, conv, idgen, version)
+        log(f"节点：{item_id}  version={version}")
+
+        attachments = []
+        for p in args.ref_image:
+            if not Path(p).exists():
+                log(f"参考图不存在，跳过：{p}")
+                continue
+            info = cli.upload_image(p)
+            attachments.append({"attachment_type": 1,
+                                "image": {"uri": info["uri"], "width": info["width"], "height": info["height"]}})
+        for p in args.ref_video:
+            if not Path(p).exists():
+                log(f"参考视频不存在，跳过：{p}")
+                continue
+            info = cli.upload_video(p)
+            attachments.append({"attachment_type": 2, "video": {"vid": info["vid"]}})
+
+        sub = cli.submit(cws, conv, item_id, version, args.prompt,
+                         args.model, args.duration, args.ratio, attachments)
+        progress.write(phase="rendering", conversationId=conv, vid="", note="已提交渲染")
+
+        got = cli.poll(cws, conv, item_id, args.wait, args.poll_interval, progress)
+        vi = got["video_info"]
+        meta = got["meta"]
+
+        vid = vi.get("vid") or ""
+        url = pick_unwatermarked(vi)
+        if not url:
+            raise CanvasError("error", "成品里没有可用视频地址")
+        poster = vi.get("poster_url") or ""
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+
+        # 2026-12-06 用户要求：OSS 拉取 CDN 直连，不经过本地。
+        # 雨云 OSS（S3 兼容）没有服务端回源接口，这里用内存级管道实现
+        # 「CDN → OSS」流式转发：本地零落盘、零磁盘占用（见 oss_uploader.transfer_file）。
+        # OSS 不可用/失败时回退旧的本地下载路径，保证任务不因托管失败而丢成品。
+        oss_url, oss_key, oss_expires_at, oss_cover_url = "", "", 0, ""
+        video_path, cover_path = "", ""
+
+        def _oss_cfg():
+            from oss_uploader import load_config
+            cfg = load_config(
+                endpoint=args.oss_endpoint, bucket=args.oss_bucket,
+                access_key=args.oss_ak, secret_key=args.oss_sk,
+            )
+            return cfg if (cfg.get("bucket") and cfg.get("access_key")) else None
+
+        cfg_oss = None if args.no_oss else _oss_cfg()
+        if cfg_oss:
+            try:
+                import asyncio as _asyncio
+                import datetime as _dt
+                from oss_uploader import transfer_file, presigned_get
+                region_ = cfg_oss.get("region") or "cn-nb2"
+                vkey = f"doubao-video/{args.base}/{args.base}_{stamp}.mp4"
+                ckey = f"doubao-video/{args.base}/{args.base}_{stamp}.jpg"
+
+                async def _pipe():
+                    st, _et, err = await transfer_file(
+                        cfg_oss["endpoint"], cfg_oss["bucket"], vkey, url,
+                        cfg_oss["access_key"], cfg_oss["secret_key"], region=region_,
+                        proxy=cfg_oss.get("proxy") or "")
+                    if st >= 300:
+                        raise RuntimeError(f"视频转存 HTTP {st}: {err}")
+                    vurl = presigned_get(
+                        cfg_oss["endpoint"], cfg_oss["bucket"], vkey,
+                        cfg_oss["access_key"], cfg_oss["secret_key"],
+                        region=region_, expires=604800,
+                        download_name=f"{args.base}_{stamp}.mp4")
+                    curl_ = ""
+                    if poster:
+                        st2, _et2, err2 = await transfer_file(
+                            cfg_oss["endpoint"], cfg_oss["bucket"], ckey, poster,
+                            cfg_oss["access_key"], cfg_oss["secret_key"], region=region_,
+                            proxy=cfg_oss.get("proxy") or "")
+                        if st2 < 300:
+                            curl_ = presigned_get(
+                                cfg_oss["endpoint"], cfg_oss["bucket"], ckey,
+                                cfg_oss["access_key"], cfg_oss["secret_key"],
+                                region=region_, expires=604800)
+                    return vurl, curl_
+
+                progress.write(phase="downloading", vid=vid, note="OSS 流式转存成品（不落盘）")
+                oss_url, oss_cover_url = _asyncio.run(_pipe())
+                oss_key = vkey
+                oss_expires_at = int(_dt.datetime.now(_dt.timezone.utc).timestamp() + 604800)
+                log(f"[oss] CDN→OSS 流式转存成功 {vkey}（本地不落盘），封面：{'有' if oss_cover_url else '无'}")
+            except Exception as e:  # noqa: BLE001
+                log(f"[oss] 流式转存失败（回退本地下载）：{e}")
+                oss_url, oss_key, oss_expires_at, oss_cover_url = "", "", 0, ""
+
+        if not oss_url:
+            progress.write(phase="downloading", vid=vid, note="下载无水印成品")
+            fpath = out_dir / f"{args.base}_{stamp}.mp4"
+            download(cli.http, url, fpath, progress)
+            video_path = str(fpath)
+            if poster:
+                cp = out_dir / f"{args.base}_{stamp}.jpg"
+                try:
+                    download(cli.http, poster, cp, progress=None)
+                    cover_path = str(cp)
+                except Exception as e:
+                    log(f"封面下载失败（忽略）：{e}")
+
+        progress.write(phase="done", vid=vid, note="完成")
+        result.write({
+            "ok": True,
+            "videoPath": video_path,
+            "ossUrl": oss_url,
+            "ossKey": oss_key,
+            "ossExpiresAt": oss_expires_at,
+            "ossCoverUrl": oss_cover_url,
+            "coverPath": cover_path,
+            "vid": vid,
+            "conversationId": conv,
+            "model": args.model,
+            "channel": "canvas",
+            "width": meta.get("natural_width") or 0,
+            "height": meta.get("natural_height") or 0,
+            "duration": meta.get("duration") or 0,
+            "canvasWorkspaceId": cws,
+            "itemId": item_id,
+        })
+        log(f"完成：{video_path}")
+        return 0
+
+    except CanvasError as e:
+        progress.write(phase="failed", note=e.message)
+        result.write({"ok": False, "code": e.code, "error": e.message})
+        log(f"失败[{e.code}]：{e.message}")
+        return 1
+    except Exception as e:
+        progress.write(phase="failed", note=str(e))
+        result.write({"ok": False, "code": "error", "error": str(e)})
+        log(f"异常：{e}")
+        return 1
+
+
+def pick_unwatermarked(vi):
+    """从 video_info 取无水印直链：优先 video_model.video_list 的 main_url（base64）。"""
+    import base64 as _b64
+    raw = vi.get("video_model") or ""
+    try:
+        vm = json.loads(raw) if isinstance(raw, str) else (raw or {})
+    except Exception:
+        vm = {}
+    vl = vm.get("video_list") or {}
+    best = None
+    for _k, v in vl.items():
+        mu = v.get("main_url") or ""
+        if not mu:
+            continue
+        try:
+            dec = _b64.b64decode(mu + "=" * (-len(mu) % 4)).decode("utf-8", "replace")
+        except Exception:
+            dec = mu
+        if dec.startswith("http"):
+            if "lr=unwatermarked" in dec:
+                return dec
+            if not best:
+                best = dec
+    return best or vi.get("download_url") or ""
+
+
+def download(http, url, dest, progress=None):
+    tmp = Path(str(dest) + ".part")
+    total = 0
+    with http.stream("GET", url, timeout=httpx.Timeout(300.0, connect=30.0)) as r:
+        r.raise_for_status()
+        with open(tmp, "wb") as f:
+            for chunk in r.iter_bytes(65536):
+                f.write(chunk)
+                total += len(chunk)
+    os.replace(tmp, dest)
+    log(f"已下载 {dest.name} ({total/1024/1024:.2f} MB)")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
