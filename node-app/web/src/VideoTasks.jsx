@@ -857,55 +857,36 @@ export default function VideoTasksView() {
 
   const columns = [
     {
-      title: '任务ID',
-      key: 'taskKey',
-      width: 132,
-      fixed: 'left',
-      render: (_, task) => (
-        <button
-          type="button"
-          className="vt-task-id mono"
-          title={`点击查看详情 · ${task.taskKey}`}
-          onClick={() => setDetailId(task.id)}
-        >
-          {task.taskKey}
-        </button>
-      ),
-    },
-    {
       title: '任务',
       key: 'task',
       width: 240,
+      fixed: 'left',
       render: (_, task) => (
-        <div className="vt-cell-task">
-          <Thumb task={task} />
-          <div className="vt-cell-main">
-            <span className="vt-cell-title" title={task.title}>
-              {task.title}
-            </span>
-            {(task.model || task.retryCount > 0) && (
-              <span className="vt-cell-sub mono">
-                {task.model || ''}
-                {task.retryCount ? `${task.model ? ' · ' : ''}重试 ${task.retryCount}` : ''}
-              </span>
-            )}
-          </div>
+        <div className="vt-cell-main" style={{ cursor: 'pointer' }} onClick={() => setDetailId(task.id)}>
+          <span className="vt-cell-title" title={`${task.taskKey} · ${task.title}`}>
+            {task.title}
+          </span>
+          <span className="vt-cell-sub mono">
+            {task.taskKey}
+            {task.model ? ` · ${task.model}` : ''}
+            {task.retryCount ? ` · 重试${task.retryCount}` : ''}
+          </span>
         </div>
       ),
     },
     {
       // 豆包原片 = CDN 签名直链（params.extra.oss.url），只展示首帧，点击页内播放，不自动下载。
-      title: '豆包原片',
+      title: '原片',
       key: 'cdnOriginal',
-      width: 108,
+      width: 100,
       render: (_, task) => <CdnFrameCell task={task} onPlay={openPlayer} />,
     },
     {
       title: '执行账号',
       key: 'account',
-      width: 168,
+      width: 155,
       render: (_, task) => {
-        // 排队中/自动分配：账号要到生成阶段才落定，显示「自动分配」而非空。
+        // 排队中/自动分配：账号要到生成阶段才落定，显示「待统一分配」而非空。
         if (!task.accountId) {
           return (
             <span className="vt-cell-muted">
@@ -926,41 +907,29 @@ export default function VideoTasksView() {
       },
     },
     {
-      title: '当前阶段',
-      key: 'stage',
-      width: 132,
-      render: (_, task) => (
-        <Tooltip title={task.stageDesc}>
-          <StagePill task={task} stageMeta={stageMeta} />
-        </Tooltip>
-      ),
-    },
-    {
-      title: '状态',
+      title: '状态 / 进度',
       key: 'status',
-      width: 150,
-      render: (_, task) => <StatusCell task={task} />,
-    },
-    {
-      title: '进度',
-      key: 'progress',
-      width: 104,
+      width: 175,
       render: (_, task) => (
-        <Progress
-          className="vt-progress"
-          percent={task.progress}
-          size="small"
-          status={
-            task.status === 'failed'
-              ? 'exception'
-              : task.status === 'success'
-                ? 'success'
-                : task.status === 'running'
-                  ? 'active'
-                  : 'normal'
-          }
-          strokeColor={task.status === 'failed' ? undefined : STAGE_TONE[task.stage]}
-        />
+        <div>
+          <StatusCell task={task} />
+          <Progress
+            className="vt-progress"
+            percent={task.progress}
+            size="small"
+            style={{ marginTop: 2 }}
+            status={
+              task.status === 'failed'
+                ? 'exception'
+                : task.status === 'success'
+                  ? 'success'
+                  : task.status === 'running'
+                    ? 'active'
+                    : 'normal'
+            }
+            strokeColor={task.status === 'failed' ? undefined : STAGE_TONE[task.stage]}
+          />
+        </div>
       ),
     },
     {
@@ -1127,7 +1096,7 @@ export default function VideoTasksView() {
             loading={{ spinning: loading, indicator: <Spin size="small" /> }}
             dataSource={tasks}
             columns={columns}
-            scroll={{ x: 1400 }}
+            scroll={{ x: 960 }}
             tableLayout="fixed"
             rowClassName={(task) => `vt-row vt-row-${task.status}`}
             pagination={{
