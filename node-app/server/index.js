@@ -2079,9 +2079,13 @@ app.get('/api/accounts/list', asyncRoute(async (req, res) => {
       watermarkStatus: acc.watermarkStatus || '',
       nurtureTodayCount: nst && nst.dayKey === today ? Number(nst.dayCount || 0) : 0,
       lastNurtureAt: nst?.lastNurtureAt || 0,
+      createdAt: Number(acc.createdAt || 0),
       loginMethod: acc.loginMethod || '',
     };
   });
+
+  // 按创建时间从最新到最旧排序
+  items.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 
   if (kw) {
     items = items.filter((x) =>

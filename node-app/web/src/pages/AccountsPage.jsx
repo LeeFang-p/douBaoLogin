@@ -197,7 +197,7 @@ export default function AccountsPage({ onOpenImport }) {
     {
       title: '去水印',
       key: 'wm',
-      width: 85,
+      width: 80,
       render: (_, r) =>
         r.watermarkStatus === 'done' ? (
           <Tag color="success" style={{ margin: 0 }}>无水印</Tag>
@@ -206,6 +206,21 @@ export default function AccountsPage({ onOpenImport }) {
             补设
           </Button>
         ),
+    },
+    {
+      title: '入池时间',
+      dataIndex: 'createdAt',
+      key: 'createdAt',
+      width: 118,
+      render: (v) => {
+        if (!v) return <span style={{ color: '#94a3b8' }}>—</span>;
+        const d = new Date(Number(v));
+        const mm = String(d.getMonth() + 1).padStart(2, '0');
+        const dd = String(d.getDate()).padStart(2, '0');
+        const hh = String(d.getHours()).padStart(2, '0');
+        const mi = String(d.getMinutes()).padStart(2, '0');
+        return <span className="mono" style={{ fontSize: 12, color: '#475569' }}>{`${mm}-${dd} ${hh}:${mi}`}</span>;
+      },
     },
     {
       title: '操作',
