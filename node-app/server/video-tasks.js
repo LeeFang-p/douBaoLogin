@@ -460,16 +460,34 @@ class VideoTaskStore {
       (tasks || []).map((t) => String(t.accountId || '').trim()).filter(Boolean),
     )];
     const byId = new Map();
-    if (ids.length && this.db && typeof this.db.listDoubaoAccounts === 'function') {
+    if (ids.length && this.db) {
       try {
-        // 账号库可能尚未从远程 PG 加载完成；失败时静默降级为「仅 ID」，不阻断任务列表。
-        const accounts = await this.db.listDoubaoAccounts(Math.max(200, ids.length * 4));
-        for (const a of accounts || []) {
-          for (const key of [a.id, a.accId, a.userId, a.name]) {
-            const k = String(key || '').trim();
-            if (k) byId.set(k, a);
+        const now = Date.now();
+        if (!this._accMiniCache || (now - this._accMiniCache.at) > 30_000) {
+          let rows = [];
+          if (this.db.pool && typeof this.db.pool.query === 'function') {
+            const r = await this.db.pool.query('SELECT acc_id, user_id, name, phone, mobile FROM dl_doubao_accounts');
+            rows = r.rows.map((x) => ({
+              id: x.acc_id || '',
+              accId: x.acc_id || '',
+              userId: x.user_id || '',
+              name: x.name || '',
+              phone: x.phone || '',
+              mobile: x.mobile || '',
+            }));
+          } else if (typeof this.db.listDoubaoAccounts === 'function') {
+            rows = await this.db.listDoubaoAccounts(200);
           }
+          const map = new Map();
+          for (const a of rows || []) {
+            for (const key of [a.id, a.accId, a.userId, a.name]) {
+              const k = String(key || '').trim();
+              if (k) map.set(k, a);
+            }
+          }
+          this._accMiniCache = { at: now, map };
         }
+        for (const [k, v] of this._accMiniCache.map.entries()) byId.set(k, v);
       } catch {
         /* 账号库不可用：保持空映射 */
       }
