@@ -1271,7 +1271,7 @@ class BatchRunner extends EventEmitter {
         const isRisk = this.#isRiskOrFreqError(err);
         const isProxyNetErr = Boolean(proxyUrl) && (
           err.code === 'PROXY_UNAVAILABLE'
-          || /Failed to fetch|ERR_PROXY|ERR_TUNNEL|PROXY_/i.test(msg)
+          || /Failed to fetch|ERR_PROXY|ERR_TUNNEL|PROXY_|页面加载超时|指令超时|net::ERR_|TimeoutError/i.test(msg)
         );
         if (proxyUrl && (isRisk || isProxyNetErr)) {
           this.proxyPool?.reportFailure?.(proxyUrl);

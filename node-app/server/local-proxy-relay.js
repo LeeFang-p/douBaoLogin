@@ -96,7 +96,7 @@ function relayConnectTunnel(req, clientSocket, head, up) {
     const authLine = up.authHeader ? `Proxy-Authorization: ${up.authHeader}\r\n` : '';
     upSock.write(`CONNECT ${req.url} HTTP/1.1\r\nHost: ${req.url}\r\n${authLine}Proxy-Connection: Keep-Alive\r\n\r\n`);
   });
-  upSock.setTimeout(30_000);
+  upSock.setTimeout(12_000);
   let headerBuf = Buffer.alloc(0);
   let established = false;
 
@@ -109,6 +109,7 @@ function relayConnectTunnel(req, clientSocket, head, up) {
     const rest = headerBuf.slice(idx + 4);
     if (/^HTTP\/1\.[01]\s+200\b/i.test(statusLine)) {
       established = true;
+      upSock.setTimeout(120_000);
       clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       if (rest.length) clientSocket.write(rest);
       if (head && head.length) upSock.write(head);
@@ -131,7 +132,9 @@ function relayConnectTunnel(req, clientSocket, head, up) {
     upSock.destroy();
     clientSocket.destroy();
   });
+  upSock.on('close', () => { if (!clientSocket.destroyed) clientSocket.destroy(); });
   clientSocket.on('error', () => upSock.destroy());
+  clientSocket.on('close', () => { if (!upSock.destroyed) upSock.destroy(); });
 }
 
 /**
@@ -143,13 +146,17 @@ function createLocalProxyBridge(upstreamProxyUrl) {
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => relayHttpRequest(req, res, up));
     server.on('connect', (req, clientSocket, head) => relayConnectTunnel(req, clientSocket, head, up));
+    server.on('clientError', (_err, sock) => { try { sock.destroy(); } catch {} });
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
       server.removeListener('error', reject);
       const addr = server.address();
       resolve({
         url: `http://127.0.0.1:${addr.port}`,
-        close: () => new Promise((done) => server.close(() => done())),
+        close: () => new Promise((done) => {
+          server.close(() => done());
+          if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+        }),
       });
     });
   });

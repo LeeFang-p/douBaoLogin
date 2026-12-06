@@ -624,15 +624,25 @@ class BrowserTransport {
   }
 
   async #waitSdkReady() {
-    for (let i = 0; i < 30; i += 1) {
-      const ok = await this.#evaluate(
-        `Boolean(window.fetch && location.host && document.readyState === 'complete')`,
+    let lastState = '';
+    for (let i = 0; i < 65; i += 1) {
+      const raw = await this.#evaluate(
+        `JSON.stringify({ ready: document.readyState, host: location.host, href: location.href, hasFetch: Boolean(window.fetch) })`,
         { awaitPromise: false },
-      ).catch(() => false);
-      if (ok) return;
+      ).catch(() => '');
+      if (raw) {
+        lastState = raw;
+        try {
+          const s = JSON.parse(raw);
+          if (s.hasFetch && s.host && !String(s.href || '').startsWith('chrome-error://')
+            && (s.ready === 'complete' || (i >= 30 && s.ready === 'interactive'))) {
+            return;
+          }
+        } catch { /* ignore */ }
+      }
       await sleep(600);
     }
-    throw new Error('豆包页面加载超时，请检查网络后重试');
+    throw new Error(`豆包页面加载超时，请检查网络后重试${lastState ? ` (${lastState.slice(0, 120)})` : ''}`);
   }
 
   /** 页面健康检查：落到错误页 / 未加载完成时重新导航。 */

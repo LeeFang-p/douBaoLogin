@@ -180,31 +180,38 @@ class ProxyPool {
     }
     // 直连冷却期：API 不可达/代理全挂时不再发放死代理，业务自动直连
     if (Date.now() < this.directUntil) return '';
-    // api 模式：确保列表新鲜后轮换取下一个
-    await this.#refreshIfNeeded();
-    if (!this.proxies.length) return '';
-    const total = this.proxies.length;
-    for (let i = 0; i < total; i++) {
-      const p = this.proxies[this.cursor % this.proxies.length];
-      this.cursor = (this.cursor + 1) % Math.max(1, this.proxies.length);
-      if (p.fails >= MAX_FAILS) continue;
-      // 🔴 2026-12-06 发放前验活：短效 IP 存活只有几分钟，缓存里的可能已过期
-      // （实测对话链路拿到死 IP 报 436 Proxy Authentication Failed 白跑一趟）。
-      // 探活失败立即拉黑换下一个；全部探活失败 → 返回 '' 直连兜底。
-      try {
-        await this.#probeExitIp(p.url, this.config.probeUrl);
-        this.lastError = '';
-        this.lastAuthError = '';
-        this.lastProbeAt = Date.now();
-        return p.url;
-      } catch (e) {
-        const msg = this.#formatProbeError(e);
-        this.lastError = msg;
-        if (/430|407|Authentication Failed/i.test(msg)) {
-          this.lastAuthError = msg;
+    // api 模式：确保列表新鲜后轮换取下一个；若当前缓存全部探活失败，尝试重新拉取一次新列表
+    for (let round = 0; round < 2; round++) {
+      await this.#refreshIfNeeded();
+      if (!this.proxies.length) return '';
+      const total = this.proxies.length;
+      for (let i = 0; i < total; i++) {
+        const p = this.proxies[this.cursor % this.proxies.length];
+        this.cursor = (this.cursor + 1) % Math.max(1, this.proxies.length);
+        if (p.fails >= MAX_FAILS) continue;
+        // 发放前双验活：先验出口 IP（防白名单 430 / 过期），再验 https://www.doubao.com/ 连通性（防极速池半残 IP 放进 Chrome 导致页面加载超时）
+        try {
+          await this.#probeExitIp(p.url, this.config.probeUrl);
+          await this.#probeDoubaoReachable(p.url);
+          this.lastError = '';
+          this.lastAuthError = '';
+          this.lastProbeAt = Date.now();
+          return p.url;
+        } catch (e) {
+          const msg = this.#formatProbeError(e);
+          this.lastError = msg;
+          if (/430|407|Authentication Failed/i.test(msg)) {
+            this.lastAuthError = msg;
+          }
+          p.fails = MAX_FAILS; // 探活失败直接淘汰，避免同批次再次抽中半残节点
+          this.log(`代理 ${this.#mask(p.url)} 探活失败（${msg}），换下一个`);
         }
-        this.reportFailure(p.url);
-        this.log(`代理 ${this.#mask(p.url)} 探活失败（${msg}），换下一个`);
+      }
+      if (Date.now() >= this.directUntil) {
+        this.fetchedAt = 0;
+        this.proxies = [];
+      } else {
+        break;
       }
     }
     return ''; // 全部被拉黑，直连兜底
@@ -367,27 +374,35 @@ class ProxyPool {
     if (!merged.size) {
       throw new Error(lastErr ? `全部 ${count} 次提取均失败：${lastErr.message}` : '提取结果为空');
     }
-    return [...merged].slice(0, count);
+    return [...merged];
   }
 
   /** 调用易代理提取链接，兼容纯文本 ip:port / JSON 两种返回 */
   async #fetchFromApi() {
     const url = this.config.apiUrl;
     if (!url) throw new Error('未配置 API 提取链接');
-    // 拉取 API 本身可走代理（雨动 API 本机直连超时，需经 Clash）；若调度代理本身连不上则自动回退直连
-    const fetchOpts = { signal: AbortSignal.timeout(10_000) };
-    if (this.config.apiProxy) {
+    // 拉取 API 本身可走代理（雨动 API 本机直连超时，需经 Clash）；若调度代理连不上则回退直连，且瞬态超时自动重试 1 次
+    const fetchOnce = async () => {
+      const fetchOpts = { signal: AbortSignal.timeout(10_000) };
+      if (this.config.apiProxy) {
+        try {
+          const undici = require('undici');
+          fetchOpts.dispatcher = new undici.ProxyAgent(this.config.apiProxy);
+        } catch { /* 调度器构建失败则直连拉取 */ }
+      }
       try {
-        const undici = require('undici');
-        fetchOpts.dispatcher = new undici.ProxyAgent(this.config.apiProxy);
-      } catch { /* 调度器构建失败则直连拉取 */ }
-    }
+        return await fetch(url, fetchOpts);
+      } catch (err) {
+        if (!fetchOpts.dispatcher) throw err;
+        return await fetch(url, { signal: AbortSignal.timeout(10_000) });
+      }
+    };
     let res;
     try {
-      res = await fetch(url, fetchOpts);
-    } catch (err) {
-      if (!fetchOpts.dispatcher) throw err;
-      res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+      res = await fetchOnce();
+    } catch {
+      await new Promise((r) => setTimeout(r, 1200));
+      res = await fetchOnce();
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const text = await res.text();
@@ -446,15 +461,36 @@ class ProxyPool {
   async #probeExitIp(proxy, probeUrl) {
     const undici = require('undici');
     const agent = new undici.ProxyAgent(proxy);
-    const url = probeUrl || DEFAULT_CONFIG.probeUrl;
-    const res = await fetch(url, {
-      dispatcher: agent,
-      signal: AbortSignal.timeout(10_000),
-      headers: { 'user-agent': 'Mozilla/5.0 (proxy-pool probe)' },
-    });
-    const text = (await res.text()).slice(0, 500);
-    const m = text.match(/(\d{1,3}(?:\.\d{1,3}){3})/);
-    return m ? m[1] : text.trim().slice(0, 64);
+    try {
+      const url = probeUrl || DEFAULT_CONFIG.probeUrl;
+      const res = await fetch(url, {
+        dispatcher: agent,
+        signal: AbortSignal.timeout(6000),
+        headers: { 'user-agent': 'Mozilla/5.0 (proxy-pool probe)' },
+      });
+      const text = (await res.text()).slice(0, 500);
+      const m = text.match(/(\d{1,3}(?:\.\d{1,3}){3})/);
+      return m ? m[1] : text.trim().slice(0, 64);
+    } finally {
+      await agent.close().catch(() => {});
+    }
+  }
+
+  /** 实测经该代理能否打开豆包主站（避免仅通 ipip 但对 doubao.com TLS 断连/卡死的半残节点流入浏览器） */
+  async #probeDoubaoReachable(proxy) {
+    const undici = require('undici');
+    const agent = new undici.ProxyAgent(proxy);
+    try {
+      const res = await fetch('https://www.doubao.com/', {
+        dispatcher: agent,
+        signal: AbortSignal.timeout(6000),
+        headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36' },
+      });
+      await res.body?.cancel?.().catch(() => {});
+      if (res.status >= 500) throw new Error(`豆包站点返回 HTTP ${res.status}`);
+    } finally {
+      await agent.close().catch(() => {});
+    }
   }
 
   #mask(url) {
