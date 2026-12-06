@@ -446,6 +446,7 @@ class VideoGenerator {
 
     let lastError = '';
     let consecutiveBusy = 0; // 连续 server_busy 计数：豆包短时全域故障信号
+    let moderationFails = 0; // 审核类失败（content_rejected / render_failed）计数：最多重试 1 次（一共 2 次）
     // 记录每次失败/跳过的原因码：若全部都是「资源暂缺」类（额度用完/服务端繁忙），
     // 说明不是任务本身的问题，耗尽换号次数后应进入待调度等待，而不是判失败。
     const failureCodes = [];
@@ -695,18 +696,27 @@ class VideoGenerator {
 
         // 审核/渲染拒绝（content_rejected / 画布 code=3 render_failed）不算风控：
         // 保留完整原始报错便于核查，不对账号记风控，也不做 24h/7天 封锁。
-        if (result.code === 'render_failed' || result.code === 'content_rejected') {
-          this.log(`[video-gen] 账号 ${acc.name || acc.id} 触发内容/渲染审核失败（${result.code}，不计风控不封号）：${String(result.rawError || result.error || '').slice(0, 300)}`);
+        // 审核类问题最多重试 1 次（一共 2 次），仍失败直接报失败，不再反复试。
+        const isModerationFail = result.code === 'render_failed' || result.code === 'content_rejected';
+        if (isModerationFail) {
+          moderationFails += 1;
+          this.log(`[video-gen] 账号 ${acc.name || acc.id} 触发内容/渲染审核失败（${result.code}，第 ${moderationFails}/2 次，不计风控不封号）：${String(result.rawError || result.error || '').slice(0, 300)}`);
+          const priorTriedMod = Array.isArray(task.triedAccounts) ? task.triedAccounts.length : 0;
+          if (moderationFails >= 2 || priorTriedMod >= 1) {
+            const rawDetail = String(result.rawError || lastError || '').slice(0, 1500);
+            const rawSuffix = rawDetail ? `｜原始报错=${rawDetail}` : '';
+            await store.fail(id, `内容未通过审核，请更换参考素材或提示词后重新提交。${rawSuffix}`);
+            return;
+          }
         }
 
         // paid_wall/daily_quota/server_busy/render_failed → 换账号；risk → 换出口 IP；
         // still_rendering → 渲染超时换号。server_busy = 服务端限流/繁忙/失败
         // （「服务访问频繁」「平台侧限流阻塞」「两次调用均被拒绝」等语义变体）。
-        // render_failed = 提交成功但服务端明确拒绝渲染（账号级标记，另有升级冷却）。
+        // render_failed / content_rejected = 审核类失败，最多允许重试 1 次（一共 2 次），已在上方封顶。
         // no-runner → 执行器没领单（掉线/被安全软件杀），换号重试并尝试拉起执行器。
-        // auth=画布链路返回的 cookie 失效（710012000 用户不合法），必须换号；
-        // content_rejected=内容审核不过，换号无用，直接判失败（故不在列表里）。
-        const SWITCHABLE_CODES = ['paid_wall', 'daily_quota', 'risk', 'auth', 'still_rendering', 'server_busy', 'render_failed', 'no-runner', 'executor_error'];
+        // auth=画布链路返回的 cookie 失效（710012000 用户不合法），必须换号。
+        const SWITCHABLE_CODES = ['paid_wall', 'daily_quota', 'risk', 'auth', 'still_rendering', 'server_busy', 'render_failed', 'content_rejected', 'no-runner', 'executor_error'];
         const switchable = SWITCHABLE_CODES.includes(result.code);
         // 鉴权失败（cookie 已过期、710012000 用户不合法等）：不能只是换号了事 ——
         // 该号在候选池里仍是「有效」，之后每个任务都要白撞它一次并白吃一个换号名额。
