@@ -232,8 +232,22 @@ export default function AccountsPage({ onOpenImport }) {
     {
       title: '健康度 / 养号',
       key: 'health',
-      width: 155,
+      width: 175,
       render: (_, r) => {
+        if (r.warmup?.warmingUp) {
+          return (
+            <Button type="link" size="small" style={{ padding: 0, height: 'auto', textAlign: 'left' }} onClick={() => setNurtureDrawerId(r.id)}>
+              <div>
+                <Tag color="processing" style={{ margin: 0 }}>
+                  新号冷却 · 剩{r.warmup.remainingMin}分
+                </Tag>
+                <div style={{ fontSize: 11, color: '#64748b' }}>
+                  已随机聊 {r.warmup.chatsDone}/{r.warmup.chatsTarget} 次
+                </div>
+              </div>
+            </Button>
+          );
+        }
         const c = r.healthLevel === 'healthy' ? 'success' : r.healthLevel === 'subhealthy' ? 'warning' : 'error';
         return (
           <Button type="link" size="small" style={{ padding: 0, height: 'auto', textAlign: 'left' }} onClick={() => setNurtureDrawerId(r.id)}>

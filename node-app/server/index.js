@@ -476,19 +476,11 @@ const clusterManager = new ClusterManager({
   getRunningCount: () => (videoGenerator ? videoGenerator.running.size : 0),
   logger: (line) => console.log(line),
 });
-accountStore.setClusterManager(clusterManager);
-
-// 集群统一调度器（仅在 Leader 节点运行：待分配 → 统一选号派单 + 故障秒级换号 + 租约回收）
-const clusterScheduler = new ClusterScheduler({
-  db,
-  clusterManager,
-  accountStore,
-  videoTasks,
-  videoQuota,
-  inspector: accountInspector,
-  healthTracker,
-  logger: (line) => console.log(line),
+clusterManager.setBindingSyncHandler({
+  getLocalBoundCount: (nodeId) => (accountStore.accounts || []).filter((a) => !a.invalid && String(a.boundNodeId || '') === String(nodeId)).length,
+  syncAccounts: () => accountStore.load(),
 });
+accountStore.setClusterManager(clusterManager);
 
 // 自动养号与风控冷却到期自动闲聊复检调度器（仅操作本机绑定号，拟人化串行错峰）
 const accountNurture = new AccountNurtureService({
@@ -499,6 +491,20 @@ const accountNurture = new AccountNurtureService({
   healthTracker,
   cookieDir: COOKIE_DIR,
   cliPath: path.join(PROJECT_ROOT, 'doubao-web-mcp', 'chat_nurture_cli.py'),
+  logger: (line) => console.log(line),
+});
+accountStore.setNurtureService(accountNurture);
+
+// 集群统一调度器（仅在 Leader 节点运行：待分配 → 统一选号派单 + 故障秒级换号 + 租约回收）
+const clusterScheduler = new ClusterScheduler({
+  db,
+  clusterManager,
+  accountStore,
+  videoTasks,
+  videoQuota,
+  inspector: accountInspector,
+  healthTracker,
+  nurtureService: accountNurture,
   logger: (line) => console.log(line),
 });
 
@@ -512,6 +518,7 @@ const videoGenerator = new VideoGenerator({
   clusterManager,
   clusterScheduler,
   healthTracker,
+  nurtureService: accountNurture,
   logger: (line) => console.log(line),
 });
 const autoDrive = (task) => videoGenerator.maybeDrive(videoTasks, task);
@@ -2100,6 +2107,10 @@ app.get('/api/accounts/list', asyncRoute(async (req, res) => {
       boundNodeName: bNode?.nodeName || acc.boundNodeName || '',
       boundNodeRemark: bNode?.remark || '',
       boundNodeIp: bNode?.hostInfo?.publicIp || bNode?.hostInfo?.localIp || '',
+      boundNodeOnline: bNode ? Boolean(bNode.online) : true,
+      homeNodeId: acc.homeNodeId || acc.boundNodeId || '',
+      homeNodeName: acc.homeNodeName || acc.boundNodeName || '',
+      failoverActive: Boolean(acc.failoverActive),
       sessionValid,
       sessionRemainingDays: remDays,
       quotaUsed: q ? q.used : 0,
@@ -2121,6 +2132,7 @@ app.get('/api/accounts/list', asyncRoute(async (req, res) => {
       watermarkStatus: acc.watermarkStatus || '',
       nurtureTodayCount: nst && nst.dayKey === today ? Number(nst.dayCount || 0) : 0,
       lastNurtureAt: nst?.lastNurtureAt || 0,
+      warmup: accountNurture.getWarmupInfo(acc, now),
       createdAt: Number(acc.createdAt || 0),
       doubaoRegisteredAt: Number(prof?.doubaoRegisteredAt || 0),
       loginMethod: acc.loginMethod || '',
@@ -2279,10 +2291,13 @@ app.post('/api/accounts/:id/bind-node', asyncRoute(async (req, res) => {
   if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
   // 严格准入与单机上限校验：未启用或达上限的目标机拒绝迁入
   const info = await clusterManager.assertCanBindAccount(targetNodeId, { existingAccId: acc.id });
-  await db.setDoubaoAccountNode(acc.id, info.nodeId, info.nodeName);
+  await db.setDoubaoAccountNode(acc.id, info.nodeId, info.nodeName, { isFailover: false });
   acc.boundNodeId = info.nodeId;
   acc.boundNodeName = info.nodeName;
   acc.boundAt = Date.now();
+  acc.homeNodeId = info.nodeId;
+  acc.homeNodeName = info.nodeName;
+  acc.failoverActive = false;
   res.json({ ok: true, accountId: acc.id, boundNodeId: info.nodeId, boundNodeName: info.nodeName });
 }));
 
@@ -2308,10 +2323,13 @@ app.post('/api/accounts/batch-bind-node', asyncRoute(async (req, res) => {
   }
   const now = Date.now();
   for (const acc of targets) {
-    await db.setDoubaoAccountNode(acc.id, node.nodeId, node.nodeName);
+    await db.setDoubaoAccountNode(acc.id, node.nodeId, node.nodeName, { isFailover: false });
     acc.boundNodeId = node.nodeId;
     acc.boundNodeName = node.nodeName;
     acc.boundAt = now;
+    acc.homeNodeId = node.nodeId;
+    acc.homeNodeName = node.nodeName;
+    acc.failoverActive = false;
   }
   _accountsQuotaCache.at = 0;
   res.json({ ok: true, updated: targets.length, nodeId: node.nodeId, nodeName: node.nodeName });

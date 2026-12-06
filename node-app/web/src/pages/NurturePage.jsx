@@ -39,10 +39,10 @@ export default function NurturePage() {
     }
   };
 
-  const toggleEnabled = async (enabled) => {
+  const toggleConfig = async (patch, tip) => {
     try {
-      await apiPost('/api/nurture/config', { enabled });
-      message.success(enabled ? '已开启自动养号' : '已暂停自动养号');
+      await apiPost('/api/nurture/config', patch);
+      message.success(tip);
       qc.invalidateQueries({ queryKey: ['nurture-status'] });
     } catch (e) {
       message.error(e.message);
@@ -53,25 +53,26 @@ export default function NurturePage() {
     <div className="view-enter" key="view-nurture">
       <StatsRow
         items={[
-          { value: `${st.nurturedToday || 0}/${st.totalAccounts || 0}`, label: '今日已养号', tone: 'ok' },
+          { value: st.warmingUpCount || 0, label: '新号 2h 冷却中', tone: (st.warmingUpCount || 0) > 0 ? 'busy' : '' },
+          { value: `${st.nurturedToday || 0}/${st.totalAccounts || 0}`, label: '今日已闲聊', tone: 'ok' },
           { value: coolingItems.length, label: '风控冷却中', warn: coolingItems.length > 0 },
           { value: st.watchingRiskCount || 0, label: '等待到期复检', tone: 'busy' },
-          { value: st.config?.enabled ? '运行中' : '已暂停', label: '自动养号状态', tone: st.config?.enabled ? 'ok' : 'bad' },
+          { value: st.config?.nurtureAfterWarmup ? '定时+复检' : '仅做前复检', label: '老号养号策略', tone: 'info' },
         ]}
       />
 
       <section className="card">
         <SectionHeader
           icon={<HeartOutlined />}
-          title="自动养号与风控冷却监控"
-          desc="477 条去重日常题库 · 串行随机错峰 · 风控冷满 30 分钟自动闲聊复检"
+          title="新号冷启动 & 做前复检监控"
+          desc={`1,000+ 题库随机抽取 · 新号停 ${st.config?.warmupMinutes ?? 120} 分钟内随机聊 ${st.config?.warmupMinChats ?? 2}-${st.config?.warmupMaxChats ?? 4} 次 · 养好后靠做视频前闲聊复检`}
           action={
-            <Space size={8}>
+            <Space size={8} wrap>
               <Switch
-                checked={Boolean(st.config?.enabled)}
-                checkedChildren="自动养号开"
-                unCheckedChildren="已暂停"
-                onChange={toggleEnabled}
+                checked={Boolean(st.config?.nurtureAfterWarmup)}
+                checkedChildren="老号定时养开"
+                unCheckedChildren="老号仅做前复检"
+                onChange={(v) => toggleConfig({ nurtureAfterWarmup: v }, v ? '已开启老号日常定时养号' : '已切换为：养好后仅做视频前复检')}
               />
               <Button type="primary" icon={<ThunderboltOutlined />} loading={runBusy} onClick={onRunNow}>
                 立即养号一轮
@@ -117,14 +118,16 @@ export default function NurturePage() {
               render: (v) => <span className="mono">{fmtAgoShort(v)}</span>,
             },
             {
-              title: '冷却状态',
+              title: '冷却 / 阶段',
               key: 'cool',
-              width: 130,
+              width: 165,
               render: (_, r) =>
-                r.coolingUntil > Date.now() ? (
-                  <Tag color="error">剩 {Math.max(1, Math.ceil((r.coolingUntil - Date.now()) / 60_000))} 分钟</Tag>
+                r.warmup?.warmingUp ? (
+                  <Tag color="processing">新号冷却剩 {r.warmup.remainingMin}m ({r.warmup.chatsDone}/{r.warmup.chatsTarget}聊)</Tag>
+                ) : r.coolingUntil > Date.now() ? (
+                  <Tag color="error">风控剩 {Math.max(1, Math.ceil((r.coolingUntil - Date.now()) / 60_000))} 分钟</Tag>
                 ) : (
-                  <Tag color="success">正常可接单</Tag>
+                  <Tag color="success">已养好 · 可接单</Tag>
                 ),
             },
           ]}

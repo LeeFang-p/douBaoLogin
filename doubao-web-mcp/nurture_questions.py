@@ -7,7 +7,11 @@
   - 支持 exclude 去重，保证同一账号近期不重复发相同问题
 """
 
+import json
 import random
+from pathlib import Path
+
+QUESTIONS_FILE = Path(__file__).resolve().parent / "nurture_questions.json"
 
 STATIC_QUESTIONS = [
     # 1. 美食与家常菜（40）
@@ -294,45 +298,91 @@ STATIC_QUESTIONS = [
     "冬天有哪些适合在家煮的热饮？",
 ]
 
-# 动态模板：城市 / 菜品 / 话题组合，额外扩充 300+ 条自然问法
+# 动态模板：城市 / 菜品 / 水果 / 技能 / 书籍影视 / 季节生活组合，扩充到 1,300+ 条自然问法
 _CITIES = [
     "北京", "上海", "广州", "深圳", "杭州", "成都", "重庆", "南京", "武汉", "西安",
     "苏州", "厦门", "青岛", "长沙", "天津", "郑州", "济南", "合肥", "福州", "昆明",
+    "大连", "沈阳", "哈尔滨", "长春", "宁波", "无锡", "佛山", "珠海", "贵阳", "南宁",
+    "太原", "石家庄", "南昌", "海口", "三亚", "桂林", "大理", "丽江", "威海", "烟台",
 ]
 _CITY_TEMPLATES = [
     "最近{city}适合什么季节去旅游？",
     "去{city}玩两天有什么值得逛的地方？",
     "{city}有哪些本地人常吃的特色小吃？",
     "在{city}周末去哪散步比较舒服？",
+    "去{city}出差一般住哪个区交通最方便？",
+    "{city}的早晚温差大吗，出门要带外套吗？",
 ]
 
 _DISHES = [
     "宫保鸡丁", "鱼香肉丝", "回锅肉", "水煮肉片", "青椒肉丝", "地三鲜", "干煸四季豆",
     "蒜蓉西兰花", "清蒸鲈鱼", "啤酒鸭", "红烧茄子", "西红柿牛腩", "萝卜排骨汤",
     "葱油拌面", "扬州炒饭", "皮蛋瘦肉粥", "酸菜鱼", "辣子鸡", "木须肉", "油焖大虾",
+    "糖醋里脊", "麻酱拌面", "冬瓜丸子汤", "蒜薹炒肉", "蚂蚁上树", "京酱肉丝",
+    "白灼菜心", "香菇滑鸡", "红烧带鱼", "莲藕炖排骨", "虾仁滑蛋", "芹菜炒香干",
+    "干锅花菜", "番茄肥牛锅", "紫菜蛋花汤", "葱花鸡蛋饼", "肉末茄子", "洋葱炒牛肉",
+    "口水鸡", "蒸排骨",
 ]
 _DISH_TEMPLATES = [
     "家常版{dish}怎么做好吃又简单？",
     "做{dish}最关键的调味步骤是什么？",
     "{dish}配什么素菜一起吃比较解腻？",
+    "新手第一次做{dish}最容易翻车的地方是哪？",
+    "做{dish}大概需要提前准备哪些配料？",
 ]
 
 _FRUITS_AND_DRINKS = [
     "草莓", "车厘子", "芒果", "西瓜", "柚子", "砂糖橘", "猕猴桃", "牛油果", "蓝莓", "荔枝",
     "苹果", "雪梨", "火龙果", "山竹", "菠萝", "哈密瓜", "葡萄", "桃子", "枇杷", "石榴",
+    "百香果", "柠檬", "椰青", "甘蔗", "冬枣", "柿子", "杨梅", "桑葚", "龙眼", "木瓜",
 ]
 _FRUIT_TEMPLATES = [
     "买{item}怎么挑才能挑到又甜又新鲜的？",
     "{item}买回家怎么保存不容易坏？",
+    "吃{item}前怎么清洗最干净？",
+    "{item}适合和什么水果一起打果汁？",
 ]
 
 _SKILLS = [
     "做咖啡", "烘焙面包", "手机摄影", "骑公路车", "游泳", "打羽毛球", "养多肉", "做手账",
     "练瑜伽", "跳绳", "做减脂餐", "搭乐高", "玩露营", "学钓鱼", "练书法", "弹尤克里里",
+    "水彩画", "剪辑短视频", "整理收纳", "做手工皮具", "滑板", "网球", "跑步配速", "做减压冥想",
 ]
 _SKILL_TEMPLATES = [
     "新手入门{skill}最容易踩哪些坑？",
     "平时下班后想学{skill}，刚开始需要准备什么？",
+    "周末抽两小时练习{skill}怎么安排比较有效？",
+]
+
+_HOUSEHOLD_ITEMS = [
+    "白球鞋", "羽绒服", "羊毛衫", "真丝衬衫", "帆布包", "保温杯", "不粘锅", "玻璃杯",
+    "实木桌面", "皮质沙发", "布艺抱枕", "冰箱密封条", "花洒喷头", "电水壶", "微波炉",
+    "空气炸锅", "洗衣机胶圈", "浴室镜面", "厨房瓷砖", "纱窗",
+]
+_HOUSEHOLD_TEMPLATES = [
+    "{item}平时怎么清洗保养才能用得更久？",
+    "{item}上有顽固污渍用什么日常用品擦最有效？",
+]
+
+_DAILY_TOPICS = [
+    "早晨", "中午", "下午茶时间", "傍晚", "睡前", "阴雨天", "周末", "出差路上", "加班后", "换季时",
+]
+_DAILY_TEMPLATES = [
+    "{t}有什么让人放松的小习惯推荐？",
+    "{t}听什么风格的轻音乐最舒服？",
+    "{t}吃点什么小零食比较合适又健康？",
+]
+
+_SIMPLE_TOPICS = [
+    "读书", "看电影", "整理房间", "做午饭", "泡茶", "散步", "晒太阳", "听播客", "学外语", "养绿植",
+    "跑步", "骑行", "早起", "午休", "记账", "写周报", "打包行李", "选礼物", "买菜", "下厨",
+    "写日记", "练字", "听歌", "看纪录片", "做拉伸", "喝咖啡", "吃早餐", "买水果", "逛超市", "挑枕头",
+]
+_SIMPLE_TEMPLATES = [
+    "平时{s}有哪些不容易注意到的小技巧？",
+    "新手想把{s}坚持下来有什么好办法？",
+    "{s}的时候顺便做点什么会更有幸福感？",
+    "有没有适合懒人的{s}小妙招？",
 ]
 
 
@@ -350,6 +400,15 @@ def _build_all_questions() -> list:
     for skill in _SKILLS:
         for tpl in _SKILL_TEMPLATES:
             pool.append(tpl.format(skill=skill))
+    for hitem in _HOUSEHOLD_ITEMS:
+        for tpl in _HOUSEHOLD_TEMPLATES:
+            pool.append(tpl.format(item=hitem))
+    for t in _DAILY_TOPICS:
+        for tpl in _DAILY_TEMPLATES:
+            pool.append(tpl.format(t=t))
+    for s in _SIMPLE_TOPICS:
+        for tpl in _SIMPLE_TEMPLATES:
+            pool.append(tpl.format(s=s))
     # 去重保序
     seen = set()
     uniq = []
@@ -360,7 +419,24 @@ def _build_all_questions() -> list:
     return uniq
 
 
-ALL_QUESTIONS = _build_all_questions()
+def load_or_init_questions() -> list:
+    """优先从同目录 nurture_questions.json 文件读取；若条数不足则自动生成并落盘。"""
+    generated = _build_all_questions()
+    try:
+        if QUESTIONS_FILE.exists():
+            raw = json.loads(QUESTIONS_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, list) and len(raw) >= len(generated):
+                return [str(x).strip() for x in raw if str(x).strip()]
+    except Exception:
+        pass
+    try:
+        QUESTIONS_FILE.write_text(json.dumps(generated, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+    return generated
+
+
+ALL_QUESTIONS = load_or_init_questions()
 
 
 def pick_question(exclude=None) -> str:

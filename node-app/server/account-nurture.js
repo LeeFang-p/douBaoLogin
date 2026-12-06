@@ -26,6 +26,10 @@ const DEFAULT_CONFIG = {
   quietEndHour: 7,
   maxPerRound: 3,
   cooldownMinutes: 30,
+  warmupMinutes: 120, // 刚注册/新入池账号先停 2 小时冷却期才开始接单
+  warmupMinChats: 2, // 2 小时内随机聊 2~4 次
+  warmupMaxChats: 4,
+  nurtureAfterWarmup: false, // 养好了就不再每天定时一直养（靠做视频前复检）
 };
 
 function todayKey(now = Date.now()) {
@@ -103,6 +107,7 @@ class AccountNurtureService {
     this.riskWatch = new Map(); // accountId -> blockedUntil (用于检测冷却刚到期时自动复检)
     this.running = false;
     this.nurtureTimer = null;
+    this.warmupTimer = null;
     this.recheckTimer = null;
   }
 
@@ -132,9 +137,93 @@ class AccountNurtureService {
     if (Number.isFinite(Number(patch.maxPerRound))) {
       next.maxPerRound = Math.max(1, Math.min(20, Math.round(Number(patch.maxPerRound))));
     }
+    if (Number.isFinite(Number(patch.warmupMinutes))) {
+      next.warmupMinutes = Math.max(0, Math.min(1440, Math.round(Number(patch.warmupMinutes))));
+    }
+    if (Number.isFinite(Number(patch.warmupMinChats))) {
+      next.warmupMinChats = Math.max(1, Math.min(10, Math.round(Number(patch.warmupMinChats))));
+    }
+    if (Number.isFinite(Number(patch.warmupMaxChats))) {
+      next.warmupMaxChats = Math.max(next.warmupMinChats, Math.min(12, Math.round(Number(patch.warmupMaxChats))));
+    }
+    if (typeof patch.nurtureAfterWarmup === 'boolean') {
+      next.nurtureAfterWarmup = patch.nurtureAfterWarmup;
+    }
     this.config = next;
     if (this.db) await this.db.setSetting(CONFIG_KEY, this.config).catch(() => {});
     return this.config;
+  }
+
+  /**
+   * 为新注册 / 新入池账号安排 2 小时冷启动冷却期：
+   *   - warmupUntil = now + warmupMinutes（默认 120 分钟）
+   *   - 随机抽取 2~4 次聊天，在 2 小时内随机分配不固定时间点
+   */
+  async scheduleWarmupForNewAccount(acc, now = Date.now()) {
+    if (!acc || !acc.id) return null;
+    const warmMin = Math.max(0, Number(this.config.warmupMinutes) || 120);
+    if (warmMin === 0) return null;
+
+    const minC = Math.max(1, Number(this.config.warmupMinChats) || 2);
+    const maxC = Math.max(minC, Number(this.config.warmupMaxChats) || 4);
+    const target = minC + Math.floor(Math.random() * (maxC - minC + 1));
+    const until = now + warmMin * 60_000;
+
+    // 在 [now + 90s, until - 5min] 之间随机生成 target 个递增时间戳（不固定间隔）
+    const spanStart = now + 90_000;
+    const spanEnd = Math.max(spanStart + 60_000, until - 5 * 60_000);
+    const schedule = [];
+    for (let i = 0; i < target; i += 1) {
+      schedule.push(spanStart + Math.floor(Math.random() * (spanEnd - spanStart)));
+    }
+    schedule.sort((a, b) => a - b);
+
+    const prev = this.state[acc.id] || {};
+    this.state[acc.id] = {
+      ...prev,
+      warmedUp: false,
+      warmupStartedAt: now,
+      warmupUntil: until,
+      warmupTarget: target,
+      warmupChatsDone: 0,
+      warmupSchedule: schedule,
+    };
+    await this.#saveState();
+    this.log(
+      `[新号冷启动] ${acc.name || acc.id} 已进入 ${warmMin} 分钟冷却期，计划随机闲聊 ${target} 次（解禁时间 ${new Date(until).toLocaleTimeString('zh-CN')}）`,
+    );
+    return this.state[acc.id];
+  }
+
+  /** 读取单号冷启动状态；若已满足「聊满且停满 2 小时」自动标记为 warmedUp=true。 */
+  getWarmupInfo(acc, now = Date.now()) {
+    if (!acc || !acc.id) return { warmingUp: false, warmedUp: true };
+    const st = this.state[acc.id];
+    // 存量老号或无冷启动记录的号默认视为已养好
+    if (!st || st.warmedUp || !st.warmupUntil) {
+      return { warmingUp: false, warmedUp: true, chatsDone: st?.warmupChatsDone || 0, chatsTarget: st?.warmupTarget || 0, warmupUntil: 0, remainingMin: 0 };
+    }
+    const target = Number(st.warmupTarget || 0);
+    const done = Number(st.warmupChatsDone || 0);
+    const until = Number(st.warmupUntil || 0);
+    if (now >= until && done >= target) {
+      st.warmedUp = true;
+      this.#saveState().catch(() => {});
+      return { warmingUp: false, warmedUp: true, chatsDone: done, chatsTarget: target, warmupUntil: until, remainingMin: 0 };
+    }
+    const remainingMin = Math.max(0, Math.ceil((until - now) / 60_000));
+    return {
+      warmingUp: true,
+      warmedUp: false,
+      chatsDone: done,
+      chatsTarget: target,
+      warmupUntil: until,
+      remainingMin,
+    };
+  }
+
+  isWarmingUp(acc, now = Date.now()) {
+    return this.getWarmupInfo(acc, now).warmingUp;
   }
 
   async #saveState() {
@@ -205,6 +294,14 @@ class AccountNurtureService {
       dayKey: today,
       dayCount: res.ok ? prevCount + 1 : prevCount,
     };
+    if (reason === 'warmup' || (prev.warmupUntil && !prev.warmedUp)) {
+      const doneCount = Number(prev.warmupChatsDone || 0) + (res.ok ? 1 : 0);
+      next.warmupChatsDone = doneCount;
+      if (now >= Number(prev.warmupUntil || 0) && doneCount >= Number(prev.warmupTarget || 0)) {
+        next.warmedUp = true;
+        this.log(`[新号冷启动] ${acc.name || acc.id} 已完成 ${doneCount} 次闲聊且满 2 小时冷却，正式开放接单`);
+      }
+    }
     if (reason === 'risk-recheck') {
       next.lastRiskRecheckAt = now;
       next.lastRiskRecheckOk = Boolean(res.ok && !res.risk);
@@ -243,6 +340,9 @@ class AccountNurtureService {
     const now = Date.now();
     if (!force) {
       if (!this.config.enabled) return { skipped: true, reason: 'disabled', results: [] };
+      if (!this.config.nurtureAfterWarmup) {
+        return { skipped: true, reason: 'post_warmup_disabled', results: [] };
+      }
       const h = cnHour(now);
       if (h >= this.config.quietStartHour && h < this.config.quietEndHour) {
         return { skipped: true, reason: 'quiet_hours', results: [] };
@@ -334,10 +434,50 @@ class AccountNurtureService {
     }
   }
 
+  /** 新号冷启动定时轮询：按随机时间表对冷启动中的本机账号串行发送 2~4 次闲聊。 */
+  async runWarmupRound() {
+    if (this.running || !this.accountStore) return;
+    if (this.clusterManager && !this.clusterManager.isEnabled()) return;
+    const now = Date.now();
+    const candidates = [];
+    for (const acc of this.accountStore.accounts || []) {
+      if (!acc || acc.invalid || !acc.cookies?.sessionid) continue;
+      if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) continue;
+      const info = this.getWarmupInfo(acc, now);
+      if (!info.warmingUp) continue;
+      const st = this.state[acc.id];
+      const schedule = Array.isArray(st?.warmupSchedule) ? st.warmupSchedule : [];
+      const done = Number(st?.warmupChatsDone || 0);
+      const nextDue = schedule[done] || 0;
+      if (done < info.chatsTarget && nextDue > 0 && now >= nextDue) {
+        candidates.push(acc);
+      }
+    }
+    if (!candidates.length) return;
+    this.running = true;
+    try {
+      for (let i = 0; i < candidates.length; i += 1) {
+        await this.nurtureAccount(candidates[i], { reason: 'warmup' });
+        if (i < candidates.length - 1) {
+          await new Promise((r) => setTimeout(r, 4000 + Math.floor(Math.random() * 6000)));
+        }
+      }
+    } finally {
+      this.running = false;
+    }
+  }
+
   start() {
     if (this.nurtureTimer) clearInterval(this.nurtureTimer);
+    if (this.warmupTimer) clearInterval(this.warmupTimer);
     if (this.recheckTimer) clearInterval(this.recheckTimer);
-    // 每 30 分钟检查一次日常养号
+    // 每 2 分钟检查新号 2 小时冷启动随机时间表
+    this.warmupTimer = setInterval(() => {
+      this.runWarmupRound().catch((e) => this.log(`[新号冷启动] 异常：${e.message}`));
+    }, 2 * 60 * 1000);
+    if (typeof this.warmupTimer.unref === 'function') this.warmupTimer.unref();
+
+    // 每 30 分钟检查一次日常养号（仅当开启 nurtureAfterWarmup 时）
     this.nurtureTimer = setInterval(() => {
       this.runDailyRound({ force: false }).catch((e) => this.log(`[养号] 定时任务异常：${e.message}`));
     }, 30 * 60 * 1000);
@@ -348,23 +488,26 @@ class AccountNurtureService {
       this.checkExpiredRiskBlocks().catch(() => {});
     }, 3 * 60 * 1000);
     if (typeof this.recheckTimer.unref === 'function') this.recheckTimer.unref();
-    this.log('[养号] 自动养号与风控到期自动复检调度器已启动');
+    this.log('[养号] 新号2h冷启动 + 风控到期自动复检调度器已启动');
   }
 
   getStatus() {
     const today = todayKey();
-    const accounts = this.accountStore?.accounts || [];
+    const now = Date.now();
+    const accounts = (this.accountStore?.accounts || []).filter((a) => !a.invalid);
     const nurturedToday = accounts.filter((a) => {
       const st = this.state[a.id];
       return st && st.dayKey === today && Number(st.dayCount || 0) > 0;
     }).length;
+    const warmingUpCount = accounts.filter((a) => this.isWarmingUp(a, now)).length;
     return {
       config: this.config,
       running: this.running,
       today,
       nurturedToday,
+      warmingUpCount,
       watchingRiskCount: this.riskWatch.size,
-      totalAccounts: accounts.filter((a) => !a.invalid).length,
+      totalAccounts: accounts.length,
     };
   }
 }

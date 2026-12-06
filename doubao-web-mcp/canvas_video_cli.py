@@ -549,6 +549,7 @@ def main():
     ap.add_argument("--oss-ak", default="")
     ap.add_argument("--oss-sk", default="")
     ap.add_argument("--no-oss", action="store_true", help="跳过 OSS 上传")
+    ap.add_argument("--no-precheck", action="store_true", help="跳过做视频前日常闲聊风控复检")
     args = ap.parse_args()
 
     progress = Progress(args.progress)
@@ -580,6 +581,25 @@ def main():
         proxy_val = args.proxy.strip()
 
     cli = CanvasClient(ck, device_id, web_id, proxy=proxy_val)
+
+    # 做视频前先发 1 句日常闲聊复检（既养号又测风控，命中 710022004 立刻退出进 30 分钟冷却换号）
+    if not args.no_precheck:
+        try:
+            import asyncio as _asyncio
+            from nurture_questions import pick_question as _pick_q
+            from chat_nurture_cli import run as _run_chat_probe
+            probe_q = _pick_q()
+            progress.write(phase="submitting", note=f"做视频前闲聊复检（{probe_q}）")
+            probe_res = _asyncio.run(_run_chat_probe(args.cookies, probe_q, 25))
+            if probe_res.get("risk"):
+                msg = f"做视频前闲聊复检命中风控（710022004），暂停接单并冷却 30 分钟（问：{probe_q}）"
+                log(f"[precheck] {msg}")
+                result.write({"ok": False, "code": "risk", "error": msg, "reply": msg})
+                progress.write(phase="failed", note=msg)
+                return 1
+            log(f"[precheck] 闲聊复检通过（{probe_q}）")
+        except Exception as _pe:
+            log(f"[precheck] 复检异常（不阻断，继续提交）：{_pe}")
 
     progress.write(phase="submitting", note="创建画布")
     try:

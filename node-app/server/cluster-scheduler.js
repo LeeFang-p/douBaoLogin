@@ -17,6 +17,7 @@ class ClusterScheduler {
     videoQuota,
     inspector,
     healthTracker,
+    nurtureService = null,
     logger = () => {},
   } = {}) {
     this.db = db;
@@ -26,11 +27,13 @@ class ClusterScheduler {
     this.quota = videoQuota;
     this.inspector = inspector;
     this.health = healthTracker;
+    this.nurture = nurtureService;
     this.log = typeof logger === 'function' ? logger : () => {};
     this.timer = null;
     this.ticking = false;
     this.pendingWake = false;
     this.rrCursor = 0;
+    this.lastFailoverSweepAt = 0;
   }
 
   triggerNow() {
@@ -78,6 +81,17 @@ class ClusterScheduler {
       // 1) 租约超时回收：宕机节点的在途任务自动退回待分配
       await this.#reclaimExpiredLeases(now);
 
+      // 1.5) 节点长离线自动迁出 & 旧节点上线自动迁回（每 30 秒巡检一次）
+      let nodes = null;
+      let activeTasks = null;
+      if (now - this.lastFailoverSweepAt >= 30_000) {
+        this.lastFailoverSweepAt = now;
+        nodes = await this.cluster.listNodesEnriched();
+        const activeRes = await this.db.listVideoTasks({ limit: 100, offset: 0 });
+        activeTasks = activeRes.tasks || [];
+        await this.#syncOfflineFailoverAndRestore(now, nodes, activeTasks);
+      }
+
       // 2) 拉取待分配任务
       const maxRound = Math.max(1, Number(this.cluster.config.maxAssignPerRound) || 6);
       const { tasks: unassigned } = await this.db.listVideoTasks({
@@ -88,7 +102,7 @@ class ClusterScheduler {
       if (!unassigned.length) return;
 
       // 3) 在线且已启用、非排空的节点容量表
-      const nodes = await this.cluster.listNodesEnriched();
+      if (!nodes) nodes = await this.cluster.listNodesEnriched();
       const nodeMap = new Map();
       const slotMap = new Map();
       for (const n of nodes) {
@@ -109,8 +123,11 @@ class ClusterScheduler {
       const blocks = this.quota ? await this.quota.doubaoBlocks(now).catch(() => ({})) : {};
       const busyAccIds = new Set();
       // 查询当前已在途（queued/running）占用的账号，保证单账号并发=1
-      const { tasks: activeTasks } = await this.db.listVideoTasks({ limit: 100, offset: 0 });
-      for (const at of activeTasks || []) {
+      if (!activeTasks) {
+        const activeRes = await this.db.listVideoTasks({ limit: 100, offset: 0 });
+        activeTasks = activeRes.tasks || [];
+      }
+      for (const at of activeTasks) {
         if (['queued', 'running'].includes(at.status) && at.accountId) {
           busyAccIds.add(String(at.accountId));
         }
@@ -131,6 +148,7 @@ class ClusterScheduler {
         let pool = allAccounts.filter((acc) => {
           if (tried.has(String(acc.id))) return false;
           if (busyAccIds.has(String(acc.id))) return false;
+          if (this.nurture && this.nurture.isWarmingUp(acc, now)) return false;
           const bNodeId = String(acc.boundNodeId || '');
           const slot = slotMap.get(bNodeId);
           if (!slot || slot.free <= 0) return false;
@@ -209,6 +227,84 @@ class ClusterScheduler {
         failedAccountId: row.account_id || '',
       }).catch(() => {});
       this.log(`[统一调度] 回收超时任务 ${row.task_key}（原节点 ${row.assigned_node_id}）→ 重回待分配`);
+    }
+  }
+
+  /**
+   * 节点长离线迁出 & 旧节点上线自动迁回：
+   *   1) 若原节点重新上线且已启用，把此前因离线临时托管出去且当前空闲的账号迁回原节点；
+   *   2) 若某节点离线超过 offlineFailoverHours（默认 24 小时），将其名下账号随机分配给其他有余量的在线节点，并保留原节点记录。
+   */
+  async #syncOfflineFailoverAndRestore(now, nodes = [], activeTasks = []) {
+    const allAccounts = (this.accounts?.accounts || []).filter((a) => a && !a.invalid);
+    if (!allAccounts.length || !nodes.length) return;
+
+    const nodeMap = new Map(nodes.map((n) => [String(n.nodeId), n]));
+    const busyAccIds = new Set(
+      (activeTasks || [])
+        .filter((t) => ['queued', 'running'].includes(t.status) && t.accountId)
+        .map((t) => String(t.accountId)),
+    );
+
+    // 1) 旧服务器上线 → 把临时托管出去的账号迁回原服务器
+    if (this.cluster.config.autoRestoreHomeNode !== false) {
+      for (const acc of allAccounts) {
+        if (!acc.failoverActive || !acc.homeNodeId) continue;
+        if (String(acc.homeNodeId) === String(acc.boundNodeId)) continue;
+        if (busyAccIds.has(String(acc.id))) continue; // 正在跑视频的等跑完再迁回，不中断任务
+        const home = nodeMap.get(String(acc.homeNodeId));
+        if (home && home.online && home.enabled && home.status !== 'draining') {
+          await this.db.setDoubaoAccountNode(acc.id, home.nodeId, home.nodeName, { isFailover: false }).catch(() => {});
+          const prevNodeName = acc.boundNodeName || acc.boundNodeId;
+          acc.boundNodeId = home.nodeId;
+          acc.boundNodeName = home.nodeName;
+          acc.boundAt = now;
+          acc.failoverActive = false;
+          home.boundAccountCount = Number(home.boundAccountCount || 0) + 1;
+          const prevNode = nodeMap.get(String(prevNodeName));
+          if (prevNode) prevNode.boundAccountCount = Math.max(0, Number(prevNode.boundAccountCount || 0) - 1);
+          this.log(`[集群迁回] 原节点「${home.nodeName}」已上线，账号「${acc.name || acc.id}」已从「${prevNodeName}」自动迁回`);
+        }
+      }
+    }
+
+    // 2) 服务器离线超过阈值（默认 24 小时）→ 随机分配给其他有余量的在线已启用节点
+    const failHours = Number(this.cluster.config.offlineFailoverHours);
+    if (!Number.isFinite(failHours) || failHours <= 0) return;
+    const thresholdMs = failHours * 3600 * 1000;
+
+    const longOfflineNodeIds = new Set(
+      nodes
+        .filter((n) => !n.online && n.lastHeartbeatAt > 0 && (now - n.lastHeartbeatAt) >= thresholdMs)
+        .map((n) => String(n.nodeId)),
+    );
+    if (!longOfflineNodeIds.size) return;
+
+    const candidates = nodes.filter(
+      (n) => n.online && n.enabled && n.status !== 'draining' && Number(n.boundAccountCount || 0) < Number(n.maxAccounts || 10),
+    );
+    if (!candidates.length) return;
+
+    for (const acc of allAccounts) {
+      if (!longOfflineNodeIds.has(String(acc.boundNodeId || ''))) continue;
+      if (busyAccIds.has(String(acc.id))) continue;
+      const available = candidates.filter((n) => Number(n.boundAccountCount || 0) < Number(n.maxAccounts || 10));
+      if (!available.length) break;
+      const target = available[Math.floor(Math.random() * available.length)];
+      const oldName = acc.boundNodeName || acc.boundNodeId;
+      await this.db.setDoubaoAccountNode(acc.id, target.nodeId, target.nodeName, { isFailover: true }).catch(() => {});
+      if (!acc.homeNodeId) {
+        acc.homeNodeId = acc.boundNodeId;
+        acc.homeNodeName = oldName;
+      }
+      acc.boundNodeId = target.nodeId;
+      acc.boundNodeName = target.nodeName;
+      acc.boundAt = now;
+      acc.failoverActive = true;
+      target.boundAccountCount = Number(target.boundAccountCount || 0) + 1;
+      this.log(
+        `[离线迁出] 节点「${oldName}」离线超 ${failHours}h，账号「${acc.name || acc.id}」已随机临时分配至「${target.nodeName}」（原归属：${acc.homeNodeName || acc.homeNodeId}）`,
+      );
     }
   }
 }

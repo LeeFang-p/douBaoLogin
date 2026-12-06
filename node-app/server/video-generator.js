@@ -91,6 +91,7 @@ class VideoGenerator {
     clusterManager = null,
     clusterScheduler = null,
     healthTracker = null,
+    nurtureService = null,
     logger = () => {},
   } = {}) {
     this.accounts = accounts; // AccountsStore（用 .accounts 原始数组拿 cookies）
@@ -101,6 +102,7 @@ class VideoGenerator {
     this.clusterManager = clusterManager;
     this.clusterScheduler = clusterScheduler;
     this.healthTracker = healthTracker;
+    this.nurture = nurtureService;
     this.log = logger;
     this.running = new Map(); // taskId → { child, canceled, metaDriving }
     this.waitTimers = new Map(); // taskId → setTimeout（待调度到点自动重试）
@@ -276,6 +278,9 @@ class VideoGenerator {
     const valid = (all || []).filter((a) => {
       if (!a || !a.cookies || !a.cookies.sessionid || a.invalid) return false;
       if (this.clusterManager && !options.forceAccountId && !this.clusterManager.isAccountOwnedBySelf(a)) {
+        return false;
+      }
+      if (this.nurture && !options.forceAccountId && this.nurture.isWarmingUp(a)) {
         return false;
       }
       return true;

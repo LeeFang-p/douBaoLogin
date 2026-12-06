@@ -104,6 +104,7 @@ class AccountStore {
     this.busy = new Map();
     this.inspector = null;
     this.clusterManager = null;
+    this.nurtureService = null;
   }
 
   setInspector(inspector) {
@@ -112,6 +113,10 @@ class AccountStore {
 
   setClusterManager(cm) {
     this.clusterManager = cm;
+  }
+
+  setNurtureService(ns) {
+    this.nurtureService = ns;
   }
 
   async load() {
@@ -581,6 +586,7 @@ class AccountStore {
     // 批量接码重复命中同一豆包账号（按官方 userId 优先，其次按手机号）→ 覆盖 CK/session/昵称，
     // 保留原 acc.id 与 dl_video_quota_ledger 今日已用配额不变！
     let acc = this.accounts.find((a) => (userId && a.userId === userId) || (normPhone && a.phone === normPhone && (!a.userId || !userId)));
+    const isBrandNew = !acc;
     // 集群准入与单机账号上限硬拦截：未启用节点或已达上限一律拒绝新增/绑定账号
     let bindInfo = null;
     if (this.clusterManager) {
@@ -631,13 +637,20 @@ class AccountStore {
       acc.boundNodeId = bindInfo.nodeId;
       acc.boundNodeName = bindInfo.nodeName;
       acc.boundAt = Date.now();
-      await this.db.setDoubaoAccountNode(acc.id, bindInfo.nodeId, bindInfo.nodeName).catch(() => {});
+      acc.homeNodeId = bindInfo.nodeId;
+      acc.homeNodeName = bindInfo.nodeName;
+      acc.failoverActive = false;
+      await this.db.setDoubaoAccountNode(acc.id, bindInfo.nodeId, bindInfo.nodeName, { isFailover: false }).catch(() => {});
     }
     this.log(`[账号] 已登记账号：${acc.name || acc.id}（${this.accounts.length} 个${bindInfo ? `，绑定节点 ${bindInfo.nodeName}` : ''}）`);
     // 登录成功后自动设置"源头去水印 + 合规承诺"（非阻塞，避免拖慢登录）
     if (!meta.skipWatermark) this.autoSetupWatermark(acc);
     // 登录成功后自动检测号型（豆包原生/飞书）、会员与特惠价（非阻塞）
     this.autoInspect(acc);
+    // 仅新注册/新入池账号：启动 2 小时冷启动冷却期（随机聊 2~4 次后再开放接单）
+    if (isBrandNew && this.nurtureService) {
+      this.nurtureService.scheduleWarmupForNewAccount(acc).catch(() => {});
+    }
     return acc.id;
   }
 
