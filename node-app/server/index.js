@@ -1506,11 +1506,47 @@ app.get(
   }),
 );
 
-// 统计接口（职责单一）：只返回汇总结果，不接受分页参数；与分页列表接口相互独立。
+// 统计接口（职责单一）：返回任务状态汇总 + 今日 2.0 Fast 池额度（已用/总数/剩余，不含 2.5 专供会员号）。
 app.get(
   '/api/video-tasks/stats',
   asyncRoute(async (_req, res) => {
-    res.json({ ok: true, ...(await db.videoTaskStats()) });
+    const now = Date.now();
+    const [taskStats, quotaList] = await Promise.all([
+      db.videoTaskStats(),
+      (async () => {
+        if (now - _accountsQuotaCache.at > 5000) {
+          const all = accountStore.accounts || [];
+          const [ql, blks] = await Promise.all([
+            videoQuota.describeMany(all, now).catch(() => []),
+            videoQuota.doubaoBlocks(now).catch(() => ({})),
+          ]);
+          _accountsQuotaCache = {
+            at: now,
+            quotaById: new Map(ql.map((q) => [String(q.accountId), q])),
+            blocks: blks,
+          };
+        }
+        return Array.from(_accountsQuotaCache.quotaById.values());
+      })(),
+    ]);
+    let fastLimit = 0;
+    let fastUsed = 0;
+    let fastRemaining = 0;
+    for (const q of quotaList) {
+      if (q.dedicatedTo25) continue;
+      fastLimit += Number(q.limit || 0);
+      fastUsed += Number(q.used || 0);
+      fastRemaining += Number(q.remaining || 0);
+    }
+    res.json({
+      ok: true,
+      ...taskStats,
+      fastQuota: {
+        totalLimit: fastLimit,
+        usedToday: fastUsed,
+        remainingToday: fastRemaining,
+      },
+    });
   }),
 );
 
@@ -2036,6 +2072,8 @@ app.get('/api/accounts/list', asyncRoute(async (req, res) => {
     };
   }
   const { quotaById, blocks } = _accountsQuotaCache;
+  const nodesList = await db.listClusterNodes().catch(() => []);
+  const nodeInfoById = new Map(nodesList.map((n) => [n.nodeId, n]));
   const today = new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10);
 
   let items = all.map((acc) => {
@@ -2049,15 +2087,19 @@ app.get('/api/accounts/list', asyncRoute(async (req, res) => {
     const blk = blocks[String(acc.accId || acc.userId || acc.id)] || null;
     const h = healthTracker.compute({ acc, nurtureState: nst, doubaoBlock: blk, sessionRemainingDays: remDays });
     const accountKind = (prof && (prof.accountKind === 'doubao' || prof.accountKind === 'lark')) ? prof.accountKind : 'doubao';
+    const bNode = nodeInfoById.get(String(acc.boundNodeId || '')) || null;
     return {
       id: acc.id,
+      userId: String(acc.userId || ''),
       name: acc.name || '未命名',
       phone: acc.phone || '',
       doubaoMobile: prof?.doubaoMobile || '',
       accountKind,
       pool: prof?.pool || 'seedance_2.0_fast',
       boundNodeId: acc.boundNodeId || '',
-      boundNodeName: acc.boundNodeName || '',
+      boundNodeName: bNode?.nodeName || acc.boundNodeName || '',
+      boundNodeRemark: bNode?.remark || '',
+      boundNodeIp: bNode?.hostInfo?.publicIp || bNode?.hostInfo?.localIp || '',
       sessionValid,
       sessionRemainingDays: remDays,
       quotaUsed: q ? q.used : 0,
@@ -2242,6 +2284,37 @@ app.post('/api/accounts/:id/bind-node', asyncRoute(async (req, res) => {
   acc.boundNodeName = info.nodeName;
   acc.boundAt = Date.now();
   res.json({ ok: true, accountId: acc.id, boundNodeId: info.nodeId, boundNodeName: info.nodeName });
+}));
+
+app.post('/api/accounts/batch-bind-node', asyncRoute(async (req, res) => {
+  const ids = Array.isArray(req.body?.accountIds) ? req.body.accountIds.map(String).filter(Boolean) : [];
+  const targetNodeId = String(req.body?.nodeId || '').trim();
+  if (!ids.length) return res.status(400).json({ ok: false, error: '请先选择要换绑的账号' });
+  if (!targetNodeId) return res.status(400).json({ ok: false, error: '请选择目标服务器节点' });
+
+  const node = await db.getClusterNode(targetNodeId);
+  if (!node) return res.status(404).json({ ok: false, error: '目标服务器节点不存在' });
+  if (!node.enabled) {
+    return res.status(400).json({ ok: false, error: `节点「${node.nodeName}」尚未启用，禁止换绑入号` });
+  }
+  const currentCount = await db.countBoundAccountsByNode(targetNodeId);
+  const targets = (accountStore.accounts || []).filter((a) => ids.includes(String(a.id)));
+  const incomingNew = targets.filter((a) => String(a.boundNodeId || '') !== targetNodeId).length;
+  if (currentCount + incomingNew > node.maxAccounts) {
+    return res.status(400).json({
+      ok: false,
+      error: `目标节点「${node.nodeName}」剩余名额不足（当前 ${currentCount}/${node.maxAccounts}，本次新增 ${incomingNew} 个）`,
+    });
+  }
+  const now = Date.now();
+  for (const acc of targets) {
+    await db.setDoubaoAccountNode(acc.id, node.nodeId, node.nodeName);
+    acc.boundNodeId = node.nodeId;
+    acc.boundNodeName = node.nodeName;
+    acc.boundAt = now;
+  }
+  _accountsQuotaCache.at = 0;
+  res.json({ ok: true, updated: targets.length, nodeId: node.nodeId, nodeName: node.nodeName });
 }));
 
 app.post('/api/accounts/inspect-all', asyncRoute(async (_req, res) => {

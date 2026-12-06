@@ -577,7 +577,10 @@ class AccountStore {
   /** 登录成功后自动注册 / 更新账号（按 userId 幂等）。meta 可携带 com/phone/source。 */
   async upsertFromLogin(user, cookies, cookieFileName, meta = {}) {
     const userId = String(user.userId || user.user_id || '');
-    let acc = this.accounts.find((a) => a.userId && a.userId === userId);
+    const normPhone = String(meta.phone || '').replace(/\D/g, '').slice(-11);
+    // 批量接码重复命中同一豆包账号（按官方 userId 优先，其次按手机号）→ 覆盖 CK/session/昵称，
+    // 保留原 acc.id 与 dl_video_quota_ledger 今日已用配额不变！
+    let acc = this.accounts.find((a) => (userId && a.userId === userId) || (normPhone && a.phone === normPhone && (!a.userId || !userId)));
     // 集群准入与单机账号上限硬拦截：未启用节点或已达上限一律拒绝新增/绑定账号
     let bindInfo = null;
     if (this.clusterManager) {

@@ -1008,6 +1008,12 @@ export default function VideoTasksView() {
           { value: successCount, label: '成功', tone: 'ok' },
           { value: failedCount, label: '失败', tone: failedCount > 0 ? 'bad' : '' },
           { value: stats.today || 0, label: '今日新增', tone: 'info' },
+          {
+            value: `${stats.fastQuota?.usedToday ?? 0}/${stats.fastQuota?.totalLimit ?? 0}`,
+            label: '今日 Fast 已用/总数',
+            tone: (stats.fastQuota?.remainingToday ?? 0) > 0 ? 'ok' : 'bad',
+            hint: `今日 2.0 Fast 剩余 ${stats.fastQuota?.remainingToday ?? 0} 条（不含 2.5 专供会员号）`,
+          },
         ]}
       />
 

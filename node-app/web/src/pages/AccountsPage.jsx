@@ -5,6 +5,7 @@ import {
   Button,
   Drawer,
   Input,
+  Modal,
   Select,
   Space,
   Table,
@@ -12,6 +13,7 @@ import {
   Tooltip,
 } from 'antd';
 import {
+  ClusterOutlined,
   ImportOutlined,
   ReloadOutlined,
   SearchOutlined,
@@ -33,6 +35,36 @@ export default function AccountsPage({ onOpenImport }) {
   const [busyId, setBusyId] = useState('');
   const [inspectAllBusy, setInspectAllBusy] = useState(false);
   const [nurtureDrawerId, setNurtureDrawerId] = useState('');
+  const [selectedRowKeys, setSelectedRowKeys] = useState([]);
+  const [rebindOpen, setRebindOpen] = useState(false);
+  const [targetNodeId, setTargetNodeId] = useState('');
+  const [rebindBusy, setRebindBusy] = useState(false);
+
+  const nodesQ = useQuery({
+    queryKey: ['cluster-nodes-for-rebind'],
+    queryFn: () => apiGet('/api/cluster/nodes'),
+    enabled: rebindOpen,
+  });
+
+  const onConfirmBatchRebind = async () => {
+    if (!targetNodeId) return message.warning('请先选择目标服务器');
+    setRebindBusy(true);
+    try {
+      const r = await apiPost('/api/accounts/batch-bind-node', {
+        accountIds: selectedRowKeys,
+        nodeId: targetNodeId,
+      });
+      message.success(`已将 ${r.updated} 个账号换绑至「${r.nodeName}」`);
+      setRebindOpen(false);
+      setSelectedRowKeys([]);
+      setTargetNodeId('');
+      qc.invalidateQueries({ queryKey: ['accounts-list'] });
+    } catch (e) {
+      message.error(e.message);
+    } finally {
+      setRebindBusy(false);
+    }
+  };
 
   const listQ = useQuery({
     queryKey: ['accounts-list', page, pageSize, q, kind, session],
@@ -112,9 +144,9 @@ export default function AccountsPage({ onOpenImport }) {
 
   const columns = [
     {
-      title: '账号 / 节点',
+      title: '账号 / 官方 UID',
       key: 'name',
-      width: 220,
+      width: 215,
       render: (_, r) => (
         <div>
           <Space size={4}>
@@ -124,8 +156,27 @@ export default function AccountsPage({ onOpenImport }) {
             </Tag>
           </Space>
           <div className="mono" style={{ fontSize: 11, color: '#64748b' }}>
-            {r.phone || r.doubaoMobile || r.id}
-            {r.boundNodeName ? ` · ${r.boundNodeName}` : ''}
+            {r.phone || r.doubaoMobile || '—'}
+          </div>
+          {r.userId && (
+            <div className="mono" style={{ fontSize: 10, color: '#94a3b8' }} title={`豆包官方账号ID: ${r.userId}`}>
+              UID {r.userId}
+            </div>
+          )}
+        </div>
+      ),
+    },
+    {
+      title: '绑定服务器',
+      key: 'boundServer',
+      width: 150,
+      render: (_, r) => (
+        <div style={{ fontSize: 12, lineHeight: 1.4 }}>
+          <div style={{ fontWeight: 500, color: '#0f172a' }}>
+            {r.boundNodeRemark || r.boundNodeName || '未绑定'}
+          </div>
+          <div className="mono" style={{ fontSize: 11, color: '#64748b' }}>
+            {r.boundNodeIp || r.boundNodeName || ''}
           </div>
         </div>
       ),
@@ -265,6 +316,11 @@ export default function AccountsPage({ onOpenImport }) {
           desc="精简接口 /api/accounts/list（无 Cookie/日志冗余），点击健康度按需查看近 5 条养号记录"
           action={
             <Space size={6}>
+              {selectedRowKeys.length > 0 && (
+                <Button type="primary" icon={<ClusterOutlined />} onClick={() => setRebindOpen(true)}>
+                  批量换绑服务器 ({selectedRowKeys.length})
+                </Button>
+              )}
               <Button type="primary" ghost loading={inspectAllBusy} onClick={onInspectAll}>检测号型/特惠</Button>
               {onOpenImport && <Button icon={<ImportOutlined />} onClick={onOpenImport}>导入 CK</Button>}
               <Button icon={<ReloadOutlined />} loading={listQ.isFetching} onClick={() => listQ.refetch()}>刷新</Button>
@@ -308,10 +364,14 @@ export default function AccountsPage({ onOpenImport }) {
         <Table
           size="small"
           rowKey="id"
+          rowSelection={{
+            selectedRowKeys,
+            onChange: setSelectedRowKeys,
+          }}
           loading={listQ.isLoading}
           dataSource={data.items || []}
           columns={columns}
-          scroll={{ x: 900 }}
+          scroll={{ x: 1060 }}
           pagination={{
             current: page,
             pageSize,
@@ -366,6 +426,32 @@ export default function AccountsPage({ onOpenImport }) {
           </Space>
         )}
       </Drawer>
+
+      <Modal
+        title={`批量换绑服务器（已选 ${selectedRowKeys.length} 个账号）`}
+        open={rebindOpen}
+        onCancel={() => setRebindOpen(false)}
+        onOk={onConfirmBatchRebind}
+        confirmLoading={rebindBusy}
+        okText="确认换绑"
+        destroyOnClose
+      >
+        <div style={{ marginBottom: 8, color: '#64748b', fontSize: 12 }}>
+          仅允许换绑至「已启用」且未达绑定上限的服务器节点：
+        </div>
+        <Select
+          style={{ width: '100%' }}
+          placeholder="选择目标服务器"
+          value={targetNodeId || undefined}
+          onChange={setTargetNodeId}
+          loading={nodesQ.isLoading}
+          options={(nodesQ.data?.nodes || []).map((n) => ({
+            value: n.nodeId,
+            disabled: !n.enabled,
+            label: `${n.remark ? `${n.remark} (${n.nodeName})` : n.nodeName} · ${n.boundAccountCount}/${n.maxAccounts}${!n.enabled ? ' [未启用]' : ''}`,
+          }))}
+        />
+      </Modal>
     </div>
   );
 }

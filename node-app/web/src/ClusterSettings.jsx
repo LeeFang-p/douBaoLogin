@@ -4,6 +4,7 @@ import {
   App as AntApp,
   Button,
   Form,
+  Input,
   InputNumber,
   Popconfirm,
   Select,
@@ -121,6 +122,27 @@ export default function ClusterSettings({ mode = 'all' }) {
             {n.nodeId}
           </div>
         </div>
+      ),
+    },
+    {
+      title: '服务器备注',
+      key: 'remark',
+      width: 170,
+      render: (_, n) => (
+        <Input
+          key={`${n.nodeId}-rmk-${n.remark || ''}`}
+          size="small"
+          placeholder="添加备注（如：杭州1号机）"
+          defaultValue={n.remark || ''}
+          maxLength={40}
+          onPressEnter={(e) => e.currentTarget.blur()}
+          onBlur={(e) => {
+            const v = e.target.value.trim();
+            if (v !== (n.remark || '')) {
+              patchNode(n.nodeId, { remark: v }, '服务器备注已保存');
+            }
+          }}
+        />
       ),
     },
     {

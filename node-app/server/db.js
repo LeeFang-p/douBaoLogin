@@ -362,6 +362,7 @@ class Db {
 
     // 账号-机器强绑定列
     for (const ddl of [
+      `ALTER TABLE dl_cluster_nodes ADD COLUMN remark TEXT DEFAULT ''`,
       `ALTER TABLE dl_doubao_accounts ADD COLUMN bound_node_id TEXT DEFAULT ''`,
       `ALTER TABLE dl_doubao_accounts ADD COLUMN bound_node_name TEXT DEFAULT ''`,
       `ALTER TABLE dl_doubao_accounts ADD COLUMN bound_at BIGINT DEFAULT 0`,
@@ -1662,6 +1663,7 @@ class Db {
     const sets = [];
     const vals = { node_id: String(nodeId), updated_at: Date.now() };
     if ('nodeName' in patch) { sets.push('node_name = @node_name'); vals.node_name = String(patch.nodeName || '').trim(); }
+    if ('remark' in patch) { sets.push('remark = @remark'); vals.remark = String(patch.remark || '').trim().slice(0, 80); }
     if ('enabled' in patch) { sets.push('enabled = @enabled'); vals.enabled = Boolean(patch.enabled); }
     if ('status' in patch && ['online', 'draining', 'offline'].includes(patch.status)) {
       sets.push('status = @status');
@@ -2279,6 +2281,7 @@ function rowToClusterNode(row) {
   return {
     nodeId: row.node_id,
     nodeName: row.node_name || row.node_id,
+    remark: row.remark || '',
     hostInfo: safeParse(row.host_info, {}),
     status: row.status || 'online',
     enabled: Boolean(row.enabled),
