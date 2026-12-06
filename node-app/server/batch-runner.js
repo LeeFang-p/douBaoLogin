@@ -1231,6 +1231,14 @@ class BatchRunner extends EventEmitter {
         if (webTriplet.web_id) cookies.web_id = String(webTriplet.web_id);
         if (webTriplet.device_id) cookies.device_id = String(webTriplet.device_id);
         else if (webTriplet.web_id && !cookies.device_id) cookies.device_id = String(webTriplet.web_id);
+        // 兜底：每号独立 19 位 device_id / web_id / fp 三元组，避免落盘缺指纹或回退共享默认 device_id
+        if (!cookies.device_id) {
+          let did = String(1 + Math.floor(Math.random() * 9));
+          for (let i = 0; i < 18; i += 1) did += String(Math.floor(Math.random() * 10));
+          cookies.device_id = did;
+        }
+        if (!cookies.web_id) cookies.web_id = String(cookies.device_id);
+        if (!cookies.fp) cookies.fp = cookies.s_v_web_id ? String(cookies.s_v_web_id) : `verify_${cookies.device_id}`;
         await fsp.writeFile(fullCookiePath, `${JSON.stringify(cookies, null, 2)}\n`, 'utf8');
 
         // 4) 写入号池（受当前节点 enabled 与 maxAccounts 上限保护）

@@ -215,7 +215,7 @@ class AccountHealthTracker {
       score -= 10;
       reasons.push('去水印未完成');
     }
-    if (!acc.cookies?.s_v_web_id && !acc.cookies?.fp) {
+    if (!acc.cookies?.s_v_web_id && !acc.cookies?.fp && !acc.cookies?.device_id) {
       score -= 10;
       reasons.push('缺少设备指纹');
     }
