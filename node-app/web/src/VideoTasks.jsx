@@ -933,25 +933,6 @@ export default function VideoTasksView() {
       ),
     },
     {
-      title: '模型 / 参数',
-      key: 'model',
-      width: 156,
-      render: (_, task) => (
-        <div className="vt-cell-model">
-          <span className="vt-model">{task.model || '——'}</span>
-          <span className="vt-cell-sub mono">
-            {[
-              task.params?.ratio,
-              task.params?.duration ? `${task.params.duration}s` : '',
-              task.params?.resolution || task.resolution,
-            ]
-              .filter(Boolean)
-              .join(' · ') || '默认参数'}
-          </span>
-        </div>
-      ),
-    },
-    {
       title: '耗时',
       key: 'elapsed',
       width: 96,

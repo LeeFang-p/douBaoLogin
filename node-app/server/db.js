@@ -1247,6 +1247,7 @@ class Db {
       RETURNING id
     `, { com: t.com, phone: t.phone, sms_base: t.smsBase, sms_token: t.smsToken, now });
     this._videoStatsCache = null;
+    this._videoListCache = null;
     return r.rows[0].id;
   }
 
@@ -1387,6 +1388,7 @@ class Db {
       updated_at: now,
     });
     this._videoStatsCache = null;
+    this._videoListCache = null;
     return r.rows[0].id;
   }
 
@@ -1434,7 +1436,10 @@ class Db {
     const r = await this.#query(
       `UPDATE dl_video_tasks SET ${sets.join(', ')}, updated_at = @updated_at WHERE id = @id`, vals,
     );
-    if (r.rowCount > 0) this._videoStatsCache = null;
+    if (r.rowCount > 0) {
+      this._videoStatsCache = null;
+      this._videoListCache = null;
+    }
     return r.rowCount > 0;
   }
 
@@ -1464,23 +1469,27 @@ class Db {
       where.push('(title ILIKE @q OR task_key ILIKE @q OR prompt ILIKE @q OR submitter ILIKE @q)');
       vals.q = `%${q}%`;
     }
+    const lim = Number(limit) || 100;
+    const off = Number(offset) || 0;
+    const cacheKey = `${status || ''}|${stage || ''}|${viewStatus || ''}|${submitter || ''}|${q || ''}|${lim}|${off}`;
+    const now = Date.now();
+    if (this._videoListCache && this._videoListCache.key === cacheKey && (now - this._videoListCache.at) < 5000) {
+      return this._videoListCache.data;
+    }
     const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
-    // 列表只取摘要列：prompt / materials / logs / stage_history / error 属于「展开后才需要」的详情，
-    // 不进列表响应，避免未展开时传输冗余字段（详情按需走 getVideoTask → GET /api/video-tasks/:id）。
-    // 注意 q 筛选仍在 WHERE 里用 prompt ILIKE，列裁剪不影响搜索。
     const listColumns = 'id, task_key, title, status, stage, progress, submitter, account_id, '
       + 'assigned_node_id, assigned_at, lease_until, tried_accounts, '
       + 'model, params, estimated_seconds, actual_seconds, output_url, thumbnail_url, resolution, '
-      + 'duration_seconds, retry_count, max_retries, started_at, finished_at, created_at, updated_at';
-    const [countRes, listRes] = await Promise.all([
-      this.#query(`SELECT COUNT(*)::int AS n FROM dl_video_tasks ${clause}`, vals),
-      this.#query(
-        `SELECT ${listColumns} FROM dl_video_tasks ${clause} ORDER BY created_at DESC, id DESC LIMIT @limit OFFSET @offset`,
-        { ...vals, limit: Number(limit) || 100, offset: Number(offset) || 0 },
-      ),
-    ]);
-    const total = Number(countRes.rows[0]?.n || 0);
-    return { total, tasks: listRes.rows.map((r) => rowToVideoTask(r, { summary: true })) };
+      + 'duration_seconds, retry_count, max_retries, started_at, finished_at, created_at, updated_at, '
+      + 'COUNT(*) OVER()::int AS __total';
+    const listRes = await this.#query(
+      `SELECT ${listColumns} FROM dl_video_tasks ${clause} ORDER BY created_at DESC, id DESC LIMIT @limit OFFSET @offset`,
+      { ...vals, limit: lim, offset: off },
+    );
+    const total = listRes.rows.length > 0 ? Number(listRes.rows[0].__total || 0) : 0;
+    const data = { total, tasks: listRes.rows.map((r) => rowToVideoTask(r, { summary: true })) };
+    this._videoListCache = { key: cacheKey, at: now, data };
+    return data;
   }
 
   /** 轻量取提交人去选项，避免 meta 接口把整张任务表读进内存。 */
@@ -1504,7 +1513,10 @@ class Db {
   async deleteVideoTask(id) {
     await this.ready;
     const r = await this.#query('DELETE FROM dl_video_tasks WHERE id = $1', [Number(id)]);
-    if (r.rowCount > 0) this._videoStatsCache = null;
+    if (r.rowCount > 0) {
+      this._videoStatsCache = null;
+      this._videoListCache = null;
+    }
     return r.rowCount > 0;
   }
 
@@ -1529,6 +1541,7 @@ class Db {
     await this.ready;
     const r = await this.#query('DELETE FROM dl_video_tasks');
     this._videoStatsCache = null;
+    this._videoListCache = null;
     return Number(r.rowCount) || 0;
   }
 
@@ -1742,7 +1755,10 @@ class Db {
       WHERE id = $5 AND status = 'unassigned'
       RETURNING id
     `, [String(accountId || ''), String(assignedNodeId || ''), now, Number(leaseUntil || 0), Number(taskId)]);
-    if (r.rowCount > 0) this._videoStatsCache = null;
+    if (r.rowCount > 0) {
+      this._videoStatsCache = null;
+      this._videoListCache = null;
+    }
     return r.rowCount > 0;
   }
 
@@ -1893,6 +1909,7 @@ class Db {
       at,
     });
     this._videoStatsCache = null;
+    this._videoListCache = null;
     return r.rows[0].id;
   }
 
