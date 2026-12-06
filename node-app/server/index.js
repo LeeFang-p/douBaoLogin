@@ -1906,7 +1906,24 @@ app.get('/api/cluster/overview', asyncRoute(async (_req, res) => {
 }));
 
 app.post('/api/cluster/config', asyncRoute(async (req, res) => {
+  const prevMaxAcc = clusterManager.config.defaultMaxAccounts;
+  const prevMaxConc = clusterManager.config.defaultMaxConcurrency;
   const config = await clusterManager.updateConfig(req.body || {});
+  // 同步更新仍使用旧默认值的已有节点（避免改了全局默认后，已入库节点还停留在旧值）
+  const nodes = await db.listClusterNodes();
+  for (const n of nodes) {
+    const patch = {};
+    if (config.defaultMaxAccounts !== prevMaxAcc && n.maxAccounts === prevMaxAcc) {
+      patch.maxAccounts = config.defaultMaxAccounts;
+    }
+    if (config.defaultMaxConcurrency !== prevMaxConc && n.maxConcurrency === prevMaxConc) {
+      patch.maxConcurrency = config.defaultMaxConcurrency;
+    }
+    if (Object.keys(patch).length) {
+      const updated = await db.updateClusterNode(n.nodeId, patch);
+      if (n.nodeId === clusterManager.nodeId) clusterManager.selfNode = updated;
+    }
+  }
   res.json({ ok: true, config });
 }));
 

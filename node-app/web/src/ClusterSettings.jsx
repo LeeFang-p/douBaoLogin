@@ -180,6 +180,7 @@ export default function ClusterSettings() {
             {n.boundAccountCount} /
           </span>
           <InputNumber
+            key={`${n.nodeId}-acc-${n.maxAccounts}`}
             size="small"
             min={1}
             max={500}
@@ -205,6 +206,7 @@ export default function ClusterSettings() {
             {n.runningCount} /
           </span>
           <InputNumber
+            key={`${n.nodeId}-conc-${n.maxConcurrency}`}
             size="small"
             min={1}
             max={10}
