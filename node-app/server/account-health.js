@@ -13,7 +13,10 @@ const HEALTH_STATS_KEY = 'account_health_stats';
 const SEVEN_DAYS_MS = 7 * 86_400_000;
 const THREE_DAYS_MS = 3 * 86_400_000;
 
-async function cleanOldFilesInDir(dir, maxAgeMs) {
+const PROTECTED_FILES = new Set(['exec-pool-heartbeat.json', 'exec-pool.lock', 'run-counts.json']);
+
+async function cleanOldFilesInDir(dir, maxAgeMs, { recursive = false, skipDirs = [] } = {}) {
+  if (!dir || maxAgeMs <= 0) return 0;
   let deleted = 0;
   const now = Date.now();
   let entries;
@@ -22,11 +25,20 @@ async function cleanOldFilesInDir(dir, maxAgeMs) {
   } catch {
     return 0;
   }
+  const skipSet = new Set(skipDirs);
   for (const ent of entries) {
-    if (!ent.isFile()) continue;
-    // 保护心跳/锁/计数文件
-    if (['exec-pool-heartbeat.json', 'exec-pool.lock', 'run-counts.json'].includes(ent.name)) continue;
+    if (PROTECTED_FILES.has(ent.name)) continue;
     const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) {
+      if (!recursive || skipSet.has(ent.name)) continue;
+      deleted += await cleanOldFilesInDir(full, maxAgeMs, { recursive: true });
+      try {
+        const rest = await fs.readdir(full);
+        if (rest.length === 0) await fs.rmdir(full);
+      } catch { /* ignore */ }
+      continue;
+    }
+    if (!ent.isFile()) continue;
     try {
       const st = await fs.stat(full);
       if (now - st.mtimeMs > maxAgeMs) {
@@ -36,6 +48,24 @@ async function cleanOldFilesInDir(dir, maxAgeMs) {
     } catch { /* ignore */ }
   }
   return deleted;
+}
+
+async function trimOversizedLog(filePath, maxBytes = 20 * 1024 * 1024, keepBytes = 2 * 1024 * 1024) {
+  try {
+    const st = await fs.stat(filePath);
+    if (!st.isFile() || st.size <= maxBytes) return false;
+    const fh = await fs.open(filePath, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(keepBytes);
+      await fh.read(buf, 0, keepBytes, st.size - keepBytes);
+      await fs.writeFile(filePath, buf);
+      return true;
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    return false;
+  }
 }
 
 class AccountHealthTracker {
@@ -217,41 +247,100 @@ class AccountHealthTracker {
     };
   }
 
-  /** 启动防膨胀定期清理（PG 过期流水 + 本机 3 天前临时文件）。 */
-  startDailyCleanup({ clusterManager, genTmpDir, riskDebugDir } = {}) {
+  /** 清理已删除或长期无活动的僵尸账号健康记录，防止内存与 dl_settings 膨胀。 */
+  async pruneStaleStats(now = Date.now(), activeIds = null) {
+    const cut = now - SEVEN_DAYS_MS;
+    let pruned = 0;
+    for (const [accId, st] of Object.entries(this.stats)) {
+      if (activeIds && activeIds.has(accId)) continue;
+      const lastAt = Number(st?.lastVideoAt || 0);
+      const protectUntil = Number(st?.rebindProtectUntil || 0);
+      const hasRecentRisk = Array.isArray(st?.risks) && st.risks.some((t) => Number(t) > cut);
+      if (lastAt < cut && protectUntil < now && !hasRecentRisk) {
+        delete this.stats[accId];
+        pruned += 1;
+      }
+    }
+    if (pruned > 0) await this.#save();
+    return pruned;
+  }
+
+  /** 执行一次系统资源与数据回收（本机临时/产物/大日志 + Leader 清理 PG 过期记录）。 */
+  async runCleanupOnce() {
+    const opts = this._cleanupOpts || {};
+    const cfg = opts.clusterManager?.config || {};
+    const tempDays = Math.max(1, Number(cfg.tempFileRetentionDays ?? 3));
+    const outputDays = Math.max(0, Number(cfg.outputFileRetentionDays ?? 7));
+    const taskDays = Math.max(0, Number(cfg.videoTaskRetentionDays ?? 14));
+    const tempMs = tempDays * 86_400_000;
+    const now = Date.now();
+
+    let localDeleted = 0;
+    if (opts.genTmpDir) {
+      localDeleted += await cleanOldFilesInDir(opts.genTmpDir, tempMs);
+      localDeleted += await cleanOldFilesInDir(path.join(opts.genTmpDir, 'queue', '_done'), 86_400_000);
+      localDeleted += await cleanOldFilesInDir(path.join(opts.genTmpDir, 'queue', '_dead'), 86_400_000);
+      localDeleted += await cleanOldFilesInDir(path.join(opts.genTmpDir, 'queue', '_stale'), 86_400_000);
+    }
+    if (opts.riskDebugDir) {
+      localDeleted += await cleanOldFilesInDir(opts.riskDebugDir, tempMs, { recursive: true });
+    }
+    if (opts.runtimeDir) {
+      localDeleted += await cleanOldFilesInDir(path.join(opts.runtimeDir, 'snapshots'), tempMs, { recursive: true });
+      await trimOversizedLog(path.join(opts.runtimeDir, 'server-out.log'));
+      await trimOversizedLog(path.join(opts.runtimeDir, 'server-err.log'));
+    }
+    if (opts.outputDir && outputDays > 0) {
+      localDeleted += await cleanOldFilesInDir(opts.outputDir, outputDays * 86_400_000, {
+        recursive: true,
+        skipDirs: ['.gen'],
+      });
+    }
+
+    const activeIds = typeof opts.getActiveAccountIds === 'function' ? opts.getActiveAccountIds() : null;
+    const statsPruned = await this.pruneStaleStats(now, activeIds).catch(() => 0);
+
+    let dbClean = null;
+    if (this.db && (!opts.clusterManager || opts.clusterManager.isLeader)) {
+      dbClean = await this.db.cleanupExpiredData(now, { videoTaskRetentionDays: taskDays });
+    }
+    this._lastCleanupAt = now;
+    const dbTotal = dbClean
+      ? (dbClean.commandsDeleted + dbClean.quotaLedgerDeleted + dbClean.quotaBlocksDeleted
+        + dbClean.sessionsDeleted + dbClean.deviceStatesDeleted + dbClean.videoTasksDeleted + dbClean.batchTasksDeleted)
+      : 0;
+    if (localDeleted > 0 || statsPruned > 0 || dbTotal > 0) {
+      this.log(
+        `[资源清理] 本机文件 ${localDeleted} / 内存状态 ${statsPruned}`
+        + (dbClean
+          ? `；DB 清理任务 ${dbClean.videoTasksDeleted} / 批任务 ${dbClean.batchTasksDeleted} / 指令 ${dbClean.commandsDeleted} / 流水 ${dbClean.quotaLedgerDeleted} / 封锁 ${dbClean.quotaBlocksDeleted} / 会话 ${dbClean.sessionsDeleted}`
+          : ''),
+      );
+    }
+    return { ok: true, localDeleted, statsPruned, dbClean };
+  }
+
+  /** 启动防膨胀定期清理（支持热更新 cleanupIntervalHours / 保留天数）。 */
+  startDailyCleanup(opts = {}) {
+    this._cleanupOpts = opts;
+    this._lastCleanupAt = this._lastCleanupAt || 0;
     if (this.cleanupTimer) clearInterval(this.cleanupTimer);
     if (this.firstCleanupTimer) clearTimeout(this.firstCleanupTimer);
 
-    const run = async () => {
+    const checkAndRun = async () => {
       try {
-        let localDeleted = 0;
-        if (genTmpDir) {
-          localDeleted += await cleanOldFilesInDir(genTmpDir, THREE_DAYS_MS);
-          localDeleted += await cleanOldFilesInDir(path.join(genTmpDir, 'queue', '_done'), 86_400_000);
-          localDeleted += await cleanOldFilesInDir(path.join(genTmpDir, 'queue', '_dead'), 86_400_000);
-          localDeleted += await cleanOldFilesInDir(path.join(genTmpDir, 'queue', '_stale'), 86_400_000);
-        }
-        if (riskDebugDir) {
-          localDeleted += await cleanOldFilesInDir(riskDebugDir, THREE_DAYS_MS);
-        }
-        let dbClean = null;
-        if (this.db && (!clusterManager || clusterManager.isLeader)) {
-          dbClean = await this.db.cleanupExpiredData(Date.now());
-        }
-        if (localDeleted > 0 || (dbClean && (dbClean.commandsDeleted || dbClean.quotaLedgerDeleted || dbClean.quotaBlocksDeleted))) {
-          this.log(
-            `[资源清理] 本机清理临时文件 ${localDeleted} 个`
-            + (dbClean ? `；DB 清理指令 ${dbClean.commandsDeleted} / 流水 ${dbClean.quotaLedgerDeleted} / 过期封锁 ${dbClean.quotaBlocksDeleted}` : ''),
-          );
+        const hours = Math.max(1, Number(this._cleanupOpts?.clusterManager?.config?.cleanupIntervalHours ?? 6));
+        if (Date.now() - this._lastCleanupAt >= hours * 3600 * 1000) {
+          await this.runCleanupOnce();
         }
       } catch (e) {
         this.log(`[资源清理] 异常：${e.message}`);
       }
     };
 
-    this.firstCleanupTimer = setTimeout(run, 10 * 60 * 1000);
+    this.firstCleanupTimer = setTimeout(() => { this.runCleanupOnce().catch((e) => this.log(`[资源清理] 异常：${e.message}`)); }, 10 * 60 * 1000);
     if (typeof this.firstCleanupTimer.unref === 'function') this.firstCleanupTimer.unref();
-    this.cleanupTimer = setInterval(run, 24 * 3600 * 1000);
+    this.cleanupTimer = setInterval(checkAndRun, 60 * 60 * 1000);
     if (typeof this.cleanupTimer.unref === 'function') this.cleanupTimer.unref();
   }
 }

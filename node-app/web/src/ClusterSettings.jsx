@@ -148,10 +148,17 @@ export default function ClusterSettings({ mode = 'all' }) {
     {
       title: '主机 / IP',
       key: 'host',
-      width: 190,
+      width: 215,
       render: (_, n) => (
-        <div style={{ fontSize: 12 }}>
-          <div className="mono">{n.hostInfo?.publicIp || n.hostInfo?.localIp || '—'}</div>
+        <div style={{ fontSize: 12, lineHeight: 1.55 }}>
+          <div className="mono">
+            <span style={{ color: '#64748b' }}>公网：</span>
+            {n.hostInfo?.publicIp || '未探测'}
+          </div>
+          <div className="mono">
+            <span style={{ color: '#64748b' }}>内网：</span>
+            {n.hostInfo?.localIp || '—'}
+          </div>
           <div style={{ color: '#64748b' }}>
             {n.hostInfo?.hostname || ''} {n.hostInfo?.cpus ? `· ${n.hostInfo.cpus}C/${n.hostInfo.memGb}G` : ''}
           </div>
@@ -463,11 +470,56 @@ export default function ClusterSettings({ mode = 'all' }) {
             >
               <Switch checkedChildren="阶梯加长" unCheckedChildren="固定冷却" />
             </Form.Item>
+
+            <Form.Item
+              name="videoTaskRetentionDays"
+              label="已完成任务保留天数（0=不清理）"
+              tooltip="自动清理超过该天数的已完成/失败/取消视频任务及批量接码任务记录，防止数据库膨胀"
+            >
+              <InputNumber min={0} max={365} style={{ width: '100%' }} />
+            </Form.Item>
+            <Form.Item
+              name="outputFileRetentionDays"
+              label="本地视频产物保留天数（0=不清理）"
+              tooltip="自动清理本机 doubao_output 目录下超过该天数的视频/封面及测试临时目录"
+            >
+              <InputNumber min={0} max={180} style={{ width: '100%' }} />
+            </Form.Item>
+            <Form.Item
+              name="tempFileRetentionDays"
+              label="临时与调试文件保留天数"
+              tooltip="自动清理 .gen、risk-debug、snapshots 中的过期临时文件，并自动截断超过 20MB 的运行日志"
+            >
+              <InputNumber min={1} max={30} style={{ width: '100%' }} />
+            </Form.Item>
+            <Form.Item
+              name="cleanupIntervalHours"
+              label="资源回收执行周期（小时）"
+              tooltip="系统后台自动执行数据库与磁盘清理的间隔小时数（热生效）"
+            >
+              <InputNumber min={1} max={72} style={{ width: '100%' }} />
+            </Form.Item>
           </div>
 
-          <Button type="primary" htmlType="submit" icon={<SaveOutlined />} loading={saving}>
-            保存并热生效
-          </Button>
+          <Space size={10}>
+            <Button type="primary" htmlType="submit" icon={<SaveOutlined />} loading={saving}>
+              保存并热生效
+            </Button>
+            <Button
+              onClick={async () => {
+                try {
+                  const r = await api('/api/system/cleanup', { method: 'POST' });
+                  const d = r.dbClean || {};
+                  const dbN = (d.videoTasksDeleted || 0) + (d.batchTasksDeleted || 0) + (d.commandsDeleted || 0) + (d.quotaLedgerDeleted || 0) + (d.quotaBlocksDeleted || 0) + (d.sessionsDeleted || 0);
+                  message.success(`资源回收完成：本机文件 ${r.localDeleted || 0} 个，内存状态 ${r.statsPruned || 0} 条，数据库记录 ${dbN} 条`);
+                } catch (e) {
+                  message.error(e.message || '资源回收失败');
+                }
+              }}
+            >
+              立即回收资源
+            </Button>
+          </Space>
         </Form>
       </section>
       )}

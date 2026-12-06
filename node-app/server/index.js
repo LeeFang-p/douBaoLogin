@@ -699,6 +699,9 @@ clusterManager.init()
       clusterManager,
       genTmpDir: path.join(PROJECT_ROOT, 'doubao_output', '.gen'),
       riskDebugDir: path.join(PROJECT_ROOT, 'doubao-web-mcp', 'risk-debug'),
+      outputDir: path.join(PROJECT_ROOT, 'doubao_output'),
+      runtimeDir: RUNTIME_DIR,
+      getActiveAccountIds: () => new Set((accountStore.accounts || []).map((a) => String(a.id))),
     });
   })
   .catch((err) => console.error('[集群] 初始化失败：', err.message));
@@ -2202,6 +2205,11 @@ app.get('/api/system/alerts', asyncRoute(async (_req, res) => {
   res.json({ ok: true, alerts, deadCount, discountCount: discounts.length, expiringVipCount: expiringVips.length });
 }));
 
+app.post('/api/system/cleanup', asyncRoute(async (_req, res) => {
+  const result = await healthTracker.runCleanupOnce();
+  res.json(result);
+}));
+
 let _accountsQuotaCache = { at: 0, quotaById: new Map(), blocks: {} };
 
 app.get('/api/accounts/list', asyncRoute(async (req, res) => {
@@ -2255,6 +2263,8 @@ app.get('/api/accounts/list', asyncRoute(async (req, res) => {
       boundNodeName: bNode?.nodeName || acc.boundNodeName || '',
       boundNodeRemark: bNode?.remark || '',
       boundNodeIp: bNode?.hostInfo?.publicIp || bNode?.hostInfo?.localIp || '',
+      boundNodePublicIp: bNode?.hostInfo?.publicIp || '',
+      boundNodeLocalIp: bNode?.hostInfo?.localIp || '',
       boundNodeOnline: bNode ? Boolean(bNode.online) : true,
       homeNodeId: acc.homeNodeId || acc.boundNodeId || '',
       homeNodeName: acc.homeNodeName || acc.boundNodeName || '',

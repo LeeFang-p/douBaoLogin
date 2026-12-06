@@ -42,6 +42,11 @@ const DEFAULT_CLUSTER_CONFIG = {
   nodeCircuitCooldownMin: 20, // 节点熔断暂停派单时长（分钟）
   riskEscalationEnabled: true, // 连续多次风控阶梯冷却（30m → 30m → 2h → 4h）
   rebindProtectMinutes: 30, // 跨机换绑服务器后的新 IP 静默保护（分钟）
+  // 系统资源与数据回收（热更新，防磁盘与数据库无限膨胀）
+  videoTaskRetentionDays: 14, // 已完成/失败视频与接码批任务保留天数（0=不清理）
+  outputFileRetentionDays: 7, // 本地视频产物（doubao_output）保留天数（0=不清理）
+  tempFileRetentionDays: 3, // 临时/风控调试/快照文件保留天数
+  cleanupIntervalHours: 6, // 资源回收执行周期（小时）
   // 拟人化后台巡检间隔（秒）
   nurtureDelayMinSec: 5,
   nurtureDelayMaxSec: 15,
@@ -160,13 +165,18 @@ class ClusterManager {
   }
 
   async #probePublicIp() {
-    for (const url of ['https://api.ipify.org?format=json', 'https://ifconfig.me/ip']) {
+    for (const url of [
+      'https://ip.3322.net',
+      'https://api-ipv4.ip.sb/ip',
+      'https://ipinfo.io/ip',
+      'https://api.ipify.org?format=json',
+    ]) {
       try {
         const res = await fetch(url, { signal: AbortSignal.timeout(4000) });
         const text = (await res.text()).trim();
         if (text.startsWith('{')) {
           const j = JSON.parse(text);
-          if (j.ip) return String(j.ip).trim();
+          if (j.ip && /^\d+\.\d+\.\d+\.\d+$/.test(String(j.ip).trim())) return String(j.ip).trim();
         } else if (/^\d+\.\d+\.\d+\.\d+$/.test(text)) {
           return text;
         }
@@ -218,6 +228,10 @@ class ClusterManager {
       nodeCircuitRiskThreshold: [0, 20],
       nodeCircuitCooldownMin: [1, 180],
       rebindProtectMinutes: [0, 240],
+      videoTaskRetentionDays: [0, 365],
+      outputFileRetentionDays: [0, 180],
+      tempFileRetentionDays: [1, 30],
+      cleanupIntervalHours: [1, 72],
       nurtureDelayMinSec: [1, 60],
       nurtureDelayMaxSec: [2, 120],
       inspectDelayMinSec: [1, 30],
@@ -332,6 +346,11 @@ class ClusterManager {
   async heartbeat() {
     try {
       await this.loadConfig();
+      if (!this.publicIp || Date.now() - Number(this._lastPublicIpAt || 0) > 30 * 60_000) {
+        this._lastPublicIpAt = Date.now();
+        const ip = await this.#probePublicIp().catch(() => '');
+        if (ip) this.publicIp = ip;
+      }
       const freshSelf = await this.db.getClusterNode(this.nodeId);
       const enabled = freshSelf ? freshSelf.enabled : false;
       const draining = freshSelf ? freshSelf.status === 'draining' : false;

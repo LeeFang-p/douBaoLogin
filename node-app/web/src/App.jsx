@@ -3463,6 +3463,12 @@ function MainWorkspace({ authUser, onLogout }) {
                                   <strong>当前节点：</strong>{r.boundNodeName || r.boundNodeId || '未绑定'}
                                   {r.boundNodeOnline === false ? '（离线暂停接单）' : ''}
                                 </div>
+                                {(r.boundNodePublicIp || r.boundNodeLocalIp) && (
+                                  <div>
+                                    <strong>节点 IP：</strong>
+                                    公网 {r.boundNodePublicIp || '—'} / 内网 {r.boundNodeLocalIp || '—'}
+                                  </div>
+                                )}
                                 {r.failoverActive && r.homeNodeName && (
                                   <div><strong>原归属节点：</strong>{r.homeNodeName}（临时托管中，原机上线自动迁回）</div>
                                 )}

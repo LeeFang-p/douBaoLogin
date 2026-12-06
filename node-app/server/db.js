@@ -1986,22 +1986,39 @@ class Db {
     };
   }
 
-  /** 防膨胀：定期清理过期的跨机指令、30 天前配额流水与过期封锁记录。 */
-  async cleanupExpiredData(now = Date.now()) {
+  /** 防膨胀：定期清理过期跨机指令、配额流水、已完成视频/接码任务、过期会话与陈旧设备状态。 */
+  async cleanupExpiredData(now = Date.now(), options = {}) {
     await this.ready;
+    const taskRetentionDays = Number(options.videoTaskRetentionDays ?? 14);
     const cmdCut = now - 7 * 86_400_000;
     const ledgerCut = now - 30 * 86_400_000;
     const blockCut = now - 7 * 86_400_000;
-    const [c1, c2, c3] = await Promise.all([
+    const deviceCut = now - 90 * 86_400_000;
+    const taskCut = taskRetentionDays > 0 ? now - taskRetentionDays * 86_400_000 : 0;
+
+    const queries = [
       this.#query(`DELETE FROM dl_node_commands WHERE status IN ('done','failed') AND created_at < $1`, [cmdCut]).catch(() => ({ rowCount: 0 })),
       this.#query(`DELETE FROM dl_video_quota_ledger WHERE created_at < $1`, [ledgerCut]).catch(() => ({ rowCount: 0 })),
       this.#query(`DELETE FROM dl_video_quota_blocks WHERE blocked_until < $1`, [blockCut]).catch(() => ({ rowCount: 0 })),
       this.#query(`DELETE FROM dl_user_sessions WHERE expires_at < $1`, [now]).catch(() => ({ rowCount: 0 })),
-    ]);
+      this.#query(`DELETE FROM dl_device_states WHERE updated_at IS NOT NULL AND updated_at < $1`, [deviceCut]).catch(() => ({ rowCount: 0 })),
+    ];
+    if (taskCut > 0) {
+      queries.push(
+        this.#query(`DELETE FROM dl_video_tasks WHERE status IN ('done','failed','cancelled') AND updated_at IS NOT NULL AND updated_at < $1`, [taskCut]).catch(() => ({ rowCount: 0 })),
+        this.#query(`DELETE FROM dl_batch_tasks WHERE status != 'running' AND updated_at IS NOT NULL AND updated_at < $1`, [taskCut]).catch(() => ({ rowCount: 0 })),
+      );
+    }
+    const results = await Promise.all(queries);
+    const [c1, c2, c3, c4, c5, c6, c7] = results;
     return {
-      commandsDeleted: Number(c1.rowCount || 0),
-      quotaLedgerDeleted: Number(c2.rowCount || 0),
-      quotaBlocksDeleted: Number(c3.rowCount || 0),
+      commandsDeleted: Number(c1?.rowCount || 0),
+      quotaLedgerDeleted: Number(c2?.rowCount || 0),
+      quotaBlocksDeleted: Number(c3?.rowCount || 0),
+      sessionsDeleted: Number(c4?.rowCount || 0),
+      deviceStatesDeleted: Number(c5?.rowCount || 0),
+      videoTasksDeleted: Number(c6?.rowCount || 0),
+      batchTasksDeleted: Number(c7?.rowCount || 0),
     };
   }
 
