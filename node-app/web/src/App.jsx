@@ -3855,11 +3855,20 @@ export default function App() {
     };
   }, [message]);
 
+  useEffect(() => {
+    if (!authState.checking && !authState.user) {
+      if (window.location.hash !== '#sys-login') {
+        window.history.replaceState(null, '', '#sys-login');
+      }
+    }
+  }, [authState.checking, authState.user]);
+
   const handleLogout = async () => {
     try {
       await fetch('/api/auth/logout', { method: 'POST' });
     } catch { /* ignore */ }
     setAuthState({ checking: false, user: null });
+    window.history.replaceState(null, '', '#sys-login');
     message.info('已退出登录');
   };
 
@@ -3872,7 +3881,16 @@ export default function App() {
   }
 
   if (!authState.user) {
-    return <LoginPage onSuccess={(user) => setAuthState({ checking: false, user })} />;
+    return (
+      <LoginPage
+        onSuccess={(user) => {
+          if (window.location.hash === '#sys-login' || !window.location.hash) {
+            window.history.replaceState(null, '', '#accounts');
+          }
+          setAuthState({ checking: false, user });
+        }}
+      />
+    );
   }
 
   return <MainWorkspace authUser={authState.user} onLogout={handleLogout} />;
