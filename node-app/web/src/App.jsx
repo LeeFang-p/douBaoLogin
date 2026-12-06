@@ -3401,6 +3401,21 @@ function MainWorkspace({ authUser, onLogout }) {
                           ),
                         },
                         {
+                          title: '注册 / 入池时间',
+                          key: 'createdAt',
+                          width: 155,
+                          render: (_, r) => {
+                            const ts = r.createdAt || r.raw?.createdAt;
+                            if (!ts) return <span className="row-sub">—</span>;
+                            return (
+                              <div className="cell-expiry">
+                                <span className="mono" style={{ fontSize: 12 }}>{fmtTime(ts)}</span>
+                                <span className="row-sub">{fmtAgo(ts)}</span>
+                              </div>
+                            );
+                          },
+                        },
+                        {
                           title: '会话',
                           key: 'session',
                           width: 140,
