@@ -3,7 +3,6 @@ runtime/
 node-app/runtime/
 backup/
 doubao_output/
-doubao-web-mcp/oss-config.json
 doubao-web-mcp/risk-debug/
 doubao-web-mcp/.venv/
 doubao-web-mcp/.gen_test/

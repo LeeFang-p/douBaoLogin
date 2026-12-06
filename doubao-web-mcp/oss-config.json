@@ -1,0 +1,8 @@
+{
+  "endpoint": "https://cn-nb2.rains3.com",
+  "region": "cn-nb2",
+  "access_key": "FZNP2H37FBQQSR2UWOQV",
+  "secret_key": "l5zVau6uGJt8mO3mhryUuwBMDHXXCpkCwEkCmaz0",
+  "bucket": "qora1",
+  "proxy": "http://127.0.0.1:7897"
+}
