@@ -1023,11 +1023,16 @@ class VideoGenerator {
         '--result', resultFile,
         '--proxy', 'direct',
       );
-      // 参考素材：任务参数里带的本地文件路径，按设置开关决定是否上送
+      // 参考素材：任务参数（params.refImages/refImage）或 materials 里的本地图片路径，按设置开关决定是否上送
       const p = task.params || {};
-      const refImages = []
-        .concat(Array.isArray(p.refImages) ? p.refImages : [])
-        .concat(p.refImage ? [p.refImage] : []);
+      const matImages = Array.isArray(task.materials)
+        ? task.materials.filter((m) => m && m.type === 'image' && m.url && !/^https?:\/\//i.test(m.url)).map((m) => m.url)
+        : [];
+      const refImages = [...new Set([
+        ...(Array.isArray(p.refImages) ? p.refImages : []),
+        ...(p.refImage ? [p.refImage] : []),
+        ...matImages,
+      ].map((x) => String(x || '').trim()).filter(Boolean))];
       const refVideos = []
         .concat(Array.isArray(p.refVideos) ? p.refVideos : [])
         .concat(p.refVideo ? [p.refVideo] : []);

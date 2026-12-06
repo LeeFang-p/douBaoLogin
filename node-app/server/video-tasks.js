@@ -245,6 +245,10 @@ function normalizeParams(input) {
   if (src.fps != null) out.fps = Number(src.fps) || 0;
   if (src.seed != null) out.seed = String(src.seed).slice(0, 40);
   if (src.watermark != null) out.watermark = Boolean(src.watermark);
+  if (src.refImage) out.refImage = String(src.refImage).slice(0, 2000);
+  if (Array.isArray(src.refImages)) out.refImages = src.refImages.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 10);
+  if (src.refVideo) out.refVideo = String(src.refVideo).slice(0, 2000);
+  if (Array.isArray(src.refVideos)) out.refVideos = src.refVideos.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 10);
   if (src.extra && typeof src.extra === 'object') out.extra = src.extra;
   return out;
 }
