@@ -2079,7 +2079,7 @@ app.get('/api/accounts/list', asyncRoute(async (req, res) => {
     };
   }
   const { quotaById, blocks } = _accountsQuotaCache;
-  const nodesList = await db.listClusterNodes().catch(() => []);
+  const nodesList = await clusterManager.listNodesEnriched().catch(() => []);
   const nodeInfoById = new Map(nodesList.map((n) => [n.nodeId, n]));
   const today = new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10);
 
