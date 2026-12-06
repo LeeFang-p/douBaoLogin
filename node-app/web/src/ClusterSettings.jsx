@@ -372,6 +372,21 @@ export default function ClusterSettings({ mode = 'all' }) {
             <Form.Item name="leaseTimeoutMin" label="任务崩溃租约回收（分钟）">
               <InputNumber min={5} max={120} style={{ width: '100%' }} />
             </Form.Item>
+            <Form.Item
+              name="offlineFailoverHours"
+              label="离线超期随机迁出（小时，0=关闭）"
+              tooltip="节点离线未恢复超过该时长后，将其名下账号随机临时分配给其他在线节点"
+            >
+              <InputNumber min={0} max={720} style={{ width: '100%' }} />
+            </Form.Item>
+            <Form.Item
+              name="autoRestoreHomeNode"
+              label="旧节点上线自动迁回原账号"
+              valuePropName="checked"
+              tooltip="原绑定节点恢复在线后，自动把临时托管出去的账号迁回原节点"
+            >
+              <Switch checkedChildren="自动迁回" unCheckedChildren="不迁回" />
+            </Form.Item>
 
             <Form.Item name="nurtureDelayMinSec" label="养号错峰最小间隔（秒）">
               <InputNumber min={1} max={60} style={{ width: '100%' }} />

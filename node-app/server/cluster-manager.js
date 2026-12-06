@@ -29,6 +29,8 @@ const DEFAULT_CLUSTER_CONFIG = {
   loadBalanceStrategy: 'least_loaded', // least_loaded | health_first | round_robin
   heartbeatTimeoutSec: 45, // 超过该秒数无心跳判定离线
   leaseTimeoutMin: 20, // 任务租约超时回收（分钟）
+  offlineFailoverHours: 24, // 节点离线超过该小时数，将名下账号随机迁出给其他在线节点（0=关闭）
+  autoRestoreHomeNode: true, // 原节点重新上线后，自动把临时托管出去的账号迁回原节点
   strictNodeBinding: true, // 严格账号-机器绑定（不跨机操作）
   autoReassignOnFailure: true, // 风控/额度/过期失败自动秒退回待分配换号
   maxAccountSwitches: 5, // 单任务最大自动换号次数
@@ -83,6 +85,13 @@ class ClusterManager {
     this.commandTimer = null;
     this.commandHandler = null;
     this._onLeaderChange = null;
+    this._onBindingSync = null;
+    this._getLocalBoundCount = null;
+  }
+
+  setBindingSyncHandler({ getLocalBoundCount, syncAccounts } = {}) {
+    this._getLocalBoundCount = typeof getLocalBoundCount === 'function' ? getLocalBoundCount : null;
+    this._onBindingSync = typeof syncAccounts === 'function' ? syncAccounts : null;
   }
 
   setCommandHandler(fn) {
@@ -134,7 +143,7 @@ class ClusterManager {
 
   async updateConfig(patch = {}) {
     const next = { ...this.config };
-    const boolKeys = ['enabled', 'autoEnableNewNode', 'strictNodeBinding', 'autoReassignOnFailure'];
+    const boolKeys = ['enabled', 'autoEnableNewNode', 'strictNodeBinding', 'autoReassignOnFailure', 'autoRestoreHomeNode'];
     const numRanges = {
       defaultMaxConcurrency: [1, 10],
       defaultMaxAccounts: [1, 500],
@@ -145,6 +154,7 @@ class ClusterManager {
       dispatchJitterMaxSec: [0, 120],
       heartbeatTimeoutSec: [15, 300],
       leaseTimeoutMin: [5, 120],
+      offlineFailoverHours: [0, 720],
       maxAccountSwitches: [1, 20],
       nurtureDelayMinSec: [1, 60],
       nurtureDelayMaxSec: [2, 120],
@@ -290,6 +300,15 @@ class ClusterManager {
       if (leaderChanged) {
         this.log(`[集群] 节点 ${this.nodeName} ${this.isLeader ? '当选集群主调度器 (Leader)' : '卸任主调度器'}`);
         if (typeof this._onLeaderChange === 'function') this._onLeaderChange(this.isLeader);
+      }
+
+      // 若 DB 中本机绑定账号数与本机内存不一致（如 Leader 触发了离线迁出/上线迁回），立即同步内存
+      if (this._getLocalBoundCount && this._onBindingSync) {
+        const localCount = this._getLocalBoundCount(this.nodeId);
+        if (localCount !== boundCount) {
+          this.log(`[集群] 检测到本机绑定账号数变化（内存 ${localCount} / DB ${boundCount}），自动同步账号列表`);
+          await this._onBindingSync().catch(() => {});
+        }
       }
     } catch (e) {
       this.log(`[集群] 心跳上报异常：${e.message}`);

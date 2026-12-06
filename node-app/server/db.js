@@ -140,6 +140,14 @@ class Db {
       }
       throw err;
     }
+    // 存量已绑定账号补齐 home_node_id（原归属节点）
+    try {
+      await this.pool.query(
+        `UPDATE dl_doubao_accounts
+         SET home_node_id = bound_node_id, home_node_name = bound_node_name
+         WHERE (home_node_id IS NULL OR home_node_id = '') AND bound_node_id IS NOT NULL AND bound_node_id != ''`,
+      );
+    } catch { /* ignore */ }
   }
 
   async #init() {
@@ -366,6 +374,9 @@ class Db {
       `ALTER TABLE dl_doubao_accounts ADD COLUMN bound_node_id TEXT DEFAULT ''`,
       `ALTER TABLE dl_doubao_accounts ADD COLUMN bound_node_name TEXT DEFAULT ''`,
       `ALTER TABLE dl_doubao_accounts ADD COLUMN bound_at BIGINT DEFAULT 0`,
+      `ALTER TABLE dl_doubao_accounts ADD COLUMN home_node_id TEXT DEFAULT ''`,
+      `ALTER TABLE dl_doubao_accounts ADD COLUMN home_node_name TEXT DEFAULT ''`,
+      `ALTER TABLE dl_doubao_accounts ADD COLUMN failover_active BOOLEAN DEFAULT FALSE`,
       `CREATE INDEX IF NOT EXISTS idx_dl_doubao_accounts_bound_node ON dl_doubao_accounts(bound_node_id)`,
       // 视频任务统一调度与租约列
       `ALTER TABLE dl_video_tasks ADD COLUMN assigned_node_id TEXT DEFAULT ''`,
@@ -378,6 +389,14 @@ class Db {
         await this.pool.query(ddl);
       } catch { /* 列或索引已存在则忽略 */ }
     }
+    // 存量已绑定账号补齐 home_node_id（原归属节点）
+    try {
+      await this.pool.query(
+        `UPDATE dl_doubao_accounts
+         SET home_node_id = bound_node_id, home_node_name = bound_node_name
+         WHERE (home_node_id IS NULL OR home_node_id = '') AND bound_node_id IS NOT NULL AND bound_node_id != ''`,
+      );
+    } catch { /* ignore */ }
   }
 
   // ---------- 通用键值设置（代理配置等） ----------
@@ -517,6 +536,14 @@ class Db {
     } catch {
       return null;
     }
+    // 存量已绑定账号补齐 home_node_id（原归属节点）
+    try {
+      await this.pool.query(
+        `UPDATE dl_doubao_accounts
+         SET home_node_id = bound_node_id, home_node_name = bound_node_name
+         WHERE (home_node_id IS NULL OR home_node_id = '') AND bound_node_id IS NOT NULL AND bound_node_id != ''`,
+      );
+    } catch { /* ignore */ }
   }
 
   /** 写入/更新设备状态（整对象覆盖）。 */
@@ -1688,13 +1715,32 @@ class Db {
     return r.rowCount > 0;
   }
 
-  async setDoubaoAccountNode(accId, nodeId, nodeName = '') {
+  async setDoubaoAccountNode(accId, nodeId, nodeName = '', { isFailover = false } = {}) {
     await this.ready;
     const now = Date.now();
-    await this.#query(
-      'UPDATE dl_doubao_accounts SET bound_node_id = $1, bound_node_name = $2, bound_at = $3, updated_at = $3 WHERE acc_id = $4',
-      [String(nodeId || ''), String(nodeName || ''), now, String(accId)],
-    );
+    if (isFailover) {
+      await this.#query(
+        `UPDATE dl_doubao_accounts
+         SET home_node_id = CASE WHEN (home_node_id IS NULL OR home_node_id = '') THEN COALESCE(bound_node_id, '') ELSE home_node_id END,
+             home_node_name = CASE WHEN (home_node_id IS NULL OR home_node_id = '') THEN COALESCE(bound_node_name, '') ELSE home_node_name END,
+             bound_node_id = $1,
+             bound_node_name = $2,
+             bound_at = $3,
+             failover_active = TRUE,
+             updated_at = $3
+         WHERE acc_id = $4`,
+        [String(nodeId || ''), String(nodeName || ''), now, String(accId)],
+      );
+    } else {
+      await this.#query(
+        `UPDATE dl_doubao_accounts
+         SET bound_node_id = $1, bound_node_name = $2, bound_at = $3,
+             home_node_id = $1, home_node_name = $2, failover_active = FALSE,
+             updated_at = $3
+         WHERE acc_id = $4`,
+        [String(nodeId || ''), String(nodeName || ''), now, String(accId)],
+      );
+    }
   }
 
   async claimUnboundDoubaoAccounts(nodeId, nodeName = '') {
@@ -1702,7 +1748,9 @@ class Db {
     const now = Date.now();
     const r = await this.#query(
       `UPDATE dl_doubao_accounts
-       SET bound_node_id = $1, bound_node_name = $2, bound_at = $3, updated_at = $3
+       SET bound_node_id = $1, bound_node_name = $2, bound_at = $3,
+           home_node_id = $1, home_node_name = $2, failover_active = FALSE,
+           updated_at = $3
        WHERE (bound_node_id IS NULL OR bound_node_id = '')`,
       [String(nodeId), String(nodeName || nodeId), now],
     );
@@ -1890,6 +1938,14 @@ class Db {
     } finally {
       client.release();
     }
+    // 存量已绑定账号补齐 home_node_id（原归属节点）
+    try {
+      await this.pool.query(
+        `UPDATE dl_doubao_accounts
+         SET home_node_id = bound_node_id, home_node_name = bound_node_name
+         WHERE (home_node_id IS NULL OR home_node_id = '') AND bound_node_id IS NOT NULL AND bound_node_id != ''`,
+      );
+    } catch { /* ignore */ }
   }
 
   async insertVideoQuotaLedger(row) {
@@ -2124,6 +2180,14 @@ class Db {
     } finally {
       await c.end();
     }
+    // 存量已绑定账号补齐 home_node_id（原归属节点）
+    try {
+      await this.pool.query(
+        `UPDATE dl_doubao_accounts
+         SET home_node_id = bound_node_id, home_node_name = bound_node_name
+         WHERE (home_node_id IS NULL OR home_node_id = '') AND bound_node_id IS NOT NULL AND bound_node_id != ''`,
+      );
+    } catch { /* ignore */ }
   }
 
   /** 单测辅助：删除一次性数据库（强制断开残留连接）。 */
@@ -2136,6 +2200,14 @@ class Db {
     } finally {
       await c.end();
     }
+    // 存量已绑定账号补齐 home_node_id（原归属节点）
+    try {
+      await this.pool.query(
+        `UPDATE dl_doubao_accounts
+         SET home_node_id = bound_node_id, home_node_name = bound_node_name
+         WHERE (home_node_id IS NULL OR home_node_id = '') AND bound_node_id IS NOT NULL AND bound_node_id != ''`,
+      );
+    } catch { /* ignore */ }
   }
 }
 
@@ -2272,6 +2344,9 @@ function rowToDoubao(row) {
     boundNodeId: row.bound_node_id || '',
     boundNodeName: row.bound_node_name || '',
     boundAt: Number(row.bound_at || 0),
+    homeNodeId: row.home_node_id || '',
+    homeNodeName: row.home_node_name || '',
+    failoverActive: Boolean(row.failover_active),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };

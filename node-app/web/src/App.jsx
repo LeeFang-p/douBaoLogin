@@ -3439,7 +3439,13 @@ export default function App() {
                             const color = !h ? 'default' : h.level === 'healthy' ? 'success' : h.level === 'subhealthy' ? 'warning' : 'error';
                             const tip = (
                               <div style={{ maxWidth: 280, fontSize: 12 }}>
-                                <div><strong>绑定节点：</strong>{r.boundNodeName || r.boundNodeId || '未绑定'}</div>
+                                <div>
+                                  <strong>当前节点：</strong>{r.boundNodeName || r.boundNodeId || '未绑定'}
+                                  {r.boundNodeOnline === false ? '（离线暂停接单）' : ''}
+                                </div>
+                                {r.failoverActive && r.homeNodeName && (
+                                  <div><strong>原归属节点：</strong>{r.homeNodeName}（临时托管中，原机上线自动迁回）</div>
+                                )}
                                 {h?.reasons?.length ? <div><strong>扣分项：</strong>{h.reasons.join('；')}</div> : <div>状态良好，无异常扣分</div>}
                                 {logs.length > 0 && (
                                   <div style={{ marginTop: 6, borderTop: '1px solid rgba(255,255,255,0.2)', paddingTop: 4 }}>
