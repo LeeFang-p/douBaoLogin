@@ -349,6 +349,9 @@ class Db {
         await this.pool.query(`ALTER TABLE dl_batch_tasks ADD COLUMN ${col} INTEGER DEFAULT 0`);
       } catch { /* 列已存在则忽略 */ }
     }
+    try {
+      await this.pool.query(`ALTER TABLE dl_batch_tasks ADD COLUMN extra TEXT DEFAULT '{}'`);
+    } catch { /* 列已存在则忽略 */ }
     // 豆包账号表：去水印设置状态（存量库补列）
     try {
       await this.pool.query(`ALTER TABLE dl_doubao_accounts ADD COLUMN watermark_status TEXT DEFAULT ''`);
@@ -1384,6 +1387,7 @@ class Db {
       doubaoUserId: 'doubao_user_id', doubao_user_id: 'doubao_user_id',
       doubaoSaved: 'doubao_saved', doubao_saved: 'doubao_saved',
       logs: 'logs',
+      extra: 'extra',
     };
     const sets = [];
     const vals = { id, updated_at: Date.now() };
@@ -1391,7 +1395,9 @@ class Db {
       const col = map[key];
       if (!col || sets.includes(`${col} = @${col}`)) continue;
       sets.push(`${col} = @${col}`);
-      vals[col] = col === 'logs' ? JSON.stringify(patch.logs || []) : patch[key];
+      if (col === 'logs') vals[col] = JSON.stringify(patch.logs || []);
+      else if (col === 'extra') vals[col] = JSON.stringify(patch.extra || {});
+      else vals[col] = patch[key];
     }
     if (!sets.length) return;
     await this.#query(
@@ -1404,7 +1410,11 @@ class Db {
     const { rows } = await this.#query(
       'SELECT * FROM dl_batch_tasks ORDER BY id DESC LIMIT $1', [Number(limit) || 100],
     );
-    return rows.map((row) => ({ ...row, logs: JSON.parse(row.logs || '[]') }));
+    return rows.map((row) => ({
+      ...row,
+      logs: safeParse(row.logs, []),
+      extra: safeParse(row.extra, {}),
+    }));
   }
 
   /** 清空批量任务记录（保留执行中的任务）。 */

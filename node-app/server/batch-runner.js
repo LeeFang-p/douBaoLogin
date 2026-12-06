@@ -37,6 +37,17 @@ const REGISTER_STALL_LIMIT = 2; // 连续 N 轮注册无新增 → 提前中止
 const TASK_MAX_RETRIES = 3;     // 任务级失败自动重试次数（0 = 不重试）
 const TASK_RETRY_DELAY_MS = Number(process.env.BATCH_TASK_RETRY_DELAY_MS || 10 * 60_000); // 重试冷却：10 分钟（风控类错误叠加 90s 退避）
 
+const NON_FRESH_GRACE_MS = 15 * 60 * 1000; // 注册时间早于本次发码超过 15 分钟即判定为历史老号（非首次新号）
+
+function fmtCnTime(ms) {
+  if (!ms || !Number.isFinite(ms)) return '';
+  try {
+    return new Date(ms + 8 * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 19);
+  } catch {
+    return '';
+  }
+}
+
 function parseSmsLink(link) {
   const url = String(link || '').trim();
   if (!url) throw new LoginError('接码链接为空', 'NO_SMS_LINK');
@@ -109,6 +120,7 @@ class BatchRunner extends EventEmitter {
           feishuUserId: row.feishu_user_id || '', doubaoUserId: row.doubao_user_id || '',
           feishuSaved: row.feishu_saved || 0, feishuTarget: FEISHU_TARGET,
           doubaoSaved: row.doubao_saved || 0, doubaoTarget: row.feishu_saved || FEISHU_TARGET,
+          extra: (row.extra && typeof row.extra === 'object') ? row.extra : {},
           logs: (row.logs || []).slice(-40),
           createdAt: row.created_at, finishedAt: row.updated_at,
         };
@@ -119,6 +131,7 @@ class BatchRunner extends EventEmitter {
             smsBase: row.sms_base || '', smsToken: row.sms_token || '',
             smsUrl: snap.smsUrl, source: 'batch',
             status: 'pending', stage: '', message: '服务重启，自动续跑',
+            extra: snap.extra || {},
             logs: snap.logs, createdAt: row.created_at,
             startedAt: 0, finishedAt: 0, stageTimes: {},
             feishuSaved: row.feishu_saved || 0, feishuTarget: FEISHU_TARGET,
@@ -168,7 +181,7 @@ class BatchRunner extends EventEmitter {
         createdAt: Date.now(), startedAt: 0, finishedAt: 0, stageTimes: {},
         feishuUserId: '', feishuName: '', doubaoUserId: '', doubaoName: '',
         cookieFile: '', cookieCount: 0,
-        feishuSaved: 0, feishuTarget: FEISHU_TARGET, doubaoSaved: 0, round: 0,
+        feishuSaved: 0, feishuTarget: FEISHU_TARGET, doubaoSaved: 0, round: 0, extra: {},
       };
       this.queue.push(task);
       await this.db.updateTask(id, { status: 'pending' });
@@ -303,6 +316,7 @@ class BatchRunner extends EventEmitter {
       ...this.history,
     ];
     const done = tasks.filter((t) => t.status === 'success').length;
+    const nonFreshCount = tasks.filter((t) => t.status === 'non_fresh').length;
     const failed = tasks.filter((t) => ['failed', 'stopped'].includes(t.status)).length;
     return {
       // 停止后立即对前端上报空闲（在途任务自然退出期间不算执行中）
@@ -312,6 +326,7 @@ class BatchRunner extends EventEmitter {
       feishuTarget: FEISHU_TARGET,
       total: tasks.length,
       done,
+      nonFreshCount,
       failed,
       pending: tasks.filter((t) => ['pending', 'queued', 'retrying'].includes(t.status)).length,
       tasks,
@@ -333,6 +348,7 @@ class BatchRunner extends EventEmitter {
       doubaoSaved: t.doubaoSaved || 0, doubaoTarget: t.doubaoTarget || t.feishuTarget || FEISHU_TARGET,
       round: t.round || 0,
       retries: t.retries || 0,
+      extra: t.extra || {},
       createdAt: t.createdAt || 0, startedAt: t.startedAt || 0,
       finishedAt: t.finishedAt || 0, elapsed, stageTimes: t.stageTimes || {},
       logs: (t.logs || []).slice(-40),
@@ -349,7 +365,7 @@ class BatchRunner extends EventEmitter {
       task.stageTimes = { ...(task.stageTimes || {}), [patch.stage]: Date.now() };
     }
     if (patch.status === 'running' && !task.startedAt) task.startedAt = Date.now();
-    if (['success', 'failed', 'stopped'].includes(patch.status) && !task.finishedAt) {
+    if (['success', 'failed', 'stopped', 'non_fresh'].includes(patch.status) && !task.finishedAt) {
       task.finishedAt = Date.now();
     }
     Object.assign(task, patch);
@@ -381,8 +397,7 @@ class BatchRunner extends EventEmitter {
         const canRetry =
           !this.stopped &&
           (task.retries || 0) < TASK_MAX_RETRIES &&
-          err.code !== 'LOGIN_LIMIT_EXCEEDED' &&
-          err.code !== 'STOPPED';
+          !['LOGIN_LIMIT_EXCEEDED', 'STOPPED', 'NON_FRESH_ACCOUNT', 'NODE_DISABLED', 'NODE_LIMIT_REACHED'].includes(err.code);
         if (canRetry) {
           retrying = true;
           task.retries = (task.retries || 0) + 1;
@@ -429,34 +444,37 @@ class BatchRunner extends EventEmitter {
 
   // ---------------- 流程开关（是否注册豆包 / 先豆包后飞书 / 是否注册飞书） ----------------
 
-  /** 读取流程开关（每次任务开始时实时读取，改开关对后续任务立即生效）。 */
+  /** 读取流程开关（默认开启原生豆包新号接码 + 非新号拦截；改开关对后续任务立即生效）。 */
   async getFlowSettings() {
-    const [doubaoFirst, registerDoubao, registerFeishu] = await Promise.all([
-      this.db.getSetting('flow_doubao_first', false),
-      this.db.getSetting('flow_register_doubao', false),
-      this.db.getSetting('flow_register_feishu', true),
+    const [doubaoFirst, registerDoubao, registerFeishu, rejectNonFresh] = await Promise.all([
+      this.db.getSetting('flow_doubao_first', true),
+      this.db.getSetting('flow_register_doubao', true),
+      this.db.getSetting('flow_register_feishu', false),
+      this.db.getSetting('flow_reject_non_fresh', true),
     ]);
     return {
-      doubaoFirst: doubaoFirst === true,
-      registerDoubao: registerDoubao === true,
-      registerFeishu: registerFeishu !== false,
+      doubaoFirst: doubaoFirst !== false,
+      registerDoubao: registerDoubao !== false,
+      registerFeishu: registerFeishu === true,
+      rejectNonFresh: rejectNonFresh !== false,
     };
   }
 
   /** 保存流程开关（含依赖约束：先豆包需开启豆包注册；两者不可同时关闭）。 */
   async setFlowSettings(patch = {}) {
     const next = { ...(await this.getFlowSettings()) };
-    for (const k of ['doubaoFirst', 'registerDoubao', 'registerFeishu']) {
+    for (const k of ['doubaoFirst', 'registerDoubao', 'registerFeishu', 'rejectNonFresh']) {
       if (k in patch) next[k] = patch[k] === true;
     }
     if (next.doubaoFirst) next.registerDoubao = true; // 「先豆包」隐含要求执行豆包注册
-    if (!next.registerDoubao && !next.registerFeishu) next.registerFeishu = true; // 兜底：不允许全关
+    if (!next.registerDoubao && !next.registerFeishu) next.registerDoubao = true; // 兜底：不允许全关
     await Promise.all([
       this.db.setSetting('flow_doubao_first', next.doubaoFirst),
       this.db.setSetting('flow_register_doubao', next.registerDoubao),
       this.db.setSetting('flow_register_feishu', next.registerFeishu),
+      this.db.setSetting('flow_reject_non_fresh', next.rejectNonFresh),
     ]);
-    this.log(`[批量] 流程开关已更新：注册豆包=${next.registerDoubao} · 先豆包后飞书=${next.doubaoFirst} · 注册飞书=${next.registerFeishu}`);
+    this.log(`[批量] 流程开关已更新：注册豆包=${next.registerDoubao} · 先豆包后飞书=${next.doubaoFirst} · 注册飞书=${next.registerFeishu} · 非新号拦截=${next.rejectNonFresh}`);
     return next;
   }
 
@@ -563,8 +581,12 @@ class BatchRunner extends EventEmitter {
       throw new LoginError('「注册豆包」与「注册飞书」均已关闭，任务无可执行步骤', 'NOTHING_TO_DO');
     }
     if (flow.registerDoubao) {
-      const ok = await this.#doubaoRegisterRound(task, sms, flow);
-      if (!ok) {
+      const regRes = await this.#doubaoRegisterRound(task, sms, flow);
+      if (regRes === 'non_fresh') {
+        // 非首次新号：已按「需售后」落库归档，不再进入飞书也不按成功计入可用号池
+        return;
+      }
+      if (!regRes) {
         if (flow.doubaoFirst) {
           throw new LoginError('豆包注册/CK 提取失败（已开启「先豆包后飞书」：不继续飞书注册）', 'DOUBAO_REGISTER_FAILED');
         }
@@ -572,11 +594,15 @@ class BatchRunner extends EventEmitter {
       }
     }
     if (!flow.registerFeishu) {
+      const f = task.extra?.freshReport;
       this.#setTask(task, {
         status: 'success',
         stage: 'done',
-        message: '完成：豆包注册/CK 提取完成（飞书注册已关闭）',
-      }, '[成功] 任务完成：豆包 CK 已提取，飞书注册已关闭，跳过后续流程');
+        doubaoSaved: 1,
+        message: f?.createdAtText
+          ? `✅ 全新首注已入池（${f.name || f.userId} · 注册于 ${f.createdAtText}）`
+          : '完成：原生豆包号已入池（仅豆包模式）',
+      }, `[成功] 原生豆包新号入池完成：${f?.name || task.doubaoRegUserId || task.phone}${f?.createdAtText ? `（注册时间 ${f.createdAtText}）` : ''}`);
       return;
     }
 
@@ -905,56 +931,174 @@ class BatchRunner extends EventEmitter {
   }
 
   /**
-   * 阶段 0：注册豆包——手机号 + 验证码直接登录豆包（未注册手机号首登即自动注册），
-   * 成功后提取豆包 CK 落盘入库（loginMethod = doubao_sms_register）。
-   * 返回 true=成功；false=失败（是否阻断飞书注册由 doubaoFirst 开关决定）。
+   * 阶段 0：原生豆包号接码登录 + 首次新号验真（按 user_create_time / 多账号 / 第三方绑定核验）：
+   *   - 全新首次号：预热网页设备三元组 (web_id/device_id/fp) → 落盘入池 → 返回 true
+   *   - 非首次新号（老号/多账号）：写明注册时间与售后证据（extra.nonFreshReport），
+   *     默认拒绝入可用号池并将任务置为 status='non_fresh' 以便联系号商售后 → 返回 'non_fresh'
+   *   - 失败：返回 false（或终态拦截直接上抛）
    */
   async #doubaoRegisterRound(task, sms, flow) {
     const phoneDigits = String(task.phone).replace(/\D/g, '');
+    const profilesRoot = path.join(path.dirname(this.cookieDir), 'profiles');
     for (let attempt = 1; attempt <= ROUND_MAX_RETRY; attempt++) {
       if (this.stopped) throw new LoginError('已手动停止', 'STOPPED');
-      const requestProfile = path.join(this.projectRoot, '.doubao-profile-' + `doubao_reg_${phoneDigits}`);
+      const requestProfile = path.join(profilesRoot, `doubao_reg_${phoneDigits}_${Date.now()}`);
       const client = new PassportClient({
         transport: 'browser',
         profileDir: requestProfile,
         logger: (l) => this.#setTask(task, {}, l),
       });
       try {
-        this.#setTask(task, { status: 'running', stage: 'doubao_send_code', message: '注册豆包：发送验证码' },
-          `[豆包注册] 开始（第 ${attempt}/${ROUND_MAX_RETRY} 次）${flow.doubaoFirst ? '【先豆包模式：失败将不进入飞书注册】' : ''}`);
+        this.#setTask(task, { status: 'running', stage: 'doubao_send_code', message: '发送豆包验证码' },
+          `[豆包接码] 开始（第 ${attempt}/${ROUND_MAX_RETRY} 次）：${task.com || ''} ${phoneDigits}`);
         await client.initSession();
         await this.#throttleSms();
-        await client.sendCode(task.phone, '24');
         const sentAt = Date.now();
-        this.#setTask(task, { stage: 'doubao_recv_code', message: '豆包自动接码中' },
-          '[步骤] 豆包验证码已发送，开始自动接码');
+        await client.sendCode(task.phone, '24');
+        this.#setTask(task, { stage: 'doubao_recv_code', message: '等待接码（最长 3 分钟）' },
+          '[步骤] 豆包验证码已发送，轮询平台取码（最长 180 秒）');
         const hit = await sms.waitForCode({
           phone: task.phone,
           since: sentAt,
           brand: '豆包|doubao',
-          timeoutMs: 100000,
+          timeoutMs: 180_000,
           intervalMs: 2500,
         });
-        this.#setTask(task, { stage: 'doubao_verify', message: '校验豆包验证码' },
-          `[步骤] 取到豆包验证码 ${hit.code}`);
+        this.#setTask(task, { stage: 'doubao_verify', message: `校验验证码 ${hit.code}` },
+          `[步骤] 取到豆包验证码 ${hit.code}，正在校验登录并核验注册时间`);
         const result = await client.login(task.phone, hit.code, { sessionReady: true });
+
+        // 1) 触发多账号选择 → 100% 为被使用过的非新号，立即拦截并留证售后
+        if (result.status === 'need_account') {
+          const names = (result.accounts || []).map((a) => a.name || a.screen_name || '未命名');
+          const report = {
+            com: task.com || '',
+            phone: phoneDigits,
+            reason: `名下已绑定 ${names.length} 个历史账号（非新号）`,
+            subAccounts: names,
+            userCreateTime: 0,
+            createdAtText: '多账号历史号',
+            detectedAt: Date.now(),
+          };
+          const msg = `⚠️ 非新号需售后：已绑 ${names.length} 个账号（${names.slice(0, 3).join('、')}${names.length > 3 ? '…' : ''}）`;
+          if (flow.rejectNonFresh !== false) {
+            this.#setTask(task, {
+              status: 'non_fresh',
+              stage: 'non_fresh',
+              extra: { ...(task.extra || {}), nonFresh: true, nonFreshReport: report },
+              message: msg,
+            }, `[售后拦截] ${task.com || ''} ${phoneDigits} ${report.reason}，已拒绝入池`);
+            return 'non_fresh';
+          }
+          throw new LoginError(msg, 'NON_FRESH_ACCOUNT');
+        }
+
         if (result.status !== 'success') {
           throw new LoginError('豆包验证码校验未返回成功状态', 'DOUBAO_LOGIN_FAILED');
         }
-        const user = describeUser(result.user);
+
+        // 2) 读取官方账号信息：重点核验 user_create_time（官方注册时间）与 connects（历史第三方绑定）
+        let info = null;
+        try {
+          info = await client.fetchAccountInfo();
+        } catch (e) {
+          this.#setTask(task, {}, `[警告] 拉取账号注册详情失败（不阻断基础校验）：${e.message}`);
+        }
+        const user = describeUser(info ? { ...result.user, ...info } : result.user);
         if (!user.userId) throw new LoginError('豆包登录成功但未返回 user_id', 'NO_USER');
+
+        const createSec = Number(info?.user_create_time || result.user?.user_create_time || 0);
+        const createMs = createSec > 0 ? createSec * 1000 : 0;
+        const createdAtText = createMs ? fmtCnTime(createMs) : '';
+        const connects = Array.isArray(info?.connects) ? info.connects.map((c) => c.platform).filter(Boolean) : [];
+        const ageBeforeSendMs = createMs ? (sentAt - createMs) : 0;
+        const isOldCreate = createMs > 0 && ageBeforeSendMs > NON_FRESH_GRACE_MS;
+        const isConnectedOld = connects.length > 0;
+
+        if (isOldCreate || isConnectedOld) {
+          const reasons = [];
+          if (isOldCreate) reasons.push(`非首次注册（注册于 ${createdAtText}）`);
+          if (isConnectedOld) reasons.push(`已绑定历史平台（${connects.join(',')}）`);
+          const report = {
+            com: task.com || '',
+            phone: phoneDigits,
+            userId: user.userId,
+            name: user.name || '',
+            userCreateTime: createMs,
+            createdAtText: createdAtText || '未知',
+            connects,
+            reason: reasons.join('；'),
+            detectedAt: Date.now(),
+          };
+          const msg = `⚠️ 非新号需售后：${report.reason}`;
+          if (flow.rejectNonFresh !== false) {
+            this.#setTask(task, {
+              status: 'non_fresh',
+              stage: 'non_fresh',
+              doubaoUserId: user.userId,
+              doubaoName: user.name || '',
+              extra: { ...(task.extra || {}), nonFresh: true, nonFreshReport: report },
+              message: msg,
+            }, `[售后拦截] ${task.com || ''} ${phoneDigits}（${user.name || user.userId}）${report.reason}，已拒绝入池`);
+            return 'non_fresh';
+          }
+          task.extra = { ...(task.extra || {}), nonFresh: true, nonFreshReport: report };
+          this.#setTask(task, { extra: task.extra }, `[警告] ${task.com || ''} ${phoneDigits} ${report.reason}（已配置允许入池）`);
+        }
+
+        // 3) 确认为全新首次新号 → 预热网页端获取真实 device_id / web_id / fp 三元组（防 710022004）
+        let webTriplet = {};
+        try {
+          if (client.browser && typeof client.browser.navigateAny === 'function') {
+            await client.browser.navigateAny('https://www.doubao.com/chat/', 7000);
+            await sleep(2500);
+            const extracted = await client.browser.evalJs(`(() => {
+              const out = {};
+              try {
+                for (let i = 0; i < localStorage.length; i++) {
+                  const k = localStorage.key(i) || '';
+                  if (k.includes('__tea_cache_tokens')) {
+                    const obj = JSON.parse(localStorage.getItem(k) || '{}');
+                    if (obj.web_id) out.web_id = String(obj.web_id);
+                    if (obj.user_unique_id && !out.device_id) out.device_id = String(obj.user_unique_id);
+                  }
+                }
+              } catch {}
+              return out;
+            })()`).catch(() => ({}));
+            if (extracted && typeof extracted === 'object') webTriplet = extracted;
+          }
+        } catch (e) {
+          this.#setTask(task, {}, `[提示] 网页设备预热跳过：${e.message}`);
+        }
+
+        const cookieFile = `doubao_sms_${phoneDigits}.json`;
+        const fullCookiePath = path.join(this.cookieDir, cookieFile);
+        await client.saveCookies(fullCookiePath);
         const cookies = this.#jarToJson(client.cookies);
         if (!cookies || !Object.keys(cookies).length) throw new LoginError('豆包登录成功但未取到 Cookie', 'NO_COOKIES');
+        if (cookies.s_v_web_id && !cookies.fp) cookies.fp = String(cookies.s_v_web_id);
+        if (webTriplet.web_id) cookies.web_id = String(webTriplet.web_id);
+        if (webTriplet.device_id) cookies.device_id = String(webTriplet.device_id);
+        else if (webTriplet.web_id && !cookies.device_id) cookies.device_id = String(webTriplet.web_id);
+        await fsp.writeFile(fullCookiePath, `${JSON.stringify(cookies, null, 2)}\n`, 'utf8');
 
-        // CK 落盘 + 入库（原生手机号注册的豆包号）
-        const cookieFile = `doubao_reg_${String(task.com || 'batch').toLowerCase()}_${phoneDigits}_${String(user.userId).slice(-6)}.json`;
-        await client.saveCookies(path.join(this.cookieDir, cookieFile));
-        await this.accountStore.upsertFromLogin(user, cookies, cookieFile, {
-          com: task.com,
-          phone: task.phone,
-          source: 'batch',
-          loginMethod: 'doubao_sms_register',
-        }).catch(() => '');
+        // 4) 写入号池（受当前节点 enabled 与 maxAccounts 上限保护）
+        let registeredId = '';
+        try {
+          registeredId = await this.accountStore.upsertFromLogin(user, cookies, cookieFile, {
+            com: task.com,
+            phone: phoneDigits,
+            source: 'batch',
+            loginMethod: 'doubao_sms',
+          });
+        } catch (regErr) {
+          const rmsg = String(regErr.message || regErr);
+          if (rmsg.includes('尚未启用')) throw new LoginError(rmsg, 'NODE_DISABLED');
+          if (rmsg.includes('绑定账号上限')) throw new LoginError(rmsg, 'NODE_LIMIT_REACHED');
+          throw regErr;
+        }
+
         this.loginRecords.ensureAllowed({
           phone: phoneDigits,
           platform: 'doubao',
@@ -967,28 +1111,47 @@ class BatchRunner extends EventEmitter {
           userId: user.userId,
           name: user.name,
           avatar: user.avatar,
-          loginMethod: 'doubao_sms_register',
+          loginMethod: 'doubao_sms',
           cookieFile,
           cookieCount: Object.keys(cookies).length,
         }).catch(() => {});
 
+        const freshReport = {
+          com: task.com || '',
+          phone: phoneDigits,
+          accId: registeredId,
+          userId: user.userId,
+          name: user.name || '',
+          userCreateTime: createMs,
+          createdAtText: createdAtText || fmtCnTime(Date.now()),
+        };
         task.doubaoRegUserId = user.userId;
-        this.#setTask(task, { stage: 'doubao_saved', message: `豆包 CK 已提取（${user.name || user.userId}）` },
-          `[成功] 豆包注册/登录完成：${user.name || user.userId}，CK 已落库（${cookieFile}，共 ${Object.keys(cookies).length} 条）`);
+        this.#setTask(task, {
+          stage: 'doubao_saved',
+          doubaoUserId: user.userId,
+          doubaoName: user.name || '',
+          cookieFile,
+          cookieCount: Object.keys(cookies).length,
+          extra: { ...(task.extra || {}), nonFresh: false, freshReport },
+          message: `✅ 全新号已入池（${user.name || user.userId}）`,
+        }, `[成功] 全新原生豆包号入池：${user.name || user.userId}（注册时间 ${freshReport.createdAtText}，CK ${Object.keys(cookies).length} 条）`);
         return true;
       } catch (err) {
         const msg = String(err.message || err);
-        this.#setTask(task, {}, `[失败] 豆包注册第 ${attempt} 次：${msg}`);
+        this.#setTask(task, {}, `[失败] 豆包接码第 ${attempt} 次：${msg}`);
         if (msg.includes('2046')) {
           this.#setTask(task, {}, '[提示] 豆包短信通道触发 2046 设备风控（该手机号/IP/设备组合被拦），重试或更换环境可能恢复');
         }
-        if (attempt >= ROUND_MAX_RETRY || this.stopped || err.code === 'LOGIN_LIMIT_EXCEEDED') {
+        if (['NON_FRESH_ACCOUNT', 'NODE_DISABLED', 'NODE_LIMIT_REACHED', 'LOGIN_LIMIT_EXCEEDED'].includes(err.code)) {
+          throw err;
+        }
+        if (attempt >= ROUND_MAX_RETRY || this.stopped) {
           return false;
         }
-        await this.#roundBackoff(task, err, attempt, '豆包注册');
+        await this.#roundBackoff(task, err, attempt, '豆包接码');
       } finally {
-        // 用完即关浏览器实例，避免并发任务堆积浏览器进程
         await closeSharedTransport(requestProfile).catch(() => {});
+        await fsp.rm(requestProfile, { recursive: true, force: true }).catch(() => {});
       }
     }
     return false;
@@ -1002,7 +1165,7 @@ function sleep(ms) {
 /**
  * 解析批量输入文本：逐行识别
  *   - 接码链接：http(s)://.../<token>
- *   - 号码行：COM17 13291271597（COM 口名可选，手机号必填）
+ *   - 号码行：COM43,13026360356 / COM17 13291271597 / 13291271597（支持逗号、空格、Tab 分隔）
  * 返回 { phones: [{com, phone}], links: [原始链接] }
  */
 function parseBatchText(text) {
@@ -1016,8 +1179,8 @@ function parseBatchText(text) {
       links.push(line);
       continue;
     }
-    // 号码行："COM17 13291271597"（口名 + 手机号）或裸手机号
-    const parts = line.split(/\s+/);
+    // 兼容逗号 / 中文逗号 / 空格 / Tab："COM43,13026360356"、"COM17 13291271597" 或裸手机号
+    const parts = line.split(/[\s,，\t]+/).filter(Boolean);
     const phone = parts.find((p) => /^1[3-9]\d{9}$/.test(p));
     if (!phone) continue;
     const comRaw = parts.find((p) => p !== phone) || '';

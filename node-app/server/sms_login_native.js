@@ -250,10 +250,11 @@ async function saveAndRegister(client, result) {
   // 登录后顺带访问一次 www.doubao.com/chat/，刷新网页端 ttwid/odin_tt 并提取真实 fp/device_id/web_id 三元组
   let webTriplet = {};
   try {
-    if (client.transport && typeof client.transport.navigateAny === 'function') {
-      await client.transport.navigateAny('https://www.doubao.com/chat/', 8000);
+    const nav = client.browser || client.transport;
+    if (nav && typeof nav.navigateAny === 'function') {
+      await nav.navigateAny('https://www.doubao.com/chat/', 8000);
       await sleep(3000);
-      const extracted = await client.transport.evalJs(`(() => {
+      const extracted = await nav.evalJs(`(() => {
         const out = {};
         try {
           for (let i = 0; i < localStorage.length; i++) {

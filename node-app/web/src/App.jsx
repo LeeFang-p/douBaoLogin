@@ -143,6 +143,7 @@ const VIEW_TITLE = {
   subscriptions: '会员与特惠',
   nurture: '养号与风控',
   login: '账号入池',
+  batch: '批量接码',
   'cluster-nodes': '节点管理',
   'cluster-commands': '跨机指令',
   'settings-cluster': '集群与调度',
@@ -164,14 +165,14 @@ const BATCH_STAGES = [
   ['db_save', '豆包入库'],
 ];
 
-const BATCH_PLACEHOLDER = `接码链接与号码逐行粘贴，支持混排，例如：
+const BATCH_PLACEHOLDER = `接码链接与号码逐行粘贴，支持逗号或空格分隔，例如：
 
-http://sms.szfangmm.com:3000/F3gbB3yvUMVyJ32TEYcmJi
-COM17 13291271597
-COM12 13770814746
+COM43,13026360356
+COM44,13071297265
+http://sms.newszfang.vip:3000/53Tpe6WyXkRXiz4Wp3cUmB
 
-· 一条链接可对应多个号码；多行链接时按行序与号码一一配对
-· 每个号码自动完成：发码 → 接码 → 飞书登录 → 飞书 CK 入库 → 自动扫码 → 豆包 CK 入库`;
+· 一条链接可对应多个号码；自动核验是否「首次新号」
+· 若检测到早于本次发码注册的旧号 / 多账号历史号，将自动标红留证供联系售后`;
 
 /** 环形进度：antd Progress 圆环，居中百分比 + 副标题。 */
 function ProgressRing({ percent, size = 92, stroke = 9, tone }) {
@@ -201,11 +202,14 @@ function TaskCard({ task, selected, onSelect, onDelete }) {
     pending: { icon: <ClockCircleOutlined />, cls: 'pending', text: '排队中' },
     running: { icon: <SyncOutlined spin />, cls: 'running', text: '执行中' },
     retrying: { icon: <SyncOutlined spin />, cls: 'pending', text: '等待重试' },
+    non_fresh: { icon: <CloseCircleFilled />, cls: 'warn', text: '非新号(售后)' },
     success: { icon: <CheckCircleFilled />, cls: 'success', text: '成功' },
     failed: { icon: <CloseCircleFilled />, cls: 'failed', text: '失败' },
     stopped: { icon: <PauseCircleFilled />, cls: 'stopped', text: '已停止' },
   }[task.status] || { icon: <ClockCircleOutlined />, cls: 'pending', text: task.status };
   const deletable = !['running', 'pending', 'queued', 'retrying'].includes(task.status);
+  const nfReport = task.extra?.nonFreshReport;
+  const freshReport = task.extra?.freshReport;
 
   const fmtTime = (ts) => (ts ? new Date(ts).toTimeString().slice(0, 8) : '—');
   const fmtElapsed = (ms) => {
@@ -282,6 +286,12 @@ function TaskCard({ task, selected, onSelect, onDelete }) {
       </div>
       <div className="batch-task-outputs">
         <span>CK：{task.cookieFile ? `${task.cookieFile} · ${task.cookieCount} 条` : '—'}</span>
+        {freshReport?.createdAtText ? (
+          <Tag color="success" style={{ margin: 0 }}>全新首注 {freshReport.createdAtText}</Tag>
+        ) : null}
+        {nfReport ? (
+          <Tag color="error" style={{ margin: 0 }}>⚠️ 售后证据：{nfReport.createdAtText || '历史号'} · {nfReport.reason}</Tag>
+        ) : null}
         {task.smsUrl ? <span className="mono batch-task-sms" title={task.smsUrl}>接码 {task.smsUrl.replace(/^https?:\/\//, '').slice(0, 34)}</span> : null}
       </div>
       {task.logs?.length ? (
@@ -705,22 +715,31 @@ function MainWorkspace({ authUser, onLogout }) {
     }
   };
 
-  // ---- 批量流程开关：是否注册豆包 / 先豆包后飞书 / 是否注册飞书 ----
-  const [flowSettings, setFlowSettings] = useState({ doubaoFirst: false, registerDoubao: false, registerFeishu: true });
+  // ---- 批量流程开关：原生豆包新号 / 先豆包后飞书 / 飞书注册 / 非新号拦截 ----
+  const [flowSettings, setFlowSettings] = useState({ doubaoFirst: true, registerDoubao: true, registerFeishu: false, rejectNonFresh: true });
   useEffect(() => {
     callApi('/api/batch/flow-settings', null, 'GET')
-      .then((d) => setFlowSettings({ doubaoFirst: !!d.doubaoFirst, registerDoubao: !!d.registerDoubao, registerFeishu: !!d.registerFeishu }))
+      .then((d) => setFlowSettings({
+        doubaoFirst: d.doubaoFirst !== false,
+        registerDoubao: d.registerDoubao !== false,
+        registerFeishu: !!d.registerFeishu,
+        rejectNonFresh: d.rejectNonFresh !== false,
+      }))
       .catch(() => {});
   }, []);
   const updateFlowSetting = async (key, value) => {
     const next = { ...flowSettings, [key]: value };
-    // 前端即时联动约束（后端兜底同样处理）：先豆包需开启豆包注册；不允许同时全关
     if (key === 'doubaoFirst' && value) next.registerDoubao = true;
-    if (!next.registerDoubao && !next.registerFeishu) next.registerFeishu = true;
+    if (!next.registerDoubao && !next.registerFeishu) next.registerDoubao = true;
     setFlowSettings(next);
     try {
       const data = await callApi('/api/batch/flow-settings', next);
-      setFlowSettings({ doubaoFirst: !!data.doubaoFirst, registerDoubao: !!data.registerDoubao, registerFeishu: !!data.registerFeishu });
+      setFlowSettings({
+        doubaoFirst: !!data.doubaoFirst,
+        registerDoubao: !!data.registerDoubao,
+        registerFeishu: !!data.registerFeishu,
+        rejectNonFresh: data.rejectNonFresh !== false,
+      });
       message.success('流程开关已保存');
     } catch (err) {
       message.error(err.message);
@@ -1934,6 +1953,7 @@ function MainWorkspace({ authUser, onLogout }) {
                 { key: 'subscriptions', label: '会员与特惠' },
                 { key: 'nurture', label: '养号与风控' },
                 { key: 'login', label: '账号入池' },
+                { key: 'batch', label: '批量接码' },
               ],
             },
             {
@@ -2586,17 +2606,61 @@ function MainWorkspace({ authUser, onLogout }) {
               <StatsRow
                 items={[
                   { value: batchStatus?.total || 0, label: '任务总数' },
-                  { value: batchStatus?.done || 0, label: '成功', tone: 'ok' },
+                  { value: batchStatus?.done || 0, label: '全新入池', tone: 'ok' },
+                  { value: batchStatus?.nonFreshCount || 0, label: '⚠️ 非新号(售后)', warn: (batchStatus?.nonFreshCount || 0) > 0 },
                   { value: batchStatus?.failed || 0, label: '失败', tone: 'bad' },
                   { value: batchStatus?.pending || 0, label: '排队' },
                   {
                     value: (batchStatus?.tasks || []).filter((t) => t.status === 'running').length,
                     label: '执行中',
-                    tone: 'ok',
+                    tone: 'busy',
                   },
                   { value: batchStatus?.concurrency || 3, label: '并发路数' },
                 ]}
               />
+
+              {(() => {
+                const nonFreshTasks = (batchStatus?.tasks || []).filter((t) => t.status === 'non_fresh' || t.extra?.nonFreshReport);
+                if (!nonFreshTasks.length) return null;
+                const copyText = nonFreshTasks.map((t) => {
+                  const r = t.extra?.nonFreshReport || {};
+                  return `${t.com || ''},${t.phone} | 注册时间: ${r.createdAtText || '多账号'} | 账号: ${r.name || r.userId || (r.subAccounts || []).join('/') || '-'} | 原因: ${r.reason || t.message}`;
+                }).join('\n');
+                return (
+                  <Alert
+                    showIcon
+                    type="error"
+                    style={{ marginBottom: 14 }}
+                    message={`⚠️ 检测到 ${nonFreshTasks.length} 个「非首次新号」（已拦截入池，可直接找号商售后）`}
+                    action={
+                      <Button
+                        size="small"
+                        type="primary"
+                        danger
+                        icon={<CopyOutlined />}
+                        onClick={() => {
+                          navigator.clipboard?.writeText(copyText);
+                          message.success(`已复制 ${nonFreshTasks.length} 条售后清单`);
+                        }}
+                      >
+                        一键复制售后清单
+                      </Button>
+                    }
+                    description={
+                      <div style={{ marginTop: 6, maxHeight: 160, overflow: 'auto', fontSize: 12 }} className="mono">
+                        {nonFreshTasks.map((t) => {
+                          const r = t.extra?.nonFreshReport || {};
+                          return (
+                            <div key={t.id} style={{ padding: '2px 0' }}>
+                              <strong>{t.com || '—'},{t.phone}</strong> · 注册时间：{r.createdAtText || '—'} · 原因：{r.reason || t.message}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    }
+                  />
+                );
+              })()}
 
               {/* 批量接码主卡：清单输入 + 全局进度，一屏收纳 */}
               <section className="card batch-main-card">
@@ -2605,7 +2669,7 @@ function MainWorkspace({ authUser, onLogout }) {
                     <SectionHeader
                       icon={<ThunderboltOutlined />}
                       title="导入清单"
-                      desc="每行一条：接码链接，或「COM 口 + 手机号」"
+                      desc="每行一条：接码链接，或「COM43,13026360356」（支持逗号/空格）"
                     />
                     <Input.TextArea
                       className="batch-input"
@@ -2617,7 +2681,9 @@ function MainWorkspace({ authUser, onLogout }) {
                     <div className="batch-summary">
                       <span className={`batch-chip ${batchSummary.phones ? 'on' : ''}`}>手机号 {batchSummary.phones}</span>
                       <span className={`batch-chip ${batchSummary.links ? 'on' : ''}`}>接码链接 {batchSummary.links}</span>
-                      <span className={`batch-chip ${batchSummary.target ? 'on' : ''}`}>目标飞书号 {batchSummary.target}</span>
+                      {flowSettings.registerFeishu && (
+                        <span className={`batch-chip ${batchSummary.target ? 'on' : ''}`}>目标飞书号 {batchSummary.target}</span>
+                      )}
                       <span className="batch-chip on batch-conc-chip">
                         并发
                         <Select
@@ -2663,6 +2729,16 @@ function MainWorkspace({ authUser, onLogout }) {
                           />
                         </span>
                       </Tooltip>
+                      <Tooltip title="开启后核验账号注册时间与历史绑定：若非本次首次注册新号（老号/多账号）直接拦截不入池，并留证方便售后">
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <span style={{ fontSize: 13 }}>非新号拦截(售后)</span>
+                          <Switch
+                            size="small"
+                            checked={flowSettings.rejectNonFresh}
+                            onChange={(v) => updateFlowSetting('rejectNonFresh', v)}
+                          />
+                        </span>
+                      </Tooltip>
                     </div>
                     <div className="batch-actions">
                       {batchStatus?.running ? (
@@ -2684,7 +2760,9 @@ function MainWorkspace({ authUser, onLogout }) {
                       <span className="batch-hint">
                         {batchStatus?.running
                           ? `队列执行中 · 待处理 ${batchStatus.pending || 0} 个`
-                          : '自动完成飞书接码 → 豆包授权，按队列串行执行，每号间隔约 12 秒'}
+                          : (flowSettings.registerFeishu
+                            ? '自动完成豆包/飞书接码 → 豆包授权，按队列错峰执行'
+                            : '原生豆包新号模式：发码 → 接码 → 验真首次注册时间 → 预热入池（老号拦截留证售后）')}
                       </span>
                     </div>
                   </div>

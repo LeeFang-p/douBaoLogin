@@ -1580,7 +1580,7 @@ app.post(
     const { raw } = req.body || {};
     const parsed = parseBatchText(raw);
     if (!parsed.phones.length) {
-      throw new LoginError('没有识别到号码行（每行格式：COM17 13291271597）', 'NO_PHONES');
+      throw new LoginError('没有识别到号码行（支持 COM43,13026360356 或 COM43 13026360356）', 'NO_PHONES');
     }
     if (!parsed.links.length) {
       throw new LoginError('没有识别到接码链接（每行一条 http://.../<token>）', 'NO_LINKS');
@@ -1601,10 +1601,14 @@ app.post(
     let parsed = { phones: phones || [], links: links || [] };
     if (raw) parsed = parseBatchText(raw);
     if (!parsed.phones.length) {
-      throw new LoginError('没有识别到号码行（每行格式：COM17 13291271597）', 'NO_PHONES');
+      throw new LoginError('没有识别到号码行（支持 COM43,13026360356 或 COM43 13026360356）', 'NO_PHONES');
     }
     if (!parsed.links.length) {
       throw new LoginError('没有识别到接码链接', 'NO_LINKS');
+    }
+    const flow = await batchRunner.getFlowSettings();
+    if (flow.registerDoubao && clusterManager) {
+      await clusterManager.assertCanBindAccount(clusterManager.nodeId);
     }
     const tasks = await batchRunner.addTasks({ phones: parsed.phones, links: parsed.links });
     batchRunner.start();
