@@ -587,8 +587,8 @@ class BatchRunner extends EventEmitter {
         return;
       }
       if (!regRes) {
-        if (flow.doubaoFirst) {
-          throw new LoginError('豆包注册/CK 提取失败（已开启「先豆包后飞书」：不继续飞书注册）', 'DOUBAO_REGISTER_FAILED');
+        if (flow.doubaoFirst || !flow.registerFeishu) {
+          throw new LoginError('豆包接码登录失败，请检查取码状态或稍后重试', 'DOUBAO_REGISTER_FAILED');
         }
         this.#setTask(task, {}, '[警告] 豆包注册失败（未开启「先豆包后飞书」），继续飞书注册流程');
       }
