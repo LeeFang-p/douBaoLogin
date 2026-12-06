@@ -103,10 +103,15 @@ class AccountStore {
     this.timer = null;
     this.busy = new Map();
     this.inspector = null;
+    this.clusterManager = null;
   }
 
   setInspector(inspector) {
     this.inspector = inspector;
+  }
+
+  setClusterManager(cm) {
+    this.clusterManager = cm;
   }
 
   async load() {
@@ -179,6 +184,9 @@ class AccountStore {
       com: acc.com || '',
       phone: acc.phone || '',
       source: acc.source || '',
+      boundNodeId: acc.boundNodeId || '',
+      boundNodeName: acc.boundNodeName || '',
+      boundAt: acc.boundAt || 0,
       loginMethod: acc.loginMethod || '',
       watermarkStatus: acc.watermarkStatus || '',
       watermarkAt: acc.watermarkAt || 0,
@@ -570,6 +578,13 @@ class AccountStore {
   async upsertFromLogin(user, cookies, cookieFileName, meta = {}) {
     const userId = String(user.userId || user.user_id || '');
     let acc = this.accounts.find((a) => a.userId && a.userId === userId);
+    // 集群准入与单机账号上限硬拦截：未启用节点或已达上限一律拒绝新增/绑定账号
+    let bindInfo = null;
+    if (this.clusterManager) {
+      bindInfo = await this.clusterManager.assertCanBindAccount(this.clusterManager.nodeId, {
+        existingAccId: acc?.id || '',
+      });
+    }
     if (!acc) {
       acc = this.#blank({
         name: user.name || '',
@@ -609,7 +624,13 @@ class AccountStore {
     await fs.mkdir(this.cookieDir, { recursive: true });
     await fs.writeFile(this.#cookieFilePath(acc), `${JSON.stringify(acc.cookies, null, 2)}\n`, 'utf8');
     await this.save();
-    this.log(`[账号] 已登记账号：${acc.name || acc.id}（${this.accounts.length} 个）`);
+    if (bindInfo && this.db) {
+      acc.boundNodeId = bindInfo.nodeId;
+      acc.boundNodeName = bindInfo.nodeName;
+      acc.boundAt = Date.now();
+      await this.db.setDoubaoAccountNode(acc.id, bindInfo.nodeId, bindInfo.nodeName).catch(() => {});
+    }
+    this.log(`[账号] 已登记账号：${acc.name || acc.id}（${this.accounts.length} 个${bindInfo ? `，绑定节点 ${bindInfo.nodeName}` : ''}）`);
     // 登录成功后自动设置"源头去水印 + 合规承诺"（非阻塞，避免拖慢登录）
     if (!meta.skipWatermark) this.autoSetupWatermark(acc);
     // 登录成功后自动检测号型（豆包原生/飞书）、会员与特惠价（非阻塞）
@@ -727,6 +748,9 @@ class AccountStore {
       com: acc.com || '',
       phone: acc.phone || '',
       source: acc.source || '',
+      boundNodeId: acc.boundNodeId || '',
+      boundNodeName: acc.boundNodeName || '',
+      boundAt: acc.boundAt || 0,
       loginMethod: acc.loginMethod || '',
       keepaliveEligible: isSmsKeepaliveAccount(acc),
       watermarkStatus: acc.watermarkStatus || '',
@@ -977,6 +1001,12 @@ class AccountStore {
           if (consecutiveFails >= SWEEP_MAX_CONSECUTIVE_FAILS) {
             this.log(`[保活] 连续失败 ${consecutiveFails} 次，熔断本轮（${FAIL_BACKOFF_MS / 60000}min 后重试）`);
             break;
+          }
+          if (this.clusterManager && !this.clusterManager.isEnabled()) {
+            break;
+          }
+          if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) {
+            continue;
           }
           const guard = parseSidGuard(acc.cookies && acc.cookies.sid_guard);
           const sessionUrgent =

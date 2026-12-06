@@ -129,6 +129,7 @@ function useTaskDetailEntry(id) {
 
 /** 对外固定状态；内部阶段/状态统一映射到这几项，不再展示其他口径。 */
 const STATUS_META = {
+  unassigned: { text: '待分配', color: 'geekblue', icon: <ClockCircleOutlined /> },
   queued: { text: '排队中', color: 'default', icon: <ClockCircleOutlined /> },
   pending: { text: '待调度', color: 'warning', icon: <HourglassOutlined /> },
   material: { text: '素材提交', color: 'blue', icon: <FileImageOutlined /> },
@@ -145,6 +146,7 @@ function viewStatusOf(task) {
   if (Object.prototype.hasOwnProperty.call(STATUS_META, task.viewStatus)) return task.viewStatus;
   if (task.status === 'failed') return 'failed';
   if (task.status === 'success') return 'success';
+  if (task.status === 'unassigned' || task.stage === 'unassigned') return 'unassigned';
   // 待调度优先：waiting 可能停在任意阶段之后。
   if (task.status === 'waiting' || task.stage === 'waiting') return 'pending';
   if (['canceled', 'paused'].includes(task.status)) return 'queued';
@@ -174,6 +176,7 @@ function failureReasonOf(task) {
 }
 
 const STAGE_TONE = {
+  unassigned: '#4f46e5',
   queued: '#8e9199',
   waiting: '#d48806',
   script: '#555dce',
@@ -705,10 +708,11 @@ export default function VideoTasksView() {
   const totalCount = Number(stats.total) || 0;
   const successCount = Number(stats.byViewStatus?.success ?? stats.byStatus?.success) || 0;
   const failedCount = Number(stats.byViewStatus?.failed ?? stats.byStatus?.failed) || 0;
+  const unassignedCount = Number(stats.byViewStatus?.unassigned ?? stats.byStatus?.unassigned) || 0;
   const pendingCount = Number(stats.byViewStatus?.pending) || 0;
   const inProgressCount = Number.isFinite(stats.inProgress)
     ? Number(stats.inProgress)
-    : Math.max(0, totalCount - successCount - failedCount);
+    : Math.max(0, totalCount - successCount - failedCount - unassignedCount);
 
   const onCreate = async () => {
     try {
@@ -903,7 +907,11 @@ export default function VideoTasksView() {
       render: (_, task) => {
         // 排队中/自动分配：账号要到生成阶段才落定，显示「自动分配」而非空。
         if (!task.accountId) {
-          return <span className="vt-cell-muted">自动分配</span>;
+          return (
+            <span className="vt-cell-muted">
+              {task.status === 'unassigned' || task.stage === 'unassigned' ? '待统一分配' : '自动分配'}
+            </span>
+          );
         }
         const name = task.accountName || `账号 ${String(task.accountId).slice(-6)}`;
         const phone = task.accountPhone;
@@ -1044,6 +1052,7 @@ export default function VideoTasksView() {
       <StatsRow
         items={[
           { value: totalCount, label: '任务总数', tone: 'accent' },
+          { value: unassignedCount, label: '待分配', tone: unassignedCount > 0 ? 'busy' : '' },
           { value: inProgressCount, label: '进行中', tone: inProgressCount > 0 ? 'busy' : '' },
           { value: pendingCount, label: '待调度', warn: pendingCount > 0 },
           { value: successCount, label: '成功', tone: 'ok' },

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import VideoTasksView from './VideoTasks.jsx';
+import ClusterSettings from './ClusterSettings.jsx';
 import { StatsRow, SectionHeader, MetricGrid, EmptyHint } from './ui.jsx';
 import {
   Alert,
@@ -127,7 +128,8 @@ const VIEW_TITLE = {
   'video-tasks': '视频任务',
   accounts: '账号列表',
   proxy: '代理设置',
-  settings: '系统设置',
+  settings: '视频管线设置',
+  'settings-cluster': '集群与调度设置',
 };
 
 /* ---------------- 批量接码：阶段定义与子组件 ---------------- */
@@ -318,7 +320,7 @@ export default function App() {
     const hash = window.location.hash.replace('#', '');
     // 旧书签 #records 已并入账号台账，直接落到 accounts
     if (hash === 'records') return 'accounts';
-    return ['login', 'batch', 'video-tasks', 'accounts', 'proxy', 'settings'].includes(hash) ? hash : 'login';
+    return ['login', 'batch', 'video-tasks', 'accounts', 'proxy', 'settings', 'settings-cluster'].includes(hash) ? hash : 'login';
   });
 
   useEffect(() => {
@@ -1903,7 +1905,15 @@ export default function App() {
                 { key: 'video-tasks', icon: <VideoCameraOutlined />, label: <span className="mi">视频任务</span> },
                 { key: 'accounts', icon: <TeamOutlined />, label: <span className="mi">账号列表</span> },
                 { key: 'proxy', icon: <ApiOutlined />, label: <span className="mi">代理设置</span> },
-                { key: 'settings', icon: <SettingOutlined />, label: <span className="mi">系统设置</span> },
+                {
+                  key: 'settings-group',
+                  icon: <SettingOutlined />,
+                  label: <span className="mi">系统设置</span>,
+                  children: [
+                    { key: 'settings', label: '视频管线设置' },
+                    { key: 'settings-cluster', label: '集群与调度设置' },
+                  ],
+                },
               ],
             },
           ]}
@@ -2817,6 +2827,8 @@ export default function App() {
                 )}
               </section>
             </div>
+          ) : view === 'settings-cluster' ? (
+            <ClusterSettings />
           ) : view === 'settings' ? (
             <div className="view-enter" key="view-settings">
               <section className="card span-2">
@@ -3261,6 +3273,16 @@ export default function App() {
                                 </Tooltip>
                               );
                             }
+                            if (r.subscription?.isVip) {
+                              return (
+                                <Tooltip title="已开通付费会员，专供 Seedance 2.5 调度，不消耗于 2.0 Fast">
+                                  <div className="cell-quota">
+                                    <Tag color="purple" className="count-tag">专供 2.5</Tag>
+                                    <span className="row-sub">不占 Fast</span>
+                                  </div>
+                                </Tooltip>
+                              );
+                            }
                             const tone = q.remaining <= 0 ? 'error' : q.remaining === 1 ? 'warning' : 'default';
                             return (
                               <Tooltip
@@ -3354,6 +3376,53 @@ export default function App() {
                                   </Button>
                                 </span>
                               </div>
+                            );
+                          },
+                        },
+                        {
+                          title: (
+                            <Tooltip title="综合会话、近期风控、出片表现与养号活跃度实时评分；悬浮查看最近 5 条定长养号记录与绑定机器">
+                              <span>健康度 / 养号</span>
+                            </Tooltip>
+                          ),
+                          key: 'health',
+                          width: 170,
+                          render: (_, r) => {
+                            if (r.platform !== 'doubao') return <span className="row-sub">—</span>;
+                            const h = r.health;
+                            const n = r.nurture;
+                            const logs = Array.isArray(n?.recentLogs) ? n.recentLogs : [];
+                            const color = !h ? 'default' : h.level === 'healthy' ? 'success' : h.level === 'subhealthy' ? 'warning' : 'error';
+                            const tip = (
+                              <div style={{ maxWidth: 280, fontSize: 12 }}>
+                                <div><strong>绑定节点：</strong>{r.boundNodeName || r.boundNodeId || '未绑定'}</div>
+                                {h?.reasons?.length ? <div><strong>扣分项：</strong>{h.reasons.join('；')}</div> : <div>状态良好，无异常扣分</div>}
+                                {logs.length > 0 && (
+                                  <div style={{ marginTop: 6, borderTop: '1px solid rgba(255,255,255,0.2)', paddingTop: 4 }}>
+                                    <div><strong>最近养号（最多 5 条）：</strong></div>
+                                    {logs.slice().reverse().map((lg, idx) => (
+                                      <div key={idx}>
+                                        {lg.ok ? '✅' : lg.risk ? '🛡️' : '⚠️'} {lg.q || lg.err || '闲聊'} ({fmtAgo(lg.at)})
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                            return (
+                              <Tooltip title={tip}>
+                                <div className="cell-expiry">
+                                  <Tag color={color} className="count-tag">
+                                    {h ? `${h.score}分 · ${h.label}` : '未评估'}
+                                  </Tag>
+                                  <span className="row-sub">
+                                    {n?.lastNurtureAt
+                                      ? `今日养 ${n.dayCount || 0} 次 · ${fmtAgo(n.lastNurtureAt)}`
+                                      : '待养号'}
+                                    {r.boundNodeName ? ` · ${r.boundNodeName}` : ''}
+                                  </span>
+                                </div>
+                              </Tooltip>
                             );
                           },
                         },

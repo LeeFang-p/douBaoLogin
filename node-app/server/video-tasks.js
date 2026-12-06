@@ -20,6 +20,14 @@ const LIST_PAGE_DEFAULT = 20;
 
 const STAGES = [
   {
+    key: 'unassigned',
+    name: '待分配',
+    order: 0,
+    progress: 2,
+    status: 'unassigned',
+    desc: '等待集群统一调度器分配执行节点与账号',
+  },
+  {
     key: 'queued',
     name: '排队',
     order: 1,
@@ -99,19 +107,21 @@ const STAGE_ORDER = ['queued', 'script', 'prepare', 'generating', 'post', 'revie
 
 /** 允许的阶段流转；failed 是「任意阶段可进、只能回到排队」的汇点。 */
 const NEXT = {
-  queued: ['script', 'waiting', 'failed'],
-  waiting: ['script', 'queued', 'failed'],
+  unassigned: ['queued', 'waiting', 'failed'],
+  queued: ['unassigned', 'script', 'waiting', 'failed'],
+  waiting: ['unassigned', 'script', 'queued', 'failed'],
   script: ['prepare', 'failed'],
   prepare: ['generating', 'failed'],
   generating: ['post', 'review', 'failed'],
   post: ['review', 'done', 'failed'],
   review: ['done', 'generating', 'failed'],
   done: [],
-  failed: ['queued'],
+  failed: ['unassigned', 'queued'],
 };
 
 /** 对外固定状态：与前端 VideoTasks.jsx 的 STATUS_META 一一对应。 */
 const VIEW_STATUSES = [
+  { key: 'unassigned', name: '待分配' },
   { key: 'queued', name: '排队中' },
   { key: 'pending', name: '待调度' },
   { key: 'material', name: '素材提交' },
@@ -127,6 +137,7 @@ function viewStatusOf(task) {
   if (!task) return 'queued';
   if (task.status === 'failed') return 'failed';
   if (task.status === 'success') return 'success';
+  if (task.status === 'unassigned' || task.stage === 'unassigned') return 'unassigned';
   // 待调度优先于其它映射：waiting 可能停在任意阶段（排队/生成中）之后。
   if (task.status === 'waiting' || task.stage === 'waiting') return 'pending';
   if (task.status === 'canceled' || task.status === 'paused') return 'queued';
@@ -156,7 +167,7 @@ const MATERIAL_TYPES = new Set(['image', 'audio', 'video']);
  * 之前 200 条的上限让单条任务记录能涨到几十 KB。现在只留最近的关键节点，
  * 完整报文在 doubao_output/.gen/*.jsonl 里，不在任务记录里重复堆。
  */
-const LOG_LIMIT = 80;
+const LOG_LIMIT = 30;
 
 /**
  * 精简模式下仍然写日志的阶段：这些是「关键事件」，其余阶段流转与进度更新
@@ -355,6 +366,42 @@ class VideoTaskStore {
     return this.get(task.id);
   }
 
+  /**
+   * 故障秒级换号退单：账号遇到风控/额度/过期/渲染异常时，不判任务失败，
+   * 清空 account_id 与 assigned_node_id，记录 triedAccounts，退回「待分配」由统一调度器改派。
+   */
+  async returnToUnassigned(idOrKey, { reason = '', failedAccountId = '' } = {}) {
+    const task = await this.get(idOrKey);
+    if (['success', 'done', 'canceled'].includes(task.status)) return task;
+    const at = Date.now();
+    const prevTried = Array.isArray(task.triedAccounts) ? task.triedAccounts.map(String) : [];
+    const nextTried = failedAccountId && !prevTried.includes(String(failedAccountId))
+      ? [...prevTried, String(failedAccountId)]
+      : prevTried;
+    await this.db.updateVideoTask(task.id, {
+      status: 'unassigned',
+      stage: 'unassigned',
+      progress: 2,
+      accountId: '',
+      assignedNodeId: '',
+      assignedAt: 0,
+      leaseUntil: 0,
+      triedAccounts: nextTried,
+      retryCount: Number(task.retryCount || 0) + 1,
+      logs: this.#trimLogs([
+        ...task.logs,
+        {
+          at: nowIso(at),
+          level: 'warn',
+          stage: 'unassigned',
+          message: `已退回待分配并自动换号（已试 ${nextTried.length} 个号）：${String(reason || '账号异常').slice(0, 120)}`,
+        },
+      ]),
+    });
+    this.logger(`[video-task] ${task.taskKey} 退回待分配（${reason || '换号'}，已试 ${nextTried.length} 个号）`);
+    return this.get(task.id);
+  }
+
   // ---------------- 查询 ----------------
 
   async meta() {
@@ -542,27 +589,27 @@ class VideoTaskStore {
     const id = await this.db.insertVideoTask({
       taskKey: '',
       title,
-      status: 'queued',
-      stage: 'queued',
-      progress: STAGE_MAP.get('queued').progress,
+      status: 'unassigned',
+      stage: 'unassigned',
+      progress: STAGE_MAP.get('unassigned').progress,
       submitter,
-      accountId: String(input.accountId || '').trim(),
+      accountId: '',
       prompt,
       materials,
       model,
       params,
       estimatedSeconds,
       retryCount: 0,
-      maxRetries: Math.max(0, Number(input.maxRetries) || 3),
+      maxRetries: Math.max(0, Number(input.maxRetries) || 5),
       logs: [
         {
           at: nowIso(at),
           level: 'info',
-          stage: 'queued',
-          message: `任务已创建，进入排队（模型 ${model}）`,
+          stage: 'unassigned',
+          message: `任务已创建，进入待分配队列（模型 ${model}）`,
         },
       ],
-      stageHistory: [{ stage: 'queued', at: nowIso(at), note: '创建任务', operator: submitter }],
+      stageHistory: [{ stage: 'unassigned', at: nowIso(at), note: '创建任务，等待集群统一调度', operator: submitter }],
       createdAt: at,
     });
 

@@ -82,12 +82,25 @@ class VideoGenerator {
    * @param {{accounts: object, quota?: object, proxyProvider?: function, settings?: object|function, logger?: function}} opts
    *   settings：VideoSettings 实例或 () => 设置对象；每次调度惰性读取，改设置即时生效。
    */
-  constructor({ accounts, quota = null, proxyProvider = null, settings = null, inspector = null, logger = () => {} } = {}) {
+  constructor({
+    accounts,
+    quota = null,
+    proxyProvider = null,
+    settings = null,
+    inspector = null,
+    clusterManager = null,
+    clusterScheduler = null,
+    healthTracker = null,
+    logger = () => {},
+  } = {}) {
     this.accounts = accounts; // AccountsStore（用 .accounts 原始数组拿 cookies）
     this.quota = quota; // VideoQuotaService（按登录方式限制 seedance 2.0 Fast）
     this.proxyProvider = proxyProvider; // async () => 'http://ip:port'（代理池）
     this.settings = settings; // 系统设置（换号上限 / 无资源等待 / 冷却 / 日志）
     this.inspector = inspector; // AccountInspector（Seedance 2.5 会员账号专属筛选）
+    this.clusterManager = clusterManager;
+    this.clusterScheduler = clusterScheduler;
+    this.healthTracker = healthTracker;
     this.log = logger;
     this.running = new Map(); // taskId → { child, canceled, metaDriving }
     this.waitTimers = new Map(); // taskId → setTimeout（待调度到点自动重试）
@@ -110,6 +123,22 @@ class VideoGenerator {
     if (!task || !task.id) return;
     const id = String(task.id);
     if (['done', 'failed', 'canceled', 'success'].includes(task.status)) return;
+    // 待分配任务：不直接执行，立即唤醒集群主调度器（Leader）统一分配节点与账号
+    if (task.status === 'unassigned' || task.stage === 'unassigned') {
+      if (this.clusterScheduler) this.clusterScheduler.triggerNow();
+      return;
+    }
+    // 集群执行约束：未启用节点不执行；已分配给其他节点的任务本机不抢跑；遵守本机并发上限
+    if (this.clusterManager) {
+      if (!this.clusterManager.isEnabled()) return;
+      if (task.assignedNodeId && String(task.assignedNodeId) !== String(this.clusterManager.nodeId)) {
+        return;
+      }
+      const cap = Math.max(1, Number(this.clusterManager.selfNode?.maxConcurrency || this.clusterManager.config?.defaultMaxConcurrency || 1));
+      if (this.running.size >= cap && !this.running.has(id)) {
+        return;
+      }
+    }
     if (this.running.has(id)) {
       this.log(`[video-gen] ${task.taskKey || id} 已在管线中（stage=${task.stage}），跳过重复驱动`);
       return;
@@ -244,7 +273,13 @@ class VideoGenerator {
 
   /** 候选账号：task.accountId 优先；有 s_v_web_id 的排前（能过 /chat/completion 风控）。 */
   #filterCandidates(task, all, options = {}) {
-    const valid = (all || []).filter((a) => a && a.cookies && a.cookies.sessionid && !a.invalid);
+    const valid = (all || []).filter((a) => {
+      if (!a || !a.cookies || !a.cookies.sessionid || a.invalid) return false;
+      if (this.clusterManager && !options.forceAccountId && !this.clusterManager.isAccountOwnedBySelf(a)) {
+        return false;
+      }
+      return true;
+    });
     const forceId = String(options.forceAccountId || '').trim();
     if (forceId) {
       const forced = valid.filter((a) =>
@@ -544,6 +579,10 @@ class VideoGenerator {
 
         lastError = result.error || '未知错误';
         failureCodes.push(String(result.code || 'error'));
+        if (this.healthTracker) {
+          await this.healthTracker.recordOutcome(acc.id, false).catch(() => {});
+          if (result.code === 'risk') await this.healthTracker.recordRisk(acc.id).catch(() => {});
+        }
         // 每次失败落盘：完整请求 + 失败原因 + 命中特征，供补充分支路径。
         await this.#logFailure(store, task, acc, result, attempt);
 
@@ -644,6 +683,21 @@ class VideoGenerator {
         if (!switchable) {
           await store.fail(id, `生成失败（${result.code}）：${lastError}`);
           return;
+        }
+        // 集群故障秒级换号：账号级异常（风控/额度/过期/渲染拒绝）不判任务失败，
+        // 立即退回「待分配」并唤醒 Leader 调度器，1~2 秒内秒切集群内下一个健康号（支持跨机）！
+        if (this.clusterManager && this.clusterManager.config.autoReassignOnFailure && !options.forceAccountId) {
+          const fresh = await store.get(id);
+          const triedCount = Array.isArray(fresh?.triedAccounts) ? fresh.triedAccounts.length : 0;
+          const maxSwitches = Math.max(1, Number(this.clusterManager.config.maxAccountSwitches) || 5);
+          if (triedCount + 1 < maxSwitches) {
+            await store.returnToUnassigned(id, {
+              reason: `账号 ${acc.name || acc.id} 触发 ${result.code}（${String(lastError).slice(0, 80)}）`,
+              failedAccountId: acc.id,
+            });
+            if (this.clusterScheduler) this.clusterScheduler.triggerNow();
+            return;
+          }
         }
         // 连续 server_busy 退避：豆包短时全域故障（连接层不响应）时，连换多个号
         // 只会让所有账号在同一故障窗口内被冷却。指数退避给服务端恢复时间：

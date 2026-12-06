@@ -453,42 +453,47 @@ class AccountInspector {
     return enriched;
   }
 
-  /** 启动 30 分钟周期的会员状态轻量同步（自动完成 2.0 Fast ⇄ 2.5 池双向流转）。 */
-  startMembershipSync({ accountStore, intervalMs = 30 * 60 * 1000 } = {}) {
+  /** 启动 30 分钟周期的会员状态轻量同步（拟人化严格串行 + 随机 2~5s 错峰，仅扫描本机绑定号）。 */
+  startMembershipSync({ accountStore, clusterManager = null, intervalMs = 30 * 60 * 1000 } = {}) {
     if (this.memberSyncTimer) clearInterval(this.memberSyncTimer);
     const runSync = async () => {
       if (this.sweeping || !accountStore) return;
-      const list = (accountStore.accounts || []).filter((a) => a && !a.invalid && a.cookies?.sessionid);
+      if (clusterManager && !clusterManager.isEnabled()) return;
+      const list = (accountStore.accounts || []).filter(
+        (a) => a && !a.invalid && a.cookies?.sessionid && (!clusterManager || clusterManager.isAccountOwnedBySelf(a)),
+      );
       if (!list.length) return;
-      for (let i = 0; i < list.length; i += 2) {
-        const chunk = list.slice(i, i + 2);
-        await Promise.all(chunk.map((acc) => this.syncMembershipOne(acc).catch(() => null)));
+      const minMs = Math.max(1, Number(clusterManager?.config?.inspectDelayMinSec) || 2) * 1000;
+      const maxMs = Math.max(minMs, Number(clusterManager?.config?.inspectDelayMaxSec || 6) * 1000);
+      for (let i = 0; i < list.length; i += 1) {
+        await this.syncMembershipOne(list[i]).catch(() => null);
+        if (i < list.length - 1) {
+          await new Promise((r) => setTimeout(r, minMs + Math.floor(Math.random() * (maxMs - minMs + 1))));
+        }
       }
     };
     this.memberSyncTimer = setInterval(runSync, Math.max(5 * 60 * 1000, intervalMs));
     if (typeof this.memberSyncTimer.unref === 'function') this.memberSyncTimer.unref();
   }
 
-  /** 批量检测（低并发防风控），支持仅检测未检测过的账号。 */
-  async inspectBatch(accounts, { concurrency = 2, onlyUnchecked = false } = {}) {
+  /** 批量检测（拟人化严格串行并发=1 + 随机错峰，避免同一 IP 突发请求）。 */
+  async inspectBatch(accounts, { onlyUnchecked = false, minDelayMs = 2000, maxDelayMs = 5000 } = {}) {
     const valid = (Array.isArray(accounts) ? accounts : []).filter(
       (a) => a && !a.invalid && a.cookies && a.cookies.sessionid
         && (!onlyUnchecked || !this.profiles[String(a.id)]),
     );
     const results = [];
-    for (let i = 0; i < valid.length; i += concurrency) {
-      const chunk = valid.slice(i, i + concurrency);
-      const part = await Promise.all(
-        chunk.map(async (acc) => {
-          try {
-            const profile = await this.inspectAccount(acc);
-            return { id: acc.id, name: acc.name || acc.id, ok: true, profile };
-          } catch (e) {
-            return { id: acc.id, name: acc.name || acc.id, ok: false, error: e.message };
-          }
-        }),
-      );
-      results.push(...part);
+    for (let i = 0; i < valid.length; i += 1) {
+      const acc = valid[i];
+      try {
+        const profile = await this.inspectAccount(acc);
+        results.push({ id: acc.id, name: acc.name || acc.id, ok: true, profile });
+      } catch (e) {
+        results.push({ id: acc.id, name: acc.name || acc.id, ok: false, error: e.message });
+      }
+      if (i < valid.length - 1 && maxDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, minDelayMs + Math.floor(Math.random() * (maxDelayMs - minDelayMs + 1))));
+      }
     }
     const summary = {
       total: results.length,
@@ -545,17 +550,22 @@ class AccountInspector {
     return out.sort((a, b) => (a.vipDaysLeft || 99) - (b.vipDaysLeft || 99));
   }
 
-  /** 启动定时特惠巡检（启动 90s 后先补检未检测账号，之后每 12 小时全池轻扫一次）。 */
-  startDailySweep({ accountStore, intervalMs = 12 * 3600 * 1000 } = {}) {
+  /** 启动定时特惠巡检（严格串行 + 仅扫描本机绑定号 + 节点未启用时静默）。 */
+  startDailySweep({ accountStore, clusterManager = null, intervalMs = 12 * 3600 * 1000 } = {}) {
     if (this.sweepTimer) clearInterval(this.sweepTimer);
     if (this.initSweepTimer) clearTimeout(this.initSweepTimer);
     const runSweep = async (onlyUnchecked) => {
       if (this.sweeping || !accountStore) return;
-      const list = accountStore.accounts || [];
+      if (clusterManager && !clusterManager.isEnabled()) return;
+      const list = (accountStore.accounts || []).filter(
+        (a) => !clusterManager || clusterManager.isAccountOwnedBySelf(a),
+      );
       if (!list.length) return;
       this.sweeping = true;
       try {
-        const { summary } = await this.inspectBatch(list, { concurrency: 2, onlyUnchecked });
+        const minDelayMs = Math.max(1, Number(clusterManager?.config?.inspectDelayMinSec) || 3) * 1000;
+        const maxDelayMs = Math.max(minDelayMs, Number(clusterManager?.config?.inspectDelayMaxSec || 6) * 1000);
+        const { summary } = await this.inspectBatch(list, { onlyUnchecked, minDelayMs, maxDelayMs });
         if (summary.total > 0) {
           this.lastSweepAt = Date.now();
           this.lastSweepSummary = summary;

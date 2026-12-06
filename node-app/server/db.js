@@ -19,10 +19,11 @@ const { Pool } = require('pg');
  * 内部 status + stage 通过同一条 CASE 映射，筛选与统计共用，避免两处口径漂移。
  * pending（待调度）= 此刻没有可用账号/配额，等待资源释放后自动重试，不算失败。
  */
-const VIEW_STATUS_KEYS = ['queued', 'pending', 'material', 'generating', 'archived', 'success', 'failed'];
+const VIEW_STATUS_KEYS = ['unassigned', 'queued', 'pending', 'material', 'generating', 'archived', 'success', 'failed'];
 const VIEW_STATUS_CASE = `CASE
   WHEN status = 'failed' THEN 'failed'
   WHEN status = 'success' THEN 'success'
+  WHEN status = 'unassigned' OR stage = 'unassigned' THEN 'unassigned'
   WHEN status = 'waiting' OR stage = 'waiting' THEN 'pending'
   WHEN status IN ('canceled','paused') THEN 'queued'
   WHEN stage IN ('script','prepare') THEN 'material'
@@ -325,6 +326,57 @@ class Db {
     try {
       await this.pool.query(`ALTER TABLE dl_feishu_accounts ADD COLUMN login_method TEXT DEFAULT ''`);
     } catch { /* 列已存在则忽略 */ }
+
+    // 集群节点注册表 & 跨机定向指令表（2026-12-06 多机集群调度）
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS dl_cluster_nodes (
+        node_id             TEXT PRIMARY KEY,
+        node_name           TEXT NOT NULL DEFAULT '',
+        host_info           TEXT NOT NULL DEFAULT '{}',
+        status              TEXT NOT NULL DEFAULT 'online',
+        enabled             BOOLEAN NOT NULL DEFAULT FALSE,
+        max_concurrency     INTEGER NOT NULL DEFAULT 1,
+        max_accounts        INTEGER NOT NULL DEFAULT 10,
+        running_count       INTEGER NOT NULL DEFAULT 0,
+        bound_account_count INTEGER NOT NULL DEFAULT 0,
+        is_leader           BOOLEAN NOT NULL DEFAULT FALSE,
+        first_seen_at       BIGINT NOT NULL DEFAULT 0,
+        last_heartbeat_at   BIGINT NOT NULL DEFAULT 0,
+        updated_at          BIGINT NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS dl_node_commands (
+        id              SERIAL PRIMARY KEY,
+        target_node_id  TEXT NOT NULL,
+        account_id      TEXT NOT NULL DEFAULT '',
+        action          TEXT NOT NULL,
+        payload         TEXT NOT NULL DEFAULT '{}',
+        status          TEXT NOT NULL DEFAULT 'pending',
+        result          TEXT NOT NULL DEFAULT '{}',
+        error           TEXT NOT NULL DEFAULT '',
+        created_at      BIGINT NOT NULL DEFAULT 0,
+        finished_at     BIGINT NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_dl_node_commands_target ON dl_node_commands(target_node_id, status);
+    `);
+
+    // 账号-机器强绑定列
+    for (const ddl of [
+      `ALTER TABLE dl_doubao_accounts ADD COLUMN bound_node_id TEXT DEFAULT ''`,
+      `ALTER TABLE dl_doubao_accounts ADD COLUMN bound_node_name TEXT DEFAULT ''`,
+      `ALTER TABLE dl_doubao_accounts ADD COLUMN bound_at BIGINT DEFAULT 0`,
+      `CREATE INDEX IF NOT EXISTS idx_dl_doubao_accounts_bound_node ON dl_doubao_accounts(bound_node_id)`,
+      // 视频任务统一调度与租约列
+      `ALTER TABLE dl_video_tasks ADD COLUMN assigned_node_id TEXT DEFAULT ''`,
+      `ALTER TABLE dl_video_tasks ADD COLUMN assigned_at BIGINT DEFAULT 0`,
+      `ALTER TABLE dl_video_tasks ADD COLUMN lease_until BIGINT DEFAULT 0`,
+      `ALTER TABLE dl_video_tasks ADD COLUMN tried_accounts TEXT DEFAULT '[]'`,
+      `CREATE INDEX IF NOT EXISTS idx_dl_video_tasks_dispatch ON dl_video_tasks(status, assigned_node_id, lease_until)`,
+    ]) {
+      try {
+        await this.pool.query(ddl);
+      } catch { /* 列或索引已存在则忽略 */ }
+    }
   }
 
   // ---------- 通用键值设置（代理配置等） ----------
@@ -1365,8 +1417,12 @@ class Db {
       maxRetries: 'max_retries',
       startedAt: 'started_at',
       finishedAt: 'finished_at',
+      assignedNodeId: 'assigned_node_id',
+      assignedAt: 'assigned_at',
+      leaseUntil: 'lease_until',
+      triedAccounts: 'tried_accounts',
     };
-    const jsonKeys = new Set(['materials', 'params', 'logs', 'stageHistory']);
+    const jsonKeys = new Set(['materials', 'params', 'logs', 'stageHistory', 'triedAccounts']);
     const sets = [];
     const vals = { id, updated_at: Date.now() };
     for (const [key, column] of Object.entries(fields)) {
@@ -1413,6 +1469,7 @@ class Db {
     // 不进列表响应，避免未展开时传输冗余字段（详情按需走 getVideoTask → GET /api/video-tasks/:id）。
     // 注意 q 筛选仍在 WHERE 里用 prompt ILIKE，列裁剪不影响搜索。
     const listColumns = 'id, task_key, title, status, stage, progress, submitter, account_id, '
+      + 'assigned_node_id, assigned_at, lease_until, tried_accounts, '
       + 'model, params, estimated_seconds, actual_seconds, output_url, thumbnail_url, resolution, '
       + 'duration_seconds, retry_count, max_retries, started_at, finished_at, created_at, updated_at';
     const [countRes, listRes] = await Promise.all([
@@ -1519,12 +1576,274 @@ class Db {
       total: totalCount,
       today: todayCount,
       byViewStatus,
-      inProgress: totalCount - (byViewStatus.success || 0) - (byViewStatus.failed || 0),
+      inProgress: totalCount - (byViewStatus.success || 0) - (byViewStatus.failed || 0) - (byViewStatus.unassigned || 0),
       byStatus,
       byStage,
     };
     this._videoStatsCache = { at: now, todayTs, data };
     return data;
+  }
+
+  // ---------- 多机集群节点、绑定、统一调度与防膨胀清理 ----------
+
+  async countClusterNodes() {
+    await this.ready;
+    const r = await this.#query('SELECT COUNT(*)::int AS n FROM dl_cluster_nodes');
+    return Number(r.rows[0]?.n || 0);
+  }
+
+  async upsertClusterNode(node) {
+    await this.ready;
+    const now = Date.now();
+    await this.#query(`
+      INSERT INTO dl_cluster_nodes
+        (node_id, node_name, host_info, status, enabled, max_concurrency, max_accounts,
+         running_count, bound_account_count, is_leader, first_seen_at, last_heartbeat_at, updated_at)
+      VALUES
+        (@node_id, @node_name, @host_info, @status, @enabled, @max_concurrency, @max_accounts,
+         @running_count, @bound_account_count, @is_leader, @now, @now, @now)
+      ON CONFLICT (node_id) DO UPDATE SET
+        host_info           = EXCLUDED.host_info,
+        status              = CASE WHEN dl_cluster_nodes.status = 'draining' THEN 'draining' ELSE EXCLUDED.status END,
+        running_count       = EXCLUDED.running_count,
+        bound_account_count = EXCLUDED.bound_account_count,
+        is_leader           = EXCLUDED.is_leader,
+        last_heartbeat_at   = EXCLUDED.last_heartbeat_at,
+        updated_at          = EXCLUDED.updated_at
+    `, {
+      node_id: String(node.nodeId),
+      node_name: String(node.nodeName || node.nodeId),
+      host_info: JSON.stringify(node.hostInfo || {}),
+      status: String(node.status || 'online'),
+      enabled: Boolean(node.enabled),
+      max_concurrency: Math.max(1, Number(node.maxConcurrency) || 1),
+      max_accounts: Math.max(1, Number(node.maxAccounts) || 10),
+      running_count: Math.max(0, Number(node.runningCount) || 0),
+      bound_account_count: Math.max(0, Number(node.boundAccountCount) || 0),
+      is_leader: Boolean(node.isLeader),
+      now,
+    });
+    return this.getClusterNode(node.nodeId);
+  }
+
+  async getClusterNode(nodeId) {
+    await this.ready;
+    const r = await this.#query('SELECT * FROM dl_cluster_nodes WHERE node_id = $1', [String(nodeId || '')]);
+    return r.rows[0] ? rowToClusterNode(r.rows[0]) : null;
+  }
+
+  async listClusterNodes() {
+    await this.ready;
+    const r = await this.#query('SELECT * FROM dl_cluster_nodes ORDER BY first_seen_at ASC, node_id ASC');
+    return r.rows.map(rowToClusterNode);
+  }
+
+  async updateClusterNode(nodeId, patch = {}) {
+    await this.ready;
+    const sets = [];
+    const vals = { node_id: String(nodeId), updated_at: Date.now() };
+    if ('nodeName' in patch) { sets.push('node_name = @node_name'); vals.node_name = String(patch.nodeName || '').trim(); }
+    if ('enabled' in patch) { sets.push('enabled = @enabled'); vals.enabled = Boolean(patch.enabled); }
+    if ('status' in patch && ['online', 'draining', 'offline'].includes(patch.status)) {
+      sets.push('status = @status');
+      vals.status = patch.status;
+    }
+    if ('maxConcurrency' in patch) {
+      sets.push('max_concurrency = @max_concurrency');
+      vals.max_concurrency = Math.max(1, Math.min(10, Math.round(Number(patch.maxConcurrency) || 1)));
+    }
+    if ('maxAccounts' in patch) {
+      sets.push('max_accounts = @max_accounts');
+      vals.max_accounts = Math.max(1, Math.min(500, Math.round(Number(patch.maxAccounts) || 10)));
+    }
+    if (!sets.length) return this.getClusterNode(nodeId);
+    await this.#query(`UPDATE dl_cluster_nodes SET ${sets.join(', ')}, updated_at = @updated_at WHERE node_id = @node_id`, vals);
+    return this.getClusterNode(nodeId);
+  }
+
+  async deleteClusterNode(nodeId) {
+    await this.ready;
+    const r = await this.#query('DELETE FROM dl_cluster_nodes WHERE node_id = $1', [String(nodeId)]);
+    return r.rowCount > 0;
+  }
+
+  async setDoubaoAccountNode(accId, nodeId, nodeName = '') {
+    await this.ready;
+    const now = Date.now();
+    await this.#query(
+      'UPDATE dl_doubao_accounts SET bound_node_id = $1, bound_node_name = $2, bound_at = $3, updated_at = $3 WHERE acc_id = $4',
+      [String(nodeId || ''), String(nodeName || ''), now, String(accId)],
+    );
+  }
+
+  async claimUnboundDoubaoAccounts(nodeId, nodeName = '') {
+    await this.ready;
+    const now = Date.now();
+    const r = await this.#query(
+      `UPDATE dl_doubao_accounts
+       SET bound_node_id = $1, bound_node_name = $2, bound_at = $3, updated_at = $3
+       WHERE (bound_node_id IS NULL OR bound_node_id = '')`,
+      [String(nodeId), String(nodeName || nodeId), now],
+    );
+    return Number(r.rowCount || 0);
+  }
+
+  async countBoundAccountsByNode(nodeId = '') {
+    await this.ready;
+    if (nodeId) {
+      const r = await this.#query(
+        'SELECT COUNT(*)::int AS n FROM dl_doubao_accounts WHERE bound_node_id = $1 AND (invalid IS NULL OR invalid = 0)',
+        [String(nodeId)],
+      );
+      return Number(r.rows[0]?.n || 0);
+    }
+    const r = await this.#query(
+      `SELECT COALESCE(bound_node_id, '') AS node_id, COUNT(*)::int AS n
+       FROM dl_doubao_accounts WHERE (invalid IS NULL OR invalid = 0)
+       GROUP BY COALESCE(bound_node_id, '')`,
+    );
+    return Object.fromEntries(r.rows.map((x) => [x.node_id, Number(x.n)]));
+  }
+
+  /** 原子抢占 / 续约 Leader 租约（dl_settings.cluster_leader_lease）。 */
+  async tryAcquireLeaderLease(nodeId, ttlMs = 30_000) {
+    await this.ready;
+    const now = Date.now();
+    const leaseUntil = now + ttlMs;
+    const key = 'cluster_leader_lease';
+    const nextVal = JSON.stringify({ leaderId: String(nodeId), leaseUntil, updatedAt: now });
+    // 先确保键存在
+    await this.#query(
+      `INSERT INTO dl_settings (key, value, updated_at) VALUES ($1, $2, $3) ON CONFLICT (key) DO NOTHING`,
+      [key, nextVal, now],
+    );
+    // 原子更新：仅当当前已是自己，或原租约已过期时抢占成功
+    const r = await this.#query(`
+      UPDATE dl_settings
+      SET value = $1, updated_at = $2
+      WHERE key = $3
+        AND (
+          (value::jsonb ->> 'leaderId') = $4
+          OR COALESCE((value::jsonb ->> 'leaseUntil')::bigint, 0) < $2
+        )
+      RETURNING value
+    `, [nextVal, now, key, String(nodeId)]);
+    return r.rowCount > 0;
+  }
+
+  /** 原子分配待分配任务（防多实例重复派单）。 */
+  async assignVideoTaskAtomic(taskId, { accountId, assignedNodeId, leaseUntil }) {
+    await this.ready;
+    const now = Date.now();
+    const r = await this.#query(`
+      UPDATE dl_video_tasks
+      SET status = 'queued', stage = 'queued',
+          account_id = $1, assigned_node_id = $2, assigned_at = $3, lease_until = $4, updated_at = $3
+      WHERE id = $5 AND status = 'unassigned'
+      RETURNING id
+    `, [String(accountId || ''), String(assignedNodeId || ''), now, Number(leaseUntil || 0), Number(taskId)]);
+    if (r.rowCount > 0) this._videoStatsCache = null;
+    return r.rowCount > 0;
+  }
+
+  async renewTaskLease(taskId, nodeId, leaseUntil) {
+    await this.ready;
+    const r = await this.#query(
+      `UPDATE dl_video_tasks SET lease_until = $1, updated_at = $2 WHERE id = $3 AND assigned_node_id = $4 AND status IN ('queued','running')`,
+      [Number(leaseUntil), Date.now(), Number(taskId), String(nodeId)],
+    );
+    return r.rowCount > 0;
+  }
+
+  async listExpiredLeaseTasks(now = Date.now()) {
+    await this.ready;
+    const r = await this.#query(
+      `SELECT id, task_key, assigned_node_id, account_id, retry_count, max_retries, tried_accounts
+       FROM dl_video_tasks
+       WHERE assigned_node_id IS NOT NULL AND assigned_node_id != ''
+         AND status IN ('queued','running')
+         AND lease_until > 0 AND lease_until < $1
+       LIMIT 30`,
+      [now],
+    );
+    return r.rows;
+  }
+
+  async enqueueNodeCommand({ targetNodeId, accountId = '', action, payload = {} }) {
+    await this.ready;
+    const now = Date.now();
+    const r = await this.#query(
+      `INSERT INTO dl_node_commands (target_node_id, account_id, action, payload, status, created_at)
+       VALUES ($1, $2, $3, $4, 'pending', $5) RETURNING id`,
+      [String(targetNodeId), String(accountId), String(action), JSON.stringify(payload || {}), now],
+    );
+    return Number(r.rows[0].id);
+  }
+
+  async claimPendingNodeCommands(nodeId, limit = 5) {
+    await this.ready;
+    const r = await this.#query(
+      `UPDATE dl_node_commands SET status = 'running'
+       WHERE id IN (
+         SELECT id FROM dl_node_commands
+         WHERE target_node_id = $1 AND status = 'pending'
+         ORDER BY id ASC LIMIT $2
+       )
+       RETURNING *`,
+      [String(nodeId), limit],
+    );
+    return r.rows.map((x) => ({
+      id: x.id,
+      targetNodeId: x.target_node_id,
+      accountId: x.account_id,
+      action: x.action,
+      payload: safeParse(x.payload, {}),
+      createdAt: Number(x.created_at || 0),
+    }));
+  }
+
+  async finishNodeCommand(id, { status = 'done', result = {}, error = '' }) {
+    await this.ready;
+    await this.#query(
+      `UPDATE dl_node_commands SET status = $1, result = $2, error = $3, finished_at = $4 WHERE id = $5`,
+      [String(status), JSON.stringify(result || {}), String(error || ''), Date.now(), Number(id)],
+    );
+  }
+
+  async getNodeCommand(id) {
+    await this.ready;
+    const r = await this.#query('SELECT * FROM dl_node_commands WHERE id = $1', [Number(id)]);
+    if (!r.rows[0]) return null;
+    const x = r.rows[0];
+    return {
+      id: x.id,
+      targetNodeId: x.target_node_id,
+      accountId: x.account_id,
+      action: x.action,
+      status: x.status,
+      result: safeParse(x.result, {}),
+      error: x.error || '',
+      createdAt: Number(x.created_at || 0),
+      finishedAt: Number(x.finished_at || 0),
+    };
+  }
+
+  /** 防膨胀：定期清理过期的跨机指令、30 天前配额流水与过期封锁记录。 */
+  async cleanupExpiredData(now = Date.now()) {
+    await this.ready;
+    const cmdCut = now - 7 * 86_400_000;
+    const ledgerCut = now - 30 * 86_400_000;
+    const blockCut = now - 7 * 86_400_000;
+    const [c1, c2, c3] = await Promise.all([
+      this.#query(`DELETE FROM dl_node_commands WHERE status IN ('done','failed') AND created_at < $1`, [cmdCut]).catch(() => ({ rowCount: 0 })),
+      this.#query(`DELETE FROM dl_video_quota_ledger WHERE created_at < $1`, [ledgerCut]).catch(() => ({ rowCount: 0 })),
+      this.#query(`DELETE FROM dl_video_quota_blocks WHERE blocked_until < $1`, [blockCut]).catch(() => ({ rowCount: 0 })),
+    ]);
+    return {
+      commandsDeleted: Number(c1.rowCount || 0),
+      quotaLedgerDeleted: Number(c2.rowCount || 0),
+      quotaBlocksDeleted: Number(c3.rowCount || 0),
+    };
   }
 
   // ---------- 视频生成配额台账 ----------
@@ -1864,6 +2183,10 @@ function rowToVideoTask(row, { summary = false } = {}) {
     progress: row.progress,
     submitter: row.submitter,
     accountId: row.account_id,
+    assignedNodeId: row.assigned_node_id || '',
+    assignedAt: Number(row.assigned_at || 0),
+    leaseUntil: Number(row.lease_until || 0),
+    triedAccounts: safeParse(row.tried_accounts, []),
     model: row.model,
     params: JSON.parse(row.params || '{}'),
     estimatedSeconds: row.estimated_seconds,
@@ -1918,8 +2241,29 @@ function rowToDoubao(row) {
     watermarkAt: row.watermark_at || 0,
     genConfirmStatus: row.gen_confirm_status || '',
     genConfirmAt: row.gen_confirm_at || 0,
+    boundNodeId: row.bound_node_id || '',
+    boundNodeName: row.bound_node_name || '',
+    boundAt: Number(row.bound_at || 0),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+  };
+}
+
+function rowToClusterNode(row) {
+  return {
+    nodeId: row.node_id,
+    nodeName: row.node_name || row.node_id,
+    hostInfo: safeParse(row.host_info, {}),
+    status: row.status || 'online',
+    enabled: Boolean(row.enabled),
+    maxConcurrency: Number(row.max_concurrency || 1),
+    maxAccounts: Number(row.max_accounts || 10),
+    runningCount: Number(row.running_count || 0),
+    boundAccountCount: Number(row.bound_account_count || 0),
+    isLeader: Boolean(row.is_leader),
+    firstSeenAt: Number(row.first_seen_at || 0),
+    lastHeartbeatAt: Number(row.last_heartbeat_at || 0),
+    updatedAt: Number(row.updated_at || 0),
   };
 }
 

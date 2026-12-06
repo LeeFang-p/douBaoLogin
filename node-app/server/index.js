@@ -37,6 +37,9 @@ const { ProxyPool } = require('./proxy-pool');
 const { startLocalProxyRelay } = require('./local-proxy-relay');
 const { AccountInspector } = require('./account-inspector');
 const { AccountNurtureService } = require('./account-nurture');
+const { ClusterManager } = require('./cluster-manager');
+const { ClusterScheduler } = require('./cluster-scheduler');
+const { AccountHealthTracker } = require('./account-health');
 const { ReauthJob } = require('./reauth-job');
 const { BatchRunner, parseBatchText } = require('./batch-runner');
 const { VideoTaskStore } = require('./video-tasks');
@@ -425,17 +428,18 @@ const videoTasks = new VideoTaskStore({
   logger: (line) => console.log(line),
 });
 
-// 账号画像与订阅特惠检测器（原生豆包号/飞书号 + 会员状态 + 低于¥68特惠检测 + 每日定时巡检）
+// 账号健康度评分与防膨胀定时清理
+const healthTracker = new AccountHealthTracker({
+  db,
+  logger: (line) => console.log(line),
+});
+healthTracker.init().catch((err) => console.error('[健康度] 初始化失败：', err.message));
+
+// 账号画像与订阅特惠检测器（原生豆包号/飞书号 + 会员状态 + 低于¥68特惠检测 + 串行错峰巡检）
 const accountInspector = new AccountInspector({
   db,
   logger: (line) => console.log(line),
 });
-accountInspector.init()
-  .then(() => {
-    accountInspector.startDailySweep({ accountStore });
-    accountInspector.startMembershipSync({ accountStore });
-  })
-  .catch((err) => console.error('[账号画像] 初始化失败：', err.message));
 accountStore.setInspector(accountInspector);
 
 // seedance 2.0 Fast 生成配额：原生豆包号每天 2 条、飞书号每周 1 条
@@ -445,18 +449,38 @@ const videoQuota = new VideoQuotaService({
   logger: (line) => console.log(line),
 });
 
-// 自动养号与风控冷却到期自动闲聊复检调度器
+// 集群节点管理器（自动入库、默认待启用准入、单机账号上限校验、心跳选主、跨机指令队列）
+const clusterManager = new ClusterManager({
+  db,
+  runtimeDir: RUNTIME_DIR,
+  getRunningCount: () => (videoGenerator ? videoGenerator.running.size : 0),
+  logger: (line) => console.log(line),
+});
+accountStore.setClusterManager(clusterManager);
+
+// 集群统一调度器（仅在 Leader 节点运行：待分配 → 统一选号派单 + 故障秒级换号 + 租约回收）
+const clusterScheduler = new ClusterScheduler({
+  db,
+  clusterManager,
+  accountStore,
+  videoTasks,
+  videoQuota,
+  inspector: accountInspector,
+  healthTracker,
+  logger: (line) => console.log(line),
+});
+
+// 自动养号与风控冷却到期自动闲聊复检调度器（仅操作本机绑定号，拟人化串行错峰）
 const accountNurture = new AccountNurtureService({
   db,
   accountStore,
   videoQuota,
+  clusterManager,
+  healthTracker,
   cookieDir: COOKIE_DIR,
   cliPath: path.join(PROJECT_ROOT, 'doubao-web-mcp', 'chat_nurture_cli.py'),
   logger: (line) => console.log(line),
 });
-accountNurture.init()
-  .then(() => accountNurture.start())
-  .catch((err) => console.error('[养号] 初始化失败：', err.message));
 
 // 真实渲染管线桥：任务进入「生成中」自动提交 Seedance，成功后自动流转到完成
 const videoGenerator = new VideoGenerator({
@@ -465,9 +489,46 @@ const videoGenerator = new VideoGenerator({
   proxyProvider: () => proxyPool.acquire(),
   settings: videoSettings,
   inspector: accountInspector,
+  clusterManager,
+  clusterScheduler,
+  healthTracker,
   logger: (line) => console.log(line),
 });
 const autoDrive = (task) => videoGenerator.maybeDrive(videoTasks, task);
+
+// 跨机定向指令处理器：收到来自其他节点控制台的操作指令时，在本机用本机 IP 安全执行
+clusterManager.setCommandHandler(async (cmd) => {
+  const acc = (accountStore.accounts || []).find((a) => String(a.id) === String(cmd.accountId));
+  if (!acc) throw new Error(`本机未找到账号 ${cmd.accountId}`);
+  if (cmd.action === 'inspect') {
+    const profile = await accountInspector.inspectAccount(acc);
+    return { profile };
+  }
+  if (cmd.action === 'nurture') {
+    return accountNurture.nurtureAccount(acc, { reason: 'manual', prompt: cmd.payload?.prompt || '' });
+  }
+  if (cmd.action === 'watermark') {
+    return accountStore.setupWatermark(acc.id, { check: Boolean(cmd.payload?.check) });
+  }
+  throw new Error(`不支持的跨机指令：${cmd.action}`);
+});
+
+// 初始化集群、画像、养号与防膨胀清理
+clusterManager.init()
+  .then(async () => {
+    await accountInspector.init().catch(() => {});
+    accountInspector.startDailySweep({ accountStore, clusterManager });
+    accountInspector.startMembershipSync({ accountStore, clusterManager });
+    await accountNurture.init().catch(() => {});
+    accountNurture.start();
+    clusterScheduler.start();
+    healthTracker.startDailyCleanup({
+      clusterManager,
+      genTmpDir: path.join(PROJECT_ROOT, 'doubao_output', '.gen'),
+      riskDebugDir: path.join(PROJECT_ROOT, 'doubao-web-mcp', 'risk-debug'),
+    });
+  })
+  .catch((err) => console.error('[集群] 初始化失败：', err.message));
 
 // 常驻自动编排：不再依赖列表页的「下一步」手动按钮。未结束的任务每 10s 交给
 // 管线一次，管线内部的 running Map 会去重；卡在素材提交/生成中的任务可自愈。
@@ -1812,9 +1873,78 @@ app.post('/api/accounts/:id/inspect', asyncRoute(async (req, res) => {
   const id = String(req.params.id || '').trim();
   const acc = (accountStore.accounts || []).find((a) => a.id === id);
   if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
-  const profile = await accountInspector.inspectAccount(acc);
+  let profile;
+  if (clusterManager.config.strictNodeBinding && acc.boundNodeId && acc.boundNodeId !== clusterManager.nodeId) {
+    const remote = await clusterManager.dispatchRemoteCommand({
+      targetNodeId: acc.boundNodeId,
+      accountId: acc.id,
+      action: 'inspect',
+    });
+    profile = remote?.profile || accountInspector.getProfile(acc.id);
+  } else {
+    profile = await accountInspector.inspectAccount(acc);
+  }
   const account = accountStore.list().find((a) => a.id === acc.id) || null;
   res.json({ ok: true, profile, account });
+}));
+
+// ---------------- 集群节点管理与动态调度配置 API ----------------
+app.get('/api/cluster/overview', asyncRoute(async (_req, res) => {
+  const nodes = await clusterManager.listNodesEnriched();
+  res.json({
+    ok: true,
+    selfNodeId: clusterManager.nodeId,
+    selfNodeName: clusterManager.nodeName,
+    isLeader: clusterManager.isLeader,
+    config: clusterManager.config,
+    nodes,
+  });
+}));
+
+app.post('/api/cluster/config', asyncRoute(async (req, res) => {
+  const config = await clusterManager.updateConfig(req.body || {});
+  res.json({ ok: true, config });
+}));
+
+app.patch('/api/cluster/nodes/:nodeId', asyncRoute(async (req, res) => {
+  const nodeId = String(req.params.nodeId || '').trim();
+  const existing = await db.getClusterNode(nodeId);
+  if (!existing) return res.status(404).json({ ok: false, error: '节点不存在' });
+  const updated = await db.updateClusterNode(nodeId, req.body || {});
+  if (nodeId === clusterManager.nodeId) {
+    clusterManager.selfNode = updated;
+    if (updated.nodeName) clusterManager.nodeName = updated.nodeName;
+  }
+  if (updated.enabled) clusterScheduler.triggerNow();
+  res.json({ ok: true, node: updated });
+}));
+
+app.delete('/api/cluster/nodes/:nodeId', asyncRoute(async (req, res) => {
+  const nodeId = String(req.params.nodeId || '').trim();
+  if (nodeId === clusterManager.nodeId) {
+    return res.status(400).json({ ok: false, error: '不能移除当前正在提供服务的本机节点' });
+  }
+  const bound = await db.countBoundAccountsByNode(nodeId);
+  if (bound > 0) {
+    return res.status(400).json({ ok: false, error: `该节点仍绑定了 ${bound} 个有效账号，请先迁移账号后再移除` });
+  }
+  const deleted = await db.deleteClusterNode(nodeId);
+  res.json({ ok: true, deleted });
+}));
+
+app.post('/api/accounts/:id/bind-node', asyncRoute(async (req, res) => {
+  const id = String(req.params.id || '').trim();
+  const targetNodeId = String(req.body?.nodeId || '').trim();
+  if (!targetNodeId) return res.status(400).json({ ok: false, error: '请选择目标节点' });
+  const acc = (accountStore.accounts || []).find((a) => String(a.id) === id);
+  if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
+  // 严格准入与单机上限校验：未启用或达上限的目标机拒绝迁入
+  const info = await clusterManager.assertCanBindAccount(targetNodeId, { existingAccId: acc.id });
+  await db.setDoubaoAccountNode(acc.id, info.nodeId, info.nodeName);
+  acc.boundNodeId = info.nodeId;
+  acc.boundNodeName = info.nodeName;
+  acc.boundAt = Date.now();
+  res.json({ ok: true, accountId: acc.id, boundNodeId: info.nodeId, boundNodeName: info.nodeName });
 }));
 
 app.post('/api/accounts/inspect-all', asyncRoute(async (_req, res) => {
@@ -2223,6 +2353,8 @@ app.get(
     const now = Date.now();
     // 统计今日各账号 Seedance 2.5 成功出片数（供会员账本展示）
     const v25TodayByAcc = new Map();
+    const doubaoBlocksMap = await videoQuota.doubaoBlocks(now).catch(() => ({}));
+    const memAccById = new Map((accountStore.accounts || []).map((a) => [String(a.id), a]));
     try {
       const cnTodayStart = new Date(new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10) + 'T00:00:00+08:00').getTime();
       const recent = await videoTasks.list({ limit: 300 });
@@ -2291,6 +2423,15 @@ app.get(
         : { has: false };
       const prof = accountInspector.getProfile(row.acc_id || '');
       const nst = accountNurture.getAccountState(row.acc_id || '');
+      const memAcc = memAccById.get(String(row.acc_id || '')) || null;
+      const blk = doubaoBlocksMap[String(row.acc_id || row.user_id || '')] || null;
+      const remDays = remainingMs === null ? null : Math.max(0, Math.round((remainingMs / LEDGER_DAY_MS) * 10) / 10);
+      const health = healthTracker.compute({
+        acc: memAcc || { id: row.acc_id, invalid: Boolean(row.invalid), cookies, watermarkStatus: row.watermark_status, createdAt: row.created_at },
+        nurtureState: nst,
+        doubaoBlock: blk,
+        sessionRemainingDays: remDays,
+      });
       const accountKind = (prof && (prof.accountKind === 'doubao' || prof.accountKind === 'lark'))
         ? prof.accountKind
         : (lark.has ? 'lark' : 'doubao');
@@ -2302,6 +2443,9 @@ app.get(
         name: row.name || '未命名账号',
         phone: String(row.phone || (login && login.phone) || ''),
         doubaoMobile: prof?.doubaoMobile || '',
+        boundNodeId: memAcc?.boundNodeId || '',
+        boundNodeName: memAcc?.boundNodeName || '',
+        health,
         accountKind,
         subscription: prof ? {
           isVip: Boolean(prof.isVip),
@@ -2327,6 +2471,7 @@ app.get(
           lastNurtureOk: Boolean(nst.lastNurtureOk),
           dayCount: nst.dayKey === new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10) ? Number(nst.dayCount || 0) : 0,
           lastQuestion: nst.lastQuestion || '',
+          recentLogs: Array.isArray(nst.recentLogs) ? nst.recentLogs : [],
         } : null,
         com: row.com || '',
         sessionValid,

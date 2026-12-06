@@ -1,0 +1,365 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Alert,
+  App as AntApp,
+  Button,
+  Form,
+  InputNumber,
+  Popconfirm,
+  Select,
+  Space,
+  Switch,
+  Table,
+  Tag,
+  Tooltip,
+} from 'antd';
+import {
+  ClusterOutlined,
+  DeleteOutlined,
+  ReloadOutlined,
+  SaveOutlined,
+  SettingOutlined,
+} from '@ant-design/icons';
+import { SectionHeader } from './ui.jsx';
+
+export default function ClusterSettings() {
+  const { message } = AntApp.useApp();
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [overview, setOverview] = useState(null);
+  const [form] = Form.useForm();
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const res = await fetch('/api/cluster/overview');
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || '加载失败');
+      setOverview(data);
+      if (data.config) form.setFieldsValue(data.config);
+    } catch (e) {
+      message.error(`加载集群信息失败：${e.message}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    load();
+    const t = setInterval(load, 15_000);
+    return () => clearInterval(t);
+  }, []);
+
+  const patchNode = async (nodeId, patch, tip = '节点配置已更新') => {
+    try {
+      const res = await fetch(`/api/cluster/nodes/${encodeURIComponent(nodeId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || '更新失败');
+      message.success(tip);
+      load();
+    } catch (e) {
+      message.error(e.message);
+    }
+  };
+
+  const deleteNode = async (nodeId) => {
+    try {
+      const res = await fetch(`/api/cluster/nodes/${encodeURIComponent(nodeId)}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || '移除失败');
+      message.success('节点已移除');
+      load();
+    } catch (e) {
+      message.error(e.message);
+    }
+  };
+
+  const onSaveConfig = async (values) => {
+    setSaving(true);
+    try {
+      const res = await fetch('/api/cluster/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(values),
+      });
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || '保存失败');
+      message.success('集群调度参数已保存，各节点 15 秒内热生效');
+      load();
+    } catch (e) {
+      message.error(`保存失败：${e.message}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const nodes = overview?.nodes || [];
+  const pendingCount = nodes.filter((n) => n.displayStatus === 'pending_enable').length;
+
+  const nodeColumns = [
+    {
+      title: '机器节点',
+      key: 'node',
+      width: 240,
+      render: (_, n) => (
+        <div>
+          <Space size={6} wrap>
+            <strong>{n.nodeName}</strong>
+            {n.isSelf && <Tag color="blue" style={{ margin: 0 }}>本机</Tag>}
+            {n.isLeader && <Tag color="purple" style={{ margin: 0 }}>主调度 Leader</Tag>}
+          </Space>
+          <div style={{ fontSize: 12, color: '#64748b' }} className="mono">
+            {n.nodeId}
+          </div>
+        </div>
+      ),
+    },
+    {
+      title: '主机 / IP',
+      key: 'host',
+      width: 190,
+      render: (_, n) => (
+        <div style={{ fontSize: 12 }}>
+          <div className="mono">{n.hostInfo?.publicIp || n.hostInfo?.localIp || '—'}</div>
+          <div style={{ color: '#64748b' }}>
+            {n.hostInfo?.hostname || ''} {n.hostInfo?.cpus ? `· ${n.hostInfo.cpus}C/${n.hostInfo.memGb}G` : ''}
+          </div>
+        </div>
+      ),
+    },
+    {
+      title: '状态',
+      key: 'status',
+      width: 145,
+      render: (_, n) => {
+        const map = {
+          online: { color: 'success', text: '在线 · 接单中' },
+          pending_enable: { color: 'warning', text: '新入库 · 待启用' },
+          draining: { color: 'purple', text: '排空中' },
+          offline: { color: 'default', text: '离线' },
+        };
+        const m = map[n.displayStatus] || map.offline;
+        return (
+          <div>
+            <Tag color={m.color} style={{ margin: 0 }}>{m.text}</Tag>
+            <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 2 }}>
+              {n.online ? `心跳 ${n.heartbeatAgeSec}s 前` : `失联 ${n.heartbeatAgeSec}s`}
+            </div>
+          </div>
+        );
+      },
+    },
+    {
+      title: '启用开关',
+      key: 'enabled',
+      width: 100,
+      render: (_, n) => (
+        <Tooltip title={n.enabled ? '关闭后立即静默：不再派单、不养号、禁止添加账号' : '开启后允许绑定账号、接视频单并运行本机后台巡检'}>
+          <Switch
+            checked={Boolean(n.enabled)}
+            checkedChildren="启用"
+            unCheckedChildren="停用"
+            onChange={(checked) =>
+              patchNode(n.nodeId, { enabled: checked }, checked ? `已启用节点「${n.nodeName}」` : `已停用节点「${n.nodeName}」`)
+            }
+          />
+        </Tooltip>
+      ),
+    },
+    {
+      title: '绑定账号 / 上限',
+      key: 'accounts',
+      width: 155,
+      render: (_, n) => (
+        <Space size={6}>
+          <span className="mono" style={{ fontWeight: 600 }}>
+            {n.boundAccountCount} /
+          </span>
+          <InputNumber
+            size="small"
+            min={1}
+            max={500}
+            defaultValue={n.maxAccounts}
+            style={{ width: 64 }}
+            onBlur={(e) => {
+              const v = Number(e.target.value);
+              if (Number.isFinite(v) && v >= 1 && v !== n.maxAccounts) {
+                patchNode(n.nodeId, { maxAccounts: v }, `已更新「${n.nodeName}」账号上限为 ${v}`);
+              }
+            }}
+          />
+        </Space>
+      ),
+    },
+    {
+      title: '视频并发 / 上限',
+      key: 'concurrency',
+      width: 155,
+      render: (_, n) => (
+        <Space size={6}>
+          <span className="mono" style={{ fontWeight: 600 }}>
+            {n.runningCount} /
+          </span>
+          <InputNumber
+            size="small"
+            min={1}
+            max={10}
+            defaultValue={n.maxConcurrency}
+            style={{ width: 64 }}
+            onBlur={(e) => {
+              const v = Number(e.target.value);
+              if (Number.isFinite(v) && v >= 1 && v !== n.maxConcurrency) {
+                patchNode(n.nodeId, { maxConcurrency: v }, `已更新「${n.nodeName}」并发上限为 ${v}`);
+              }
+            }}
+          />
+        </Space>
+      ),
+    },
+    {
+      title: '操作',
+      key: 'actions',
+      width: 135,
+      render: (_, n) => (
+        <Space size={6}>
+          {n.online && n.enabled && (
+            <Button
+              size="small"
+              onClick={() =>
+                patchNode(
+                  n.nodeId,
+                  { status: n.status === 'draining' ? 'online' : 'draining' },
+                  n.status === 'draining' ? '已恢复接单' : '已设为排空维护（不接新单）',
+                )
+              }
+            >
+              {n.status === 'draining' ? '恢复' : '排空'}
+            </Button>
+          )}
+          {!n.isSelf && (
+            <Popconfirm
+              title={`确定移除节点「${n.nodeName}」？`}
+              onConfirm={() => deleteNode(n.nodeId)}
+              okText="移除"
+              cancelText="取消"
+            >
+              <Button size="small" danger icon={<DeleteOutlined />} />
+            </Popconfirm>
+          )}
+        </Space>
+      ),
+    },
+  ];
+
+  return (
+    <div className="view-enter" key="view-settings-cluster">
+      {pendingCount > 0 && (
+        <Alert
+          showIcon
+          type="warning"
+          style={{ marginBottom: 14 }}
+          message={`发现 ${pendingCount} 台新自动入库机器处于「待启用」状态（未启用前禁止绑定账号、不接单），请在下方核对后手动开启。`}
+        />
+      )}
+
+      <section className="card" style={{ marginBottom: 16 }}>
+        <SectionHeader
+          icon={<ClusterOutlined />}
+          title="集群节点管理（自动入库 · 人工启用）"
+          desc="新机器连上同一数据库后自动入库，默认待启用；未启用或达到账号上限的机器一律拒绝新增/绑定账号"
+          action={
+            <Button icon={<ReloadOutlined />} loading={loading} onClick={load}>
+              刷新节点
+            </Button>
+          }
+        />
+        <Table
+          size="small"
+          rowKey="nodeId"
+          loading={loading}
+          dataSource={nodes}
+          columns={nodeColumns}
+          pagination={false}
+          scroll={{ x: 960 }}
+        />
+      </section>
+
+      <section className="card">
+        <SectionHeader
+          icon={<SettingOutlined />}
+          title="动态调度与拟人化参数"
+          desc="保存后写入共享 PostgreSQL，集群内所有机器 15 秒内自动热生效，无需重启"
+        />
+        <Form form={form} layout="vertical" onFinish={onSaveConfig}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 14 }}>
+            <Form.Item name="enabled" label="启用集群统一调度" valuePropName="checked">
+              <Switch checkedChildren="开启" unCheckedChildren="暂停" />
+            </Form.Item>
+            <Form.Item name="autoEnableNewNode" label="新机自动入库默认启用" valuePropName="checked" tooltip="建议保持关闭：新机器入库后先待审核，人工开启再接单">
+              <Switch checkedChildren="自动启用" unCheckedChildren="待启用" />
+            </Form.Item>
+            <Form.Item name="strictNodeBinding" label="严格账号-机器绑定（保护 IP）" valuePropName="checked">
+              <Switch checkedChildren="严格绑定" unCheckedChildren="宽松" />
+            </Form.Item>
+            <Form.Item name="autoReassignOnFailure" label="风控/满额秒级自动换号" valuePropName="checked">
+              <Switch checkedChildren="秒切" unCheckedChildren="关闭" />
+            </Form.Item>
+
+            <Form.Item name="loadBalanceStrategy" label="负载均衡策略">
+              <Select
+                options={[
+                  { value: 'least_loaded', label: '节点空闲度优先（推荐）' },
+                  { value: 'health_first', label: '账号健康度优先' },
+                  { value: 'round_robin', label: '轮询分配' },
+                ]}
+              />
+            </Form.Item>
+            <Form.Item name="defaultMaxConcurrency" label="全局默认单机视频并发">
+              <InputNumber min={1} max={10} style={{ width: '100%' }} />
+            </Form.Item>
+            <Form.Item name="defaultMaxAccounts" label="单机默认最大绑定账号数">
+              <InputNumber min={1} max={500} style={{ width: '100%' }} />
+            </Form.Item>
+            <Form.Item name="maxAccountSwitches" label="单任务最大自动换号次数">
+              <InputNumber min={1} max={20} style={{ width: '100%' }} />
+            </Form.Item>
+
+            <Form.Item name="dispatchIntervalSec" label="统一调度扫描间隔（秒）">
+              <InputNumber min={2} max={60} style={{ width: '100%' }} />
+            </Form.Item>
+            <Form.Item name="maxAssignPerRound" label="单轮最大派单数">
+              <InputNumber min={1} max={30} style={{ width: '100%' }} />
+            </Form.Item>
+            <Form.Item name="heartbeatTimeoutSec" label="节点心跳离线阈值（秒）">
+              <InputNumber min={15} max={300} style={{ width: '100%' }} />
+            </Form.Item>
+            <Form.Item name="leaseTimeoutMin" label="任务崩溃租约回收（分钟）">
+              <InputNumber min={5} max={120} style={{ width: '100%' }} />
+            </Form.Item>
+
+            <Form.Item name="nurtureDelayMinSec" label="养号错峰最小间隔（秒）">
+              <InputNumber min={1} max={60} style={{ width: '100%' }} />
+            </Form.Item>
+            <Form.Item name="nurtureDelayMaxSec" label="养号错峰最大间隔（秒）">
+              <InputNumber min={2} max={120} style={{ width: '100%' }} />
+            </Form.Item>
+            <Form.Item name="inspectDelayMinSec" label="巡检错峰最小间隔（秒）">
+              <InputNumber min={1} max={30} style={{ width: '100%' }} />
+            </Form.Item>
+            <Form.Item name="inspectDelayMaxSec" label="巡检错峰最大间隔（秒）">
+              <InputNumber min={2} max={60} style={{ width: '100%' }} />
+            </Form.Item>
+          </div>
+
+          <Button type="primary" htmlType="submit" icon={<SaveOutlined />} loading={saving}>
+            保存并热生效
+          </Button>
+        </Form>
+      </section>
+    </div>
+  );
+}

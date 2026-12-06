@@ -82,6 +82,8 @@ class AccountNurtureService {
     db,
     accountStore,
     videoQuota,
+    clusterManager = null,
+    healthTracker = null,
     cookieDir,
     pythonBin = process.env.DOUBAO_PYTHON || 'python',
     cliPath,
@@ -90,6 +92,8 @@ class AccountNurtureService {
     this.db = db || null;
     this.accountStore = accountStore || null;
     this.videoQuota = videoQuota || null;
+    this.clusterManager = clusterManager || null;
+    this.healthTracker = healthTracker || null;
     this.cookieDir = cookieDir || '';
     this.pythonBin = pythonBin;
     this.cliPath = cliPath || '';
@@ -177,15 +181,27 @@ class AccountNurtureService {
       ? [...prevRecent.filter((q) => q !== res.question), res.question].slice(-30)
       : prevRecent;
 
+    const prevLogs = Array.isArray(prev.recentLogs) ? prev.recentLogs : [];
+    const compactLog = {
+      at: now,
+      ok: Boolean(res.ok),
+      risk: Boolean(res.risk),
+      reason,
+      q: String(res.question || '').slice(0, 30),
+      err: String(res.error || '').slice(0, 40),
+    };
+    const recentLogs = [...prevLogs, compactLog].slice(-5); // 定长环形缓冲：单号最多 5 条（<1KB）
+
     const next = {
       ...prev,
       lastNurtureAt: now,
       lastNurtureOk: Boolean(res.ok),
       lastReason: reason,
-      lastQuestion: res.question || '',
-      lastReply: res.reply || '',
-      lastError: res.error || '',
+      lastQuestion: String(res.question || '').slice(0, 40),
+      lastReply: String(res.reply || '').slice(0, 50),
+      lastError: String(res.error || '').slice(0, 60),
       recentQuestions,
+      recentLogs,
       dayKey: today,
       dayCount: res.ok ? prevCount + 1 : prevCount,
     };
@@ -196,7 +212,10 @@ class AccountNurtureService {
     this.state[acc.id] = next;
     await this.#saveState();
 
-    // 若闲聊触发风控（710022004/710022002），自动续冷 30 分钟
+    // 若闲聊触发风控（710022004/710022002），自动续冷 30 分钟并计入健康度
+    if (res.risk && this.healthTracker) {
+      await this.healthTracker.recordRisk(acc.id, now).catch(() => {});
+    }
     if (res.risk && this.videoQuota) {
       const coolMs = Math.max(5, Number(this.config.cooldownMinutes) || 30) * 60 * 1000;
       const until = now + coolMs;
@@ -218,6 +237,9 @@ class AccountNurtureService {
   /** 手动或定时批量养号。 */
   async runDailyRound({ force = false, limit = 0 } = {}) {
     if (this.running || !this.accountStore) return { skipped: true, reason: 'busy', results: [] };
+    if (!force && this.clusterManager && !this.clusterManager.isEnabled()) {
+      return { skipped: true, reason: 'node_disabled', results: [] };
+    }
     const now = Date.now();
     if (!force) {
       if (!this.config.enabled) return { skipped: true, reason: 'disabled', results: [] };
@@ -234,10 +256,11 @@ class AccountNurtureService {
       const target = Math.max(1, Number(this.config.dailyTargetPerAccount) || 1);
       const cap = limit > 0 ? limit : (force ? 10 : this.config.maxPerRound);
 
-      // 避开当前处于风控/额度封锁中的账号
+      // 避开当前处于风控/额度封锁中的账号 + 集群模式下只养绑定在本机的账号
       const blocks = this.videoQuota ? await this.videoQuota.doubaoBlocks(now).catch(() => ({})) : {};
       const accounts = (this.accountStore.accounts || []).filter((a) => {
         if (!a || a.invalid || !a.cookies?.sessionid) return false;
+        if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(a)) return false;
         const blk = blocks[String(a.accId || a.userId || a.id)];
         if (blk && Number(blk.blockedUntil || 0) > now) return false;
         if (force) return true;
@@ -251,11 +274,14 @@ class AccountNurtureService {
 
       const picked = accounts.slice(0, cap);
       const results = [];
-      for (const acc of picked) {
+      const minDelay = Math.max(1, Number(this.clusterManager?.config?.nurtureDelayMinSec) || 5) * 1000;
+      const maxDelay = Math.max(minDelay, Number(this.clusterManager?.config?.nurtureDelayMaxSec || 15) * 1000);
+      for (let i = 0; i < picked.length; i += 1) {
+        const acc = picked[i];
         results.push(await this.nurtureAccount(acc, { reason: force ? 'manual' : 'daily' }));
-        // 账号间错峰 2~4 秒
-        if (picked.length > 1) {
-          await new Promise((r) => setTimeout(r, 2000 + Math.floor(Math.random() * 2000)));
+        // 拟人化串行错峰 5~15 秒
+        if (i < picked.length - 1) {
+          await new Promise((r) => setTimeout(r, minDelay + Math.floor(Math.random() * (maxDelay - minDelay + 1))));
         }
       }
       return {
@@ -273,12 +299,14 @@ class AccountNurtureService {
   /** 风控冷却到期自动复检：记录被风控封锁的账号，一旦到点立刻发一条闲聊确认是否解封。 */
   async checkExpiredRiskBlocks() {
     if (this.running || !this.accountStore || !this.videoQuota) return;
+    if (this.clusterManager && !this.clusterManager.isEnabled()) return;
     const now = Date.now();
     try {
       const blocks = await this.videoQuota.doubaoBlocks(now).catch(() => ({}));
-      // 1) 记录正在风控冷却的账号
+      // 1) 记录正在风控冷却的本机账号
       for (const acc of this.accountStore.accounts || []) {
         if (!acc || acc.invalid) continue;
+        if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) continue;
         const key = String(acc.accId || acc.userId || acc.id);
         const blk = blocks[key];
         if (blk && Number(blk.blockedUntil || 0) > now && /风控|710022004|冷却/.test(String(blk.reason || ''))) {
