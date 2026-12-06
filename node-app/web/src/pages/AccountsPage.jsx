@@ -112,10 +112,9 @@ export default function AccountsPage({ onOpenImport }) {
 
   const columns = [
     {
-      title: '账号 / 号型',
+      title: '账号 / 节点',
       key: 'name',
-      width: 210,
-      fixed: 'left',
+      width: 220,
       render: (_, r) => (
         <div>
           <Space size={4}>
@@ -126,16 +125,10 @@ export default function AccountsPage({ onOpenImport }) {
           </Space>
           <div className="mono" style={{ fontSize: 11, color: '#64748b' }}>
             {r.phone || r.doubaoMobile || r.id}
+            {r.boundNodeName ? ` · ${r.boundNodeName}` : ''}
           </div>
         </div>
       ),
-    },
-    {
-      title: '绑定节点',
-      dataIndex: 'boundNodeName',
-      key: 'node',
-      width: 135,
-      render: (v) => <span className="mono" style={{ fontSize: 12 }}>{v || '未绑定'}</span>,
     },
     {
       title: '会话',
@@ -217,8 +210,7 @@ export default function AccountsPage({ onOpenImport }) {
     {
       title: '操作',
       key: 'act',
-      width: 130,
-      fixed: 'right',
+      width: 120,
       render: (_, r) => (
         <Space size={4}>
           <Button size="small" loading={busyId === `insp-${r.id}`} onClick={() => onInspectOne(r.id)}>重测</Button>
@@ -292,7 +284,7 @@ export default function AccountsPage({ onOpenImport }) {
           loading={listQ.isLoading}
           dataSource={data.items || []}
           columns={columns}
-          scroll={{ x: 1120 }}
+          scroll={{ x: 900 }}
           pagination={{
             current: page,
             pageSize,

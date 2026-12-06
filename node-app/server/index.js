@@ -2011,6 +2011,8 @@ app.get('/api/system/alerts', asyncRoute(async (_req, res) => {
   res.json({ ok: true, alerts, deadCount, discountCount: discounts.length, expiringVipCount: expiringVips.length });
 }));
 
+let _accountsQuotaCache = { at: 0, quotaById: new Map(), blocks: {} };
+
 app.get('/api/accounts/list', asyncRoute(async (req, res) => {
   const now = Date.now();
   const page = Math.max(1, Number(req.query.page) || 1);
@@ -2021,11 +2023,19 @@ app.get('/api/accounts/list', asyncRoute(async (req, res) => {
   const nodeId = String(req.query.nodeId || '').trim();
 
   const all = accountStore.accounts || [];
-  const [quotaList, blocks] = await Promise.all([
-    videoQuota.describeMany(all, now).catch(() => []),
-    videoQuota.doubaoBlocks(now).catch(() => ({})),
-  ]);
-  const quotaById = new Map(quotaList.map((q) => [String(q.accountId), q]));
+  // 5 秒短缓存：避免翻页/筛选/轮询重复打远程 PG 6 次配额聚合查询
+  if (now - _accountsQuotaCache.at > 5000) {
+    const [quotaList, blocks] = await Promise.all([
+      videoQuota.describeMany(all, now).catch(() => []),
+      videoQuota.doubaoBlocks(now).catch(() => ({})),
+    ]);
+    _accountsQuotaCache = {
+      at: now,
+      quotaById: new Map(quotaList.map((q) => [String(q.accountId), q])),
+      blocks,
+    };
+  }
+  const { quotaById, blocks } = _accountsQuotaCache;
   const today = new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10);
 
   let items = all.map((acc) => {
