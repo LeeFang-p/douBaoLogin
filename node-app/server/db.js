@@ -12,7 +12,29 @@
  *   - 历史 SQLite（doubao_login.db）已迁入 PG；时间戳仍为毫秒 BIGINT，业务层零改动
  */
 
+const crypto = require('node:crypto');
 const { Pool } = require('pg');
+
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(String(password), salt, 64).toString('hex');
+  return `scrypt$${salt}$${hash}`;
+}
+
+function verifyPassword(password, stored) {
+  const parts = String(stored || '').split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, hex] = parts;
+  if (!salt || !hex) return false;
+  const expected = Buffer.from(hex, 'hex');
+  const actual = crypto.scryptSync(String(password), salt, 64);
+  if (expected.length !== actual.length) return false;
+  return crypto.timingSafeEqual(expected, actual);
+}
+
+function hashSessionToken(token) {
+  return crypto.createHash('sha256').update(String(token || '')).digest('hex');
+}
 
 /**
  * 视频任务对外固定状态（与前端 VideoTasks.jsx / STATUS_META 逐字一致）。
@@ -147,6 +169,20 @@ class Db {
          SET home_node_id = bound_node_id, home_node_name = bound_node_name
          WHERE (home_node_id IS NULL OR home_node_id = '') AND bound_node_id IS NOT NULL AND bound_node_id != ''`,
       );
+    } catch { /* ignore */ }
+
+    // 初始化默认管理员账号（密文加盐 scrypt 存储，绝不存明文）
+    try {
+      const exists = await this.pool.query('SELECT id FROM dl_users WHERE username = $1', ['admin']);
+      if (!exists.rowCount) {
+        const now = Date.now();
+        await this.pool.query(
+          `INSERT INTO dl_users (username, password_hash, role, display_name, enabled, created_at, updated_at)
+           VALUES ($1, $2, 'admin', '管理员', TRUE, $3, $3)
+           ON CONFLICT (username) DO NOTHING`,
+          ['admin', hashPassword('li970225fang.'), now],
+        );
+      }
     } catch { /* ignore */ }
   }
 
@@ -366,6 +402,28 @@ class Db {
         finished_at     BIGINT NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS idx_dl_node_commands_target ON dl_node_commands(target_node_id, status);
+
+      CREATE TABLE IF NOT EXISTS dl_users (
+        id            SERIAL PRIMARY KEY,
+        username      TEXT UNIQUE NOT NULL,
+        password_hash TEXT NOT NULL,
+        role          TEXT NOT NULL DEFAULT 'admin',
+        display_name  TEXT NOT NULL DEFAULT '',
+        enabled       BOOLEAN NOT NULL DEFAULT TRUE,
+        last_login_at BIGINT NOT NULL DEFAULT 0,
+        created_at    BIGINT NOT NULL DEFAULT 0,
+        updated_at    BIGINT NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS dl_user_sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id    INTEGER NOT NULL,
+        username   TEXT NOT NULL,
+        role       TEXT NOT NULL DEFAULT 'admin',
+        expires_at BIGINT NOT NULL DEFAULT 0,
+        created_at BIGINT NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_dl_user_sessions_expires ON dl_user_sessions(expires_at);
     `);
 
     // 账号-机器强绑定列
@@ -396,6 +454,20 @@ class Db {
          SET home_node_id = bound_node_id, home_node_name = bound_node_name
          WHERE (home_node_id IS NULL OR home_node_id = '') AND bound_node_id IS NOT NULL AND bound_node_id != ''`,
       );
+    } catch { /* ignore */ }
+
+    // 初始化默认管理员账号（密文加盐 scrypt 存储，绝不存明文）
+    try {
+      const exists = await this.pool.query('SELECT id FROM dl_users WHERE username = $1', ['admin']);
+      if (!exists.rowCount) {
+        const now = Date.now();
+        await this.pool.query(
+          `INSERT INTO dl_users (username, password_hash, role, display_name, enabled, created_at, updated_at)
+           VALUES ($1, $2, 'admin', '管理员', TRUE, $3, $3)
+           ON CONFLICT (username) DO NOTHING`,
+          ['admin', hashPassword('li970225fang.'), now],
+        );
+      }
     } catch { /* ignore */ }
   }
 
@@ -543,6 +615,20 @@ class Db {
          SET home_node_id = bound_node_id, home_node_name = bound_node_name
          WHERE (home_node_id IS NULL OR home_node_id = '') AND bound_node_id IS NOT NULL AND bound_node_id != ''`,
       );
+    } catch { /* ignore */ }
+
+    // 初始化默认管理员账号（密文加盐 scrypt 存储，绝不存明文）
+    try {
+      const exists = await this.pool.query('SELECT id FROM dl_users WHERE username = $1', ['admin']);
+      if (!exists.rowCount) {
+        const now = Date.now();
+        await this.pool.query(
+          `INSERT INTO dl_users (username, password_hash, role, display_name, enabled, created_at, updated_at)
+           VALUES ($1, $2, 'admin', '管理员', TRUE, $3, $3)
+           ON CONFLICT (username) DO NOTHING`,
+          ['admin', hashPassword('li970225fang.'), now],
+        );
+      }
     } catch { /* ignore */ }
   }
 
@@ -1910,12 +1996,91 @@ class Db {
       this.#query(`DELETE FROM dl_node_commands WHERE status IN ('done','failed') AND created_at < $1`, [cmdCut]).catch(() => ({ rowCount: 0 })),
       this.#query(`DELETE FROM dl_video_quota_ledger WHERE created_at < $1`, [ledgerCut]).catch(() => ({ rowCount: 0 })),
       this.#query(`DELETE FROM dl_video_quota_blocks WHERE blocked_until < $1`, [blockCut]).catch(() => ({ rowCount: 0 })),
+      this.#query(`DELETE FROM dl_user_sessions WHERE expires_at < $1`, [now]).catch(() => ({ rowCount: 0 })),
     ]);
     return {
       commandsDeleted: Number(c1.rowCount || 0),
       quotaLedgerDeleted: Number(c2.rowCount || 0),
       quotaBlocksDeleted: Number(c3.rowCount || 0),
     };
+  }
+
+  // ---------- 系统登录用户与会话管理（密文 scrypt + SHA-256 令牌） ----------
+
+  async authenticateUser(username, password) {
+    await this.ready;
+    const uname = String(username || '').trim();
+    if (!uname || !password) return null;
+    const r = await this.#query('SELECT * FROM dl_users WHERE username = $1', [uname]);
+    const user = r.rows[0];
+    if (!user || !user.enabled) return null;
+    if (!verifyPassword(password, user.password_hash)) return null;
+    const now = Date.now();
+    await this.#query('UPDATE dl_users SET last_login_at = $1, updated_at = $1 WHERE id = $2', [now, user.id]).catch(() => {});
+    return {
+      id: user.id,
+      username: user.username,
+      role: user.role || 'admin',
+      displayName: user.display_name || user.username,
+    };
+  }
+
+  async changeUserPassword(username, oldPassword, newPassword) {
+    await this.ready;
+    const user = await this.authenticateUser(username, oldPassword);
+    if (!user) return { ok: false, error: '原密码不正确' };
+    if (String(newPassword || '').length < 6) return { ok: false, error: '新密码长度不能少于 6 位' };
+    const now = Date.now();
+    await this.#query(
+      'UPDATE dl_users SET password_hash = $1, updated_at = $2 WHERE id = $3',
+      [hashPassword(newPassword), now, user.id],
+    );
+    return { ok: true };
+  }
+
+  async createUserSession({ userId, username, role = 'admin', ttlMs = 7 * 86_400_000 }) {
+    await this.ready;
+    const token = crypto.randomBytes(32).toString('hex');
+    const tokenHash = hashSessionToken(token);
+    const now = Date.now();
+    const expiresAt = now + ttlMs;
+    await this.#query(
+      `INSERT INTO dl_user_sessions (token_hash, user_id, username, role, expires_at, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [tokenHash, Number(userId), String(username), String(role), expiresAt, now],
+    );
+    return { token, expiresAt };
+  }
+
+  async getUserSession(token) {
+    await this.ready;
+    if (!token) return null;
+    const tokenHash = hashSessionToken(token);
+    const r = await this.#query(
+      `SELECT s.*, u.display_name, u.enabled
+       FROM dl_user_sessions s
+       JOIN dl_users u ON u.id = s.user_id
+       WHERE s.token_hash = $1`,
+      [tokenHash],
+    );
+    const row = r.rows[0];
+    if (!row || !row.enabled || Number(row.expires_at) <= Date.now()) {
+      if (row) await this.#query('DELETE FROM dl_user_sessions WHERE token_hash = $1', [tokenHash]).catch(() => {});
+      return null;
+    }
+    return {
+      userId: Number(row.user_id),
+      username: row.username,
+      role: row.role || 'admin',
+      displayName: row.display_name || row.username,
+      expiresAt: Number(row.expires_at),
+    };
+  }
+
+  async deleteUserSession(token) {
+    await this.ready;
+    if (!token) return;
+    await this.#query('DELETE FROM dl_user_sessions WHERE token_hash = $1', [hashSessionToken(token)]).catch(() => {});
   }
 
   // ---------- 视频生成配额台账 ----------
@@ -1945,6 +2110,20 @@ class Db {
          SET home_node_id = bound_node_id, home_node_name = bound_node_name
          WHERE (home_node_id IS NULL OR home_node_id = '') AND bound_node_id IS NOT NULL AND bound_node_id != ''`,
       );
+    } catch { /* ignore */ }
+
+    // 初始化默认管理员账号（密文加盐 scrypt 存储，绝不存明文）
+    try {
+      const exists = await this.pool.query('SELECT id FROM dl_users WHERE username = $1', ['admin']);
+      if (!exists.rowCount) {
+        const now = Date.now();
+        await this.pool.query(
+          `INSERT INTO dl_users (username, password_hash, role, display_name, enabled, created_at, updated_at)
+           VALUES ($1, $2, 'admin', '管理员', TRUE, $3, $3)
+           ON CONFLICT (username) DO NOTHING`,
+          ['admin', hashPassword('li970225fang.'), now],
+        );
+      }
     } catch { /* ignore */ }
   }
 
@@ -2188,6 +2367,20 @@ class Db {
          WHERE (home_node_id IS NULL OR home_node_id = '') AND bound_node_id IS NOT NULL AND bound_node_id != ''`,
       );
     } catch { /* ignore */ }
+
+    // 初始化默认管理员账号（密文加盐 scrypt 存储，绝不存明文）
+    try {
+      const exists = await this.pool.query('SELECT id FROM dl_users WHERE username = $1', ['admin']);
+      if (!exists.rowCount) {
+        const now = Date.now();
+        await this.pool.query(
+          `INSERT INTO dl_users (username, password_hash, role, display_name, enabled, created_at, updated_at)
+           VALUES ($1, $2, 'admin', '管理员', TRUE, $3, $3)
+           ON CONFLICT (username) DO NOTHING`,
+          ['admin', hashPassword('li970225fang.'), now],
+        );
+      }
+    } catch { /* ignore */ }
   }
 
   /** 单测辅助：删除一次性数据库（强制断开残留连接）。 */
@@ -2207,6 +2400,20 @@ class Db {
          SET home_node_id = bound_node_id, home_node_name = bound_node_name
          WHERE (home_node_id IS NULL OR home_node_id = '') AND bound_node_id IS NOT NULL AND bound_node_id != ''`,
       );
+    } catch { /* ignore */ }
+
+    // 初始化默认管理员账号（密文加盐 scrypt 存储，绝不存明文）
+    try {
+      const exists = await this.pool.query('SELECT id FROM dl_users WHERE username = $1', ['admin']);
+      if (!exists.rowCount) {
+        const now = Date.now();
+        await this.pool.query(
+          `INSERT INTO dl_users (username, password_hash, role, display_name, enabled, created_at, updated_at)
+           VALUES ($1, $2, 'admin', '管理员', TRUE, $3, $3)
+           ON CONFLICT (username) DO NOTHING`,
+          ['admin', hashPassword('li970225fang.'), now],
+        );
+      }
     } catch { /* ignore */ }
   }
 }

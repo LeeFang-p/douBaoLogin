@@ -312,6 +312,148 @@ function startDefaultKeeperIfEligible() {
   return true;
 }
 
+// ---------------- 系统用户登录鉴权（scrypt 密文 + HttpOnly Cookie 会话） ----------------
+const AUTH_COOKIE_NAME = 'qora_sid';
+const INTERNAL_TOKEN_FILE = path.join(RUNTIME_DIR, 'internal-token.txt');
+let INTERNAL_API_TOKEN = '';
+try {
+  INTERNAL_API_TOKEN = fs.readFileSync(INTERNAL_TOKEN_FILE, 'utf8').trim();
+} catch { /* 首次生成 */ }
+if (!INTERNAL_API_TOKEN) {
+  INTERNAL_API_TOKEN = crypto.randomBytes(24).toString('hex');
+  try {
+    fs.mkdirSync(RUNTIME_DIR, { recursive: true });
+    fs.writeFileSync(INTERNAL_TOKEN_FILE, INTERNAL_API_TOKEN, 'utf8');
+  } catch { /* ignore */ }
+}
+
+const _authSessionCache = new Map(); // token -> { session, cachedAt }
+
+function parseCookiesHeader(raw) {
+  const out = {};
+  if (!raw) return out;
+  for (const part of String(raw).split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = decodeURIComponent(v);
+  }
+  return out;
+}
+
+function extractAuthToken(req) {
+  const cookies = parseCookiesHeader(req.headers.cookie);
+  if (cookies[AUTH_COOKIE_NAME]) return cookies[AUTH_COOKIE_NAME];
+  const auth = String(req.headers.authorization || '');
+  if (auth.startsWith('Bearer ')) return auth.slice(7).trim();
+  return '';
+}
+
+async function resolveAuthSession(req) {
+  const token = extractAuthToken(req);
+  if (!token) return null;
+  const now = Date.now();
+  const cached = _authSessionCache.get(token);
+  if (cached && now - cached.cachedAt < 60_000 && cached.session.expiresAt > now) {
+    return { token, ...cached.session };
+  }
+  const sess = await db.getUserSession(token);
+  if (!sess) {
+    _authSessionCache.delete(token);
+    return null;
+  }
+  _authSessionCache.set(token, { session: sess, cachedAt: now });
+  return { token, ...sess };
+}
+
+const PUBLIC_API_PATHS = new Set(['/auth/login', '/auth/logout', '/auth/me', '/system/health']);
+
+app.use('/api', async (req, res, next) => {
+  if (PUBLIC_API_PATHS.has(req.path)) return next();
+  const internalHdr = String(req.headers['x-internal-token'] || '').trim();
+  if (INTERNAL_API_TOKEN && internalHdr && internalHdr === INTERNAL_API_TOKEN) {
+    req.authUser = { username: 'internal-cli', role: 'system', displayName: '内部脚本' };
+    return next();
+  }
+  try {
+    const sess = await resolveAuthSession(req);
+    if (!sess) {
+      return res.status(401).json({ ok: false, code: 'UNAUTHORIZED', error: '请先登录系统' });
+    }
+    req.authUser = sess;
+    return next();
+  } catch (err) {
+    return next(err);
+  }
+});
+
+app.post('/api/auth/login', asyncRoute(async (req, res) => {
+  const { username, password } = req.body || {};
+  if (!username || !password) {
+    return res.status(400).json({ ok: false, error: '请输入账号和密码' });
+  }
+  const user = await db.authenticateUser(username, password);
+  if (!user) {
+    return res.status(401).json({ ok: false, code: 'INVALID_CREDENTIALS', error: '账号或密码错误' });
+  }
+  const ttlMs = 7 * 86_400_000;
+  const { token, expiresAt } = await db.createUserSession({
+    userId: user.id,
+    username: user.username,
+    role: user.role,
+    ttlMs,
+  });
+  _authSessionCache.set(token, {
+    session: { userId: user.id, username: user.username, role: user.role, displayName: user.displayName, expiresAt },
+    cachedAt: Date.now(),
+  });
+  res.cookie(AUTH_COOKIE_NAME, token, {
+    httpOnly: true,
+    sameSite: 'lax',
+    path: '/',
+    maxAge: ttlMs,
+  });
+  res.json({ ok: true, user });
+}));
+
+app.post('/api/auth/logout', asyncRoute(async (req, res) => {
+  const token = extractAuthToken(req);
+  if (token) {
+    _authSessionCache.delete(token);
+    await db.deleteUserSession(token);
+  }
+  res.clearCookie(AUTH_COOKIE_NAME, { path: '/' });
+  res.json({ ok: true });
+}));
+
+app.get('/api/auth/me', asyncRoute(async (req, res) => {
+  const sess = await resolveAuthSession(req);
+  if (!sess) {
+    return res.json({ ok: true, authenticated: false, user: null });
+  }
+  res.json({
+    ok: true,
+    authenticated: true,
+    user: {
+      username: sess.username,
+      role: sess.role,
+      displayName: sess.displayName,
+    },
+  });
+}));
+
+app.post('/api/auth/change-password', asyncRoute(async (req, res) => {
+  const { oldPassword, newPassword } = req.body || {};
+  const username = req.authUser?.username;
+  if (!username || username === 'internal-cli') {
+    return res.status(401).json({ ok: false, error: '请先登录' });
+  }
+  const r = await db.changeUserPassword(username, oldPassword, newPassword);
+  if (!r.ok) return res.status(400).json({ ok: false, error: r.error });
+  res.json({ ok: true });
+}));
+
 app.get('/api/keepalive/status', (_req, res) => {
   const accounts = accountStore.list();
   res.json({

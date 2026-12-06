@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import VideoTasksView from './VideoTasks.jsx';
 import ClusterSettings from './ClusterSettings.jsx';
+import LoginPage from './LoginPage.jsx';
 import DashboardPage from './pages/DashboardPage.jsx';
 import AccountsPage from './pages/AccountsPage.jsx';
 import SubscriptionsPage from './pages/SubscriptionsPage.jsx';
@@ -91,6 +92,9 @@ async function callApi(path, payload, method = 'POST') {
     const err = new Error(`服务返回异常（HTTP ${res.status}）`);
     err.code = 'BAD_RESPONSE';
     throw err;
+  }
+  if (res.status === 401) {
+    window.dispatchEvent(new CustomEvent('qora-auth-expired'));
   }
   if (!data.ok) {
     const err = new Error(data.error || '请求失败');
@@ -294,8 +298,11 @@ function TaskCard({ task, selected, onSelect, onDelete }) {
   );
 }
 
-export default function App() {
+function MainWorkspace({ authUser, onLogout }) {
   const { message } = AntApp.useApp();
+  const [pwdOpen, setPwdOpen] = useState(false);
+  const [pwdBusy, setPwdBusy] = useState(false);
+  const [pwdForm] = Form.useForm();
   const [form] = Form.useForm();
   const [busy, setBusy] = useState('');
   const [logs, setLogs] = useState([]);
@@ -1984,6 +1991,19 @@ export default function App() {
             <button type="button" className={`top-nav-link${view === 'settings' ? ' active' : ''}`} onClick={() => setView('settings')}>
               <SettingOutlined /><span>系统设置</span>
             </button>
+            <Dropdown
+              menu={{
+                items: [
+                  { key: 'pwd', label: '修改登录密码', onClick: () => setPwdOpen(true) },
+                  { type: 'divider' },
+                  { key: 'logout', danger: true, label: '退出登录', onClick: onLogout },
+                ],
+              }}
+            >
+              <Button size="small" icon={<UserOutlined />} style={{ marginLeft: 8 }}>
+                {authUser?.displayName || authUser?.username || 'admin'} <DownOutlined />
+              </Button>
+            </Dropdown>
           </nav>
         </header>
         <main className={`shell${view === 'video-tasks' ? ' shell-wide' : ''}`}>
@@ -3759,6 +3779,101 @@ export default function App() {
           取消
         </Button>
       </Modal>
+
+      <Modal
+        title="修改登录密码"
+        open={pwdOpen}
+        onCancel={() => { setPwdOpen(false); pwdForm.resetFields(); }}
+        onOk={async () => {
+          try {
+            const vals = await pwdForm.validateFields();
+            if (vals.newPassword !== vals.confirmPassword) {
+              message.error('两次输入的新密码不一致');
+              return;
+            }
+            setPwdBusy(true);
+            await callApi('/api/auth/change-password', {
+              oldPassword: vals.oldPassword,
+              newPassword: vals.newPassword,
+            });
+            message.success('密码修改成功');
+            setPwdOpen(false);
+            pwdForm.resetFields();
+          } catch (e) {
+            if (e && e.message) message.error(e.message);
+          } finally {
+            setPwdBusy(false);
+          }
+        }}
+        confirmLoading={pwdBusy}
+        okText="确认修改"
+        cancelText="取消"
+        destroyOnClose
+      >
+        <Form form={pwdForm} layout="vertical">
+          <Form.Item name="oldPassword" label="原密码" rules={[{ required: true, message: '请输入原密码' }]}>
+            <Input.Password placeholder="请输入原密码" />
+          </Form.Item>
+          <Form.Item name="newPassword" label="新密码" rules={[{ required: true, message: '请输入新密码' }, { min: 6, message: '至少 6 位' }]}>
+            <Input.Password placeholder="至少 6 位" />
+          </Form.Item>
+          <Form.Item name="confirmPassword" label="确认新密码" rules={[{ required: true, message: '请再次输入新密码' }]}>
+            <Input.Password placeholder="请再次输入新密码" />
+          </Form.Item>
+        </Form>
+      </Modal>
     </Layout>
   );
+}
+
+export default function App() {
+  const { message } = AntApp.useApp();
+  const [authState, setAuthState] = useState({ checking: true, user: null });
+
+  useEffect(() => {
+    let alive = true;
+    fetch('/api/auth/me')
+      .then((r) => r.json())
+      .then((d) => {
+        if (!alive) return;
+        setAuthState({ checking: false, user: d?.authenticated ? d.user : null });
+      })
+      .catch(() => {
+        if (alive) setAuthState({ checking: false, user: null });
+      });
+
+    const onExpired = () => {
+      setAuthState((prev) => {
+        if (prev.user) message.warning('登录会话已失效，请重新登录');
+        return { checking: false, user: null };
+      });
+    };
+    window.addEventListener('qora-auth-expired', onExpired);
+    return () => {
+      alive = false;
+      window.removeEventListener('qora-auth-expired', onExpired);
+    };
+  }, [message]);
+
+  const handleLogout = async () => {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST' });
+    } catch { /* ignore */ }
+    setAuthState({ checking: false, user: null });
+    message.info('已退出登录');
+  };
+
+  if (authState.checking) {
+    return (
+      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#64748b' }}>
+        正在校验登录态…
+      </div>
+    );
+  }
+
+  if (!authState.user) {
+    return <LoginPage onSuccess={(user) => setAuthState({ checking: false, user })} />;
+  }
+
+  return <MainWorkspace authUser={authState.user} onLogout={handleLogout} />;
 }

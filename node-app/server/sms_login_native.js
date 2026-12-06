@@ -296,9 +296,16 @@ async function saveAndRegister(client, result) {
         ? { userId: result.user.user_id_str || result.user.user_id, name: result.user.name, mobile: phone }
         : null;
     if (regUser && cookiesFinal) {
+      let internalToken = '';
+      try {
+        internalToken = await fs.readFile(path.join(__dirname, '..', 'runtime', 'internal-token.txt'), 'utf8');
+        internalToken = internalToken.trim();
+      } catch { /* ignore */ }
+      const headers = { 'Content-Type': 'application/json' };
+      if (internalToken) headers['x-internal-token'] = internalToken;
       const resp = await fetch('http://127.0.0.1:3001/api/accounts/register-sms', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ phone: phoneDigits, user: regUser, cookies: cookiesFinal, cookieFile: path.basename(finalCookieFile) }),
       });
       const rd = await resp.json().catch(() => ({}));

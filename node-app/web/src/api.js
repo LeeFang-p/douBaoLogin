@@ -10,6 +10,9 @@ export async function apiRequest(url, { method = 'GET', body } = {}) {
   } catch {
     throw new Error(`HTTP ${res.status}`);
   }
+  if (res.status === 401) {
+    window.dispatchEvent(new CustomEvent('qora-auth-expired'));
+  }
   if (!res.ok || data.ok === false) {
     throw new Error(data.error || `请求失败 (${res.status})`);
   }

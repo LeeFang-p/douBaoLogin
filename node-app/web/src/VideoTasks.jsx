@@ -69,6 +69,9 @@ async function api(path, { method = 'GET', body } = {}) {
   } catch {
     throw new Error(`服务返回异常（HTTP ${res.status}）`);
   }
+  if (res.status === 401) {
+    window.dispatchEvent(new CustomEvent('qora-auth-expired'));
+  }
   if (!data.ok) throw new Error(data.error || '请求失败');
   return data;
 }
