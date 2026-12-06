@@ -2751,9 +2751,9 @@ function MainWorkspace({ authUser, onLogout }) {
                           />
                         </span>
                       </Tooltip>
-                      <Tooltip title="触发 7/2046/2156 等风控或频控时，自动开启代理注册，每 4 个号轮换 1 个代理 IP">
+                      <Tooltip title="触发 7/2046/2156 等风控或频控时，自动开启代理注册，每 4 个号或达有效时限(90s)即自动换 IP">
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                          <span style={{ fontSize: 13 }}>风控切代理(4号/IP)</span>
+                          <span style={{ fontSize: 13 }}>风控切代理(4号/限时)</span>
                           <Switch
                             size="small"
                             checked={flowSettings.registerProxyOnRisk}
@@ -2761,9 +2761,9 @@ function MainWorkspace({ authUser, onLogout }) {
                           />
                         </span>
                       </Tooltip>
-                      <Tooltip title="始终通过代理池注册，每 4 个号自动轮换 1 个代理 IP（无需等触发风控才切代理）">
+                      <Tooltip title="始终通过代理池注册，每满 4 个号或代理接近时限(90s)均会自动轮换新 IP">
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                          <span style={{ fontSize: 13 }}>全程代理注册(4号/IP)</span>
+                          <span style={{ fontSize: 13 }}>全程代理注册(4号/限时)</span>
                           <Switch
                             size="small"
                             checked={flowSettings.registerUseProxy}
@@ -2773,7 +2773,7 @@ function MainWorkspace({ authUser, onLogout }) {
                       </Tooltip>
                       {batchStatus?.regProxy?.active && batchStatus?.regProxy?.hasProxy ? (
                         <Tag color="cyan" style={{ margin: 0 }}>
-                          代理注册中 {batchStatus.regProxy.proxyMasked} · {batchStatus.regProxy.usedCount}/{batchStatus.regProxy.maxPerProxy || 4}号
+                          代理注册中 {batchStatus.regProxy.proxyMasked} · {batchStatus.regProxy.usedCount}/{batchStatus.regProxy.maxPerProxy || 4}号 · {batchStatus.regProxy.ageSec || 0}/{batchStatus.regProxy.maxAgeSec || 90}s
                         </Tag>
                       ) : null}
                     </div>

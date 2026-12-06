@@ -36,7 +36,8 @@ const ROUND_MAX_RETRY = Number(process.env.BATCH_ROUND_RETRY || 3); // 单轮最
 const REGISTER_STALL_LIMIT = 2; // 连续 N 轮注册无新增 → 提前中止
 const TASK_MAX_RETRIES = 3;     // 任务级失败自动重试次数（0 = 不重试）
 const TASK_RETRY_DELAY_MS = Number(process.env.BATCH_TASK_RETRY_DELAY_MS || 10 * 60_000); // 重试冷却：10 分钟（风控类错误叠加 90s 退避）
-const REG_ACCOUNTS_PER_PROXY = Math.max(1, Number(process.env.BATCH_REG_PER_PROXY || 4)); // 代理注册：默认每 4 个号共用 1 个代理 IP
+const REG_ACCOUNTS_PER_PROXY = Math.max(1, Number(process.env.BATCH_REG_PER_PROXY || 4)); // 代理注册：每组最多共用 4 个号
+const REG_PROXY_MAX_AGE_MS = Math.max(30_000, Number(process.env.BATCH_REG_PROXY_MAX_AGE_MS || 90_000)); // 单代理最长持有时限：90s（即使未满 4 号，到期也主动换新 IP）
 
 const NON_FRESH_GRACE_MS = 15 * 60 * 1000; // 注册时间早于本次发码超过 15 分钟即判定为历史老号（非首次新号）
 
@@ -91,6 +92,8 @@ class BatchRunner extends EventEmitter {
       proxy: '',
       usedCount: 0,
       maxPerProxy: REG_ACCOUNTS_PER_PROXY,
+      acquiredAt: 0,
+      expiresAt: 0,
       switchCount: 0,
       riskTriggered: false,
       lastError: '',
@@ -360,6 +363,8 @@ class BatchRunner extends EventEmitter {
         riskTriggered: Boolean(this.regProxy.riskTriggered),
         usedCount: this.regProxy.usedCount || 0,
         maxPerProxy: REG_ACCOUNTS_PER_PROXY,
+        ageSec: this.regProxy.proxy && this.regProxy.acquiredAt ? Math.round((Date.now() - this.regProxy.acquiredAt) / 1000) : 0,
+        maxAgeSec: Math.round(REG_PROXY_MAX_AGE_MS / 1000),
         switchCount: this.regProxy.switchCount || 0,
         hasProxy: Boolean(this.regProxy.proxy),
         proxyMasked: this.regProxy.proxy ? maskProxyUrl(this.regProxy.proxy) : '',
@@ -532,9 +537,9 @@ class BatchRunner extends EventEmitter {
   }
 
   /**
-   * 为原生豆包注册分配代理（严格 4 个号共用 1 个代理 IP）：
-   *   - 未满 4 个号且非强制轮换时，复用当前代理并计数 +1；
-   *   - 满 4 个号或触发风控/代理失效强制轮换时，从代理池拉取新 IP 并重置为 1/4。
+   * 为原生豆包注册分配代理（最多 4 个号共用 1 个代理 IP + 有效时间限制，先到先换）：
+   *   - 未满 4 个号、未超持有时间上限（默认 90s 或接近官方 expire_time）、且非强制轮换时复用并计数 +1；
+   *   - 满 4 个号、时间到期、或触发风控/代理失效时，自动从代理池拉取新 IP 并重置计时与计数。
    */
   #acquireRegProxy({ forceRotate = false, staleProxy = '' } = {}) {
     const run = async () => {
@@ -542,37 +547,55 @@ class BatchRunner extends EventEmitter {
         this.regProxy.lastError = '代理池未初始化';
         return '';
       }
+      const now = Date.now();
+      const ageMs = this.regProxy.acquiredAt ? (now - this.regProxy.acquiredAt) : 0;
+      const pastExpire = Boolean(this.regProxy.expiresAt && now >= this.regProxy.expiresAt - 25_000);
+      const timedOut = Boolean(this.regProxy.proxy) && (ageMs >= REG_PROXY_MAX_AGE_MS || pastExpire);
       const sameStale = staleProxy && this.regProxy.proxy === staleProxy;
-      if (!forceRotate && !sameStale && this.regProxy.proxy && this.regProxy.usedCount < REG_ACCOUNTS_PER_PROXY) {
+      const canReuseCurrent = Boolean(this.regProxy.proxy)
+        && !forceRotate
+        && !sameStale
+        && !timedOut
+        && this.regProxy.usedCount < REG_ACCOUNTS_PER_PROXY;
+
+      if (canReuseCurrent) {
         this.regProxy.usedCount += 1;
-        this.regProxy.updatedAt = Date.now();
+        this.regProxy.updatedAt = now;
         this.#emitStatus();
         return this.regProxy.proxy;
       }
-      if (staleProxy && this.regProxy.proxy && this.regProxy.proxy !== staleProxy && this.regProxy.usedCount < REG_ACCOUNTS_PER_PROXY) {
+      if (staleProxy && this.regProxy.proxy && this.regProxy.proxy !== staleProxy && !timedOut && this.regProxy.usedCount < REG_ACCOUNTS_PER_PROXY) {
         this.regProxy.usedCount += 1;
-        this.regProxy.updatedAt = Date.now();
+        this.regProxy.updatedAt = now;
         this.#emitStatus();
         return this.regProxy.proxy;
+      }
+      if (timedOut && !forceRotate && !sameStale) {
+        this.log(`[代理轮换] 代理 ${maskProxyUrl(this.regProxy.proxy)} 已持有 ${Math.round(ageMs / 1000)}s（已用 ${this.regProxy.usedCount}/${REG_ACCOUNTS_PER_PROXY} 号），未满也按时限更换新 IP`);
       }
       if (forceRotate && this.regProxy.proxy) {
         this.proxyPool.reportFailure?.(this.regProxy.proxy);
       }
       const nextProxy = await this.proxyPool.acquire({ ignoreDisabled: true }).catch(() => '');
       if (nextProxy) {
+        const meta = this.proxyPool.getProxyMeta?.(nextProxy);
         if (nextProxy !== this.regProxy.proxy) this.regProxy.switchCount += 1;
         this.regProxy.proxy = nextProxy;
         this.regProxy.usedCount = 1;
+        this.regProxy.acquiredAt = meta?.addedAt || Date.now();
+        this.regProxy.expiresAt = meta?.expiresAt || 0;
         this.regProxy.active = true;
         this.regProxy.lastError = '';
         this.regProxy.updatedAt = Date.now();
-        this.log(`[代理池·4号/IP] 注册分配代理 ${maskProxyUrl(nextProxy)}（第 ${this.regProxy.switchCount} 组 · 1/${REG_ACCOUNTS_PER_PROXY}）`);
+        this.log(`[代理池·4号/限时] 注册分配代理 ${maskProxyUrl(nextProxy)}（第 ${this.regProxy.switchCount} 组 · 1/${REG_ACCOUNTS_PER_PROXY}）`);
         this.#emitStatus();
         return nextProxy;
       }
       const diag = this.proxyPool.getDiagnostics?.() || {};
       this.regProxy.proxy = '';
       this.regProxy.usedCount = 0;
+      this.regProxy.acquiredAt = 0;
+      this.regProxy.expiresAt = 0;
       this.regProxy.lastError = diag.lastAuthError
         || diag.lastError
         || (this.proxyPool.config?.mode === 'api' && !this.proxyPool.config?.apiUrl ? '未配置代理 API 提取链接' : '代理池暂无可用 IP');
@@ -1052,6 +1075,7 @@ class BatchRunner extends EventEmitter {
     for (let attempt = 1; attempt <= ROUND_MAX_RETRY; attempt++) {
       if (this.stopped) throw new LoginError('已手动停止', 'STOPPED');
       const requestProfile = path.join(profilesRoot, `doubao_reg_${phoneDigits}_${Date.now()}`);
+      this.#setTask(task, { status: 'running', stage: 'doubao_send_code', message: useProxy ? '分配并检测代理' : '发送豆包验证码' });
       let proxyUrl = '';
       if (preparedProxy) {
         proxyUrl = preparedProxy;
@@ -1063,7 +1087,8 @@ class BatchRunner extends EventEmitter {
         }
       }
       if (proxyUrl) {
-        this.#setTask(task, {}, `[代理注册] 使用代理 ${maskProxyUrl(proxyUrl)}（同 IP 第 ${this.regProxy.usedCount}/${REG_ACCOUNTS_PER_PROXY} 个号）`);
+        const ageS = this.regProxy.acquiredAt ? Math.round((Date.now() - this.regProxy.acquiredAt) / 1000) : 0;
+        this.#setTask(task, {}, `[代理注册] 使用代理 ${maskProxyUrl(proxyUrl)}（第 ${this.regProxy.usedCount}/${REG_ACCOUNTS_PER_PROXY} 号 · 已用 ${ageS}s/${Math.round(REG_PROXY_MAX_AGE_MS / 1000)}s）`);
       }
       const client = new PassportClient({
         transport: 'browser',
@@ -1309,7 +1334,7 @@ class BatchRunner extends EventEmitter {
         await this.#roundBackoff(task, err, attempt, '豆包接码');
       } finally {
         await closeSharedTransport(requestProfile).catch(() => {});
-        await fsp.rm(requestProfile, { recursive: true, force: true }).catch(() => {});
+        fsp.rm(requestProfile, { recursive: true, force: true }).catch(() => {});
       }
     }
     return false;

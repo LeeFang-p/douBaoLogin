@@ -22,6 +22,7 @@ const DEFAULT_CONFIG = {
   authUser: '',         // 可选：API 代理账密认证用户名（非空时自动拼入 http://user:pass@ip:port）
   authPass: '',         // 可选：API 代理账密认证密码
   refreshSec: 60,       // API 模式：列表刷新间隔（秒），易代理短效 IP 建议 ≥60
+  ipMaxAgeSec: 90,      // 单条短效 IP 最长持有时长（秒，超时即使未满 4 号也主动弃用换新）
   extractCount: 8,      // API 模式：兜底提取条数（批量运行时按 ceil(并发/4) 自适应，见 #desiredExtractCount）
   probeUrl: 'https://myip.ipip.net', // 出口 IP 探测地址
   // 🔴 2026-12-06：雨动 API 提取链接本机直连超时，必须经本机 Clash(7897) 才能访问。
@@ -138,6 +139,7 @@ class ProxyPool {
     next.authUser = String(next.authUser || '').trim();
     next.authPass = String(next.authPass || '').trim();
     next.refreshSec = Math.max(30, Math.min(3600, Number(next.refreshSec) || DEFAULT_CONFIG.refreshSec));
+    next.ipMaxAgeSec = Math.max(30, Math.min(1800, Number(next.ipMaxAgeSec) || DEFAULT_CONFIG.ipMaxAgeSec));
     next.extractCount = Math.max(1, Math.min(20, Math.round(Number(next.extractCount) || DEFAULT_CONFIG.extractCount)));
     this.config = next;
     this.lastError = '';
@@ -188,7 +190,7 @@ class ProxyPool {
       for (let i = 0; i < total; i++) {
         const p = this.proxies[this.cursor % this.proxies.length];
         this.cursor = (this.cursor + 1) % Math.max(1, this.proxies.length);
-        if (p.fails >= MAX_FAILS) continue;
+        if (p.fails >= MAX_FAILS || this.#isExpired(p)) continue;
         // 发放前双验活：先验出口 IP（防白名单 430 / 过期），再验 https://www.doubao.com/ 连通性（防极速池半残 IP 放进 Chrome 导致页面加载超时）
         try {
           await this.#probeExitIp(p.url, this.config.probeUrl);
@@ -215,6 +217,25 @@ class ProxyPool {
       }
     }
     return ''; // 全部被拉黑，直连兜底
+  }
+
+  /** 查询已缓存代理的获取/过期元数据（供批量调度器判断 IP 剩余有效时间） */
+  getProxyMeta(url) {
+    const p = this.proxies.find((x) => x.url === url);
+    if (!p) return null;
+    return {
+      addedAt: p.addedAt || 0,
+      expiresAt: p.expiresAt || 0,
+      maxAgeMs: Math.max(30, Number(this.config.ipMaxAgeSec) || DEFAULT_CONFIG.ipMaxAgeSec) * 1000,
+    };
+  }
+
+  #isExpired(p, minRemainMs = 25_000) {
+    if (!p) return true;
+    const now = Date.now();
+    if (p.expiresAt && p.expiresAt > 0 && now >= p.expiresAt - minRemainMs) return true;
+    const maxAgeMs = Math.max(30, Number(this.config.ipMaxAgeSec) || DEFAULT_CONFIG.ipMaxAgeSec) * 1000;
+    return p.addedAt > 0 && now - p.addedAt >= maxAgeMs;
   }
 
   /** 代理请求失败时上报（API 模式用于拉黑劣质 IP） */
@@ -276,21 +297,24 @@ class ProxyPool {
     if (this.fetching) return this.fetching;
     const target = await this.#desiredExtractCount();
     this.fetching = this.#fetchMany(target)
-      .then(async (list) => {
+      .then(async (items) => {
         // 入池前逐个 TCP 探测，死 IP（未到期就被回收/端口未开）直接丢弃
         const alive = [];
-        for (const url of list) {
-          if (await this.#tcpAlive(url)) alive.push(url);
+        for (const item of items) {
+          const url = typeof item === 'string' ? item : item.url;
+          const expiresAt = typeof item === 'object' ? (item.expiresAt || 0) : 0;
+          if (await this.#tcpAlive(url)) alive.push({ url, expiresAt });
           else this.log(`代理 ${this.#mask(url)} 探测不通，丢弃`);
         }
-        if (!alive.length) throw new Error(`提取 ${list.length} 个 IP 全部探测失败`);
-        this.proxies = alive.map((url) => ({ url, fails: 0, addedAt: Date.now() }));
+        if (!alive.length) throw new Error(`提取 ${items.length} 个 IP 全部探测失败`);
+        const now = Date.now();
+        this.proxies = alive.map((it) => ({ url: it.url, fails: 0, addedAt: now, expiresAt: it.expiresAt }));
         this.cursor = 0;
-        this.fetchedAt = Date.now();
+        this.fetchedAt = now;
         if (this.extractFails) this.log(`代理池恢复：连续失败 ${this.extractFails} 次后重新提取成功`);
         this.extractFails = 0;
         this.directUntil = 0;
-        this.log(`代理池刷新：${alive.length}/${list.length} 个 IP 可用`);
+        this.log(`代理池刷新：${alive.length}/${items.length} 个 IP 可用`);
         return undefined;
       })
       .catch((err) => {
@@ -360,11 +384,13 @@ class ProxyPool {
    * 一次都没成功才抛错。两次调用间隔 300ms，避免触发提取频率限制。
    */
   async #fetchMany(count) {
-    const merged = new Set();
+    const merged = new Map();
     let lastErr = null;
     for (let i = 0; i < count; i++) {
       try {
-        for (const url of await this.#fetchFromApi()) merged.add(url);
+        for (const item of await this.#fetchFromApi()) {
+          if (!merged.has(item.url)) merged.set(item.url, item);
+        }
         if (merged.size >= count) break;
       } catch (err) {
         lastErr = err;
@@ -374,10 +400,24 @@ class ProxyPool {
     if (!merged.size) {
       throw new Error(lastErr ? `全部 ${count} 次提取均失败：${lastErr.message}` : '提取结果为空');
     }
-    return [...merged];
+    return [...merged.values()];
   }
 
-  /** 调用易代理提取链接，兼容纯文本 ip:port / JSON 两种返回 */
+  #parseExpireMs(raw) {
+    if (!raw) return 0;
+    if (typeof raw === 'number' && raw > 0 && raw < 10_000_000) return Date.now() + raw * 1000;
+    const s = String(raw).trim();
+    if (/^\d+$/.test(s)) {
+      const n = Number(s);
+      return n > 1e12 ? n : (n > 1e9 ? n * 1000 : Date.now() + n * 1000);
+    }
+    // 易代理格式 "2026-12-07 04:30:00" 默认东八区时间
+    const iso = s.includes('T') ? s : `${s.replace(' ', 'T')}+08:00`;
+    const ts = Date.parse(iso);
+    return Number.isFinite(ts) ? ts : 0;
+  }
+
+  /** 调用易代理提取链接，兼容纯文本 ip:port / JSON 两种返回（含 expire_time 解析） */
   async #fetchFromApi() {
     const url = this.config.apiUrl;
     if (!url) throw new Error('未配置 API 提取链接');
@@ -406,13 +446,14 @@ class ProxyPool {
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const text = await res.text();
-    const found = [];
-    const push = (ip, port) => {
+    const found = new Map();
+    const push = (ip, port, expiresAt = 0) => {
       if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip) && /^\d{1,5}$/.test(port)) {
         const auth = (this.config.authUser && this.config.authPass)
           ? `${encodeURIComponent(this.config.authUser)}:${encodeURIComponent(this.config.authPass)}@`
           : '';
-        found.push(`http://${auth}${ip}:${port}`);
+        const proxyUrl = `http://${auth}${ip}:${port}`;
+        if (!found.has(proxyUrl)) found.set(proxyUrl, { url: proxyUrl, expiresAt });
       }
     };
     let jsonApiMsg = '';
@@ -422,24 +463,24 @@ class ProxyPool {
       for (const item of arr || []) {
         if (typeof item === 'string') {
           const m = item.match(/(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})/);
-          if (m) push(m[1], m[2]);
+          if (m) push(m[1], m[2], 0);
         } else if (item && typeof item === 'object') {
           const ip = item.ip || item.addr || item.host || '';
           const port = String(item.port || '');
-          push(ip, port);
+          const expiresAt = this.#parseExpireMs(item.expire_time || item.expireTime || item.ttl);
+          push(ip, port, expiresAt);
         }
       }
-      if (!found.length && data && typeof data === 'object' && !Array.isArray(data)) {
+      if (!found.size && data && typeof data === 'object' && !Array.isArray(data)) {
         jsonApiMsg = String(data.info || data.msg || data.message || '').trim();
       }
     } catch {
-      for (const m of text.matchAll(/(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})/g)) push(m[1], m[2]);
+      for (const m of text.matchAll(/(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})/g)) push(m[1], m[2], 0);
     }
-    if (!found.length && jsonApiMsg) {
+    if (!found.size && jsonApiMsg) {
       throw new Error(jsonApiMsg);
     }
-    // 去重
-    return [...new Set(found)];
+    return [...found.values()];
   }
 
   #formatProbeError(err) {
