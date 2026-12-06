@@ -168,7 +168,7 @@ async function apiPoolLogin(cfg) {
 /** 取号（原始响应交由调用方处理重试；网络异常返回 null）。 */
 async function apiPoolGetPhone(cfg, token) {
   try {
-    const url = `${smsBase(cfg.domain)}/api/phone/getPhone?productId=${encodeURIComponent(cfg.productId)}&username=${encodeURIComponent(cfg.username)}&token=${token}`;
+    const url = `${smsBase(cfg.domain)}/api/phone/getPhone?productId=${encodeURIComponent(cfg.productId)}&username=${encodeURIComponent(cfg.username)}&token=${encodeURIComponent(token)}`;
     const r = await (await fetch(url, { signal: AbortSignal.timeout(15000), ...poolFetchOpts() })).json();
     return r;
   } catch (e) {
@@ -202,7 +202,7 @@ async function acquirePoolPhone(cfg, token, timeoutMs = 300_000) {
 /** 单次取码（平台偶发超时/断连 → 返回 null 继续轮询，不炸任务）。 */
 async function apiPoolGetCode(cfg, token, digits) {
   try {
-    const url = `${smsBase(cfg.domain)}/api/phone/getCode?productId=${encodeURIComponent(cfg.productId)}&username=${encodeURIComponent(cfg.username)}&token=${token}&phone=${digits}`;
+    const url = `${smsBase(cfg.domain)}/api/phone/getCode?productId=${encodeURIComponent(cfg.productId)}&username=${encodeURIComponent(cfg.username)}&token=${encodeURIComponent(token)}&phone=${digits}`;
     const r = await (await fetch(url, { signal: AbortSignal.timeout(15000), ...poolFetchOpts() })).json();
     if (r && r.code === 200 && r.result && r.result.code) return String(r.result.code);
     return null;
