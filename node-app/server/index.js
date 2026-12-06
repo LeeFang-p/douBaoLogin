@@ -1813,7 +1813,8 @@ app.post('/api/accounts/:id/inspect', asyncRoute(async (req, res) => {
   const acc = (accountStore.accounts || []).find((a) => a.id === id);
   if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
   const profile = await accountInspector.inspectAccount(acc);
-  res.json({ ok: true, profile, account: accountStore.summary(acc) });
+  const account = accountStore.list().find((a) => a.id === acc.id) || null;
+  res.json({ ok: true, profile, account });
 }));
 
 app.post('/api/accounts/inspect-all', asyncRoute(async (_req, res) => {
