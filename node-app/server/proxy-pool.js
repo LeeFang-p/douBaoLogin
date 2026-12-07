@@ -513,7 +513,7 @@ class ProxyPool {
       const m = text.match(/(\d{1,3}(?:\.\d{1,3}){3})/);
       return m ? m[1] : text.trim().slice(0, 64);
     } finally {
-      await agent.close().catch(() => {});
+      await agent.destroy().catch(() => {});
     }
   }
 
@@ -530,7 +530,7 @@ class ProxyPool {
       await res.body?.cancel?.().catch(() => {});
       if (res.status >= 500) throw new Error(`豆包站点返回 HTTP ${res.status}`);
     } finally {
-      await agent.close().catch(() => {});
+      await agent.destroy().catch(() => {});
     }
   }
 
