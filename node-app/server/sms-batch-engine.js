@@ -30,7 +30,7 @@ const STAGE_LABEL = {
 };
 
 class SmsBatchEngine {
-  constructor({ db, projectRoot, cookieDir, channelRegistry, accountStore, clusterManager, proxyPool = null, logger = () => {} } = {}) {
+  constructor({ db, projectRoot, cookieDir, channelRegistry, accountStore, clusterManager, proxyPool = null, deviceProfileStore = null, logger = () => {} } = {}) {
     this.db = db;
     this.projectRoot = projectRoot;
     this.cookieDir = cookieDir;
@@ -38,6 +38,7 @@ class SmsBatchEngine {
     this.accountStore = accountStore;
     this.clusterManager = clusterManager;
     this.proxyPool = proxyPool;
+    this.deviceProfileStore = deviceProfileStore;
     this.log = logger;
 
     this.running = false;
@@ -335,6 +336,9 @@ class SmsBatchEngine {
       await fsp.rm(profileDir, { recursive: true, force: true }).catch(() => {});
       await fsp.mkdir(profileDir, { recursive: true });
 
+      if (this.deviceProfileStore && phone) {
+        await this.deviceProfileStore.ensurePhoneLocal(phone).catch(() => {});
+      }
       client = new PassportClient({
         transport: 'browser',
         profileDir,
@@ -363,6 +367,9 @@ class SmsBatchEngine {
       await new Promise((r) => setTimeout(r, humanDelayMs));
       if (ac.signal.aborted) throw new Error('任务已停止');
       const result = await client.login(phone, code, { sessionReady: true });
+      if (this.deviceProfileStore && phone) {
+        this.deviceProfileStore.pushPhoneToDb(phone).catch(() => {});
+      }
       if (result.status === 'need_account') {
         throw new Error(`该手机号已绑定多个豆包号（${(result.accounts || []).length} 个），跳过入库`);
       }

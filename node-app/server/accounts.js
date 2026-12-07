@@ -143,12 +143,13 @@ class AccountStore {
    * @param {import('./db').Db} [opts.db] SQLite 存储层（传入后成为唯一事实源）
    * @param {(line:string)=>void} [opts.logger]
    */
-  constructor({ storeFile, cookieDir, profilesRoot, defaultProfileDir, logger = () => {}, db = null } = {}) {
+  constructor({ storeFile, cookieDir, profilesRoot, defaultProfileDir, logger = () => {}, db = null, deviceProfileStore = null } = {}) {
     this.storeFile = storeFile;
     this.cookieDir = cookieDir;
     this.profilesRoot = profilesRoot;
     this.defaultProfileDir = defaultProfileDir;
     this.db = db;
+    this.deviceProfileStore = deviceProfileStore;
     this.log = logger;
     this.accounts = [];
     this.timer = null;
@@ -631,6 +632,9 @@ class AccountStore {
     const { getSharedTransport, closeSharedTransport } = require('./browser-transport');
     const profileDir = this.#profileOf(acc);
     // 尽量沿用登录期按手机号归档的硬件画像，避免直连补采时切换成另一套屏幕/CPU 指纹
+    if (acc.phone && this.deviceProfileStore) {
+      await this.deviceProfileStore.ensurePhoneLocal(acc.phone).catch(() => {});
+    }
     const fpFile = acc.phone ? fingerprintFileFor(deviceFileForPhone(acc.phone)) : '';
     // 浏览器启动受批量任务/代理波动影响较大，整段重试并强制换新实例（重开浏览器才会换代理）
     let lastErr = null;

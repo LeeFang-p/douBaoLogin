@@ -35,6 +35,7 @@ const { LoginRecordStore, normalizePhone, METHOD_LABELS } = require('./login-rec
 const { SmsReceiver } = require('./sms-receiver');
 const { Db } = require('./db');
 const { ProxyPool } = require('./proxy-pool');
+const { DeviceProfileStore } = require('./device-profile-store');
 const { startLocalProxyRelay } = require('./local-proxy-relay');
 const { AccountInspector } = require('./account-inspector');
 const { AccountNurtureService } = require('./account-nurture');
@@ -186,6 +187,17 @@ db.ready
   })
   .catch(() => {});
 
+// Web 端浏览器设备身份 + 硬件指纹共享表（dl_device_profiles，~1.4KB/号，跨机换绑/生视频自动同步）
+const deviceProfileStore = new DeviceProfileStore({
+  db,
+  devicesDir: path.join(PROJECT_ROOT, '.doubao-devices'),
+  sourceNode: process.env.CLUSTER_NODE_NAME || os.hostname(),
+  logger: (line) => console.log(line),
+});
+db.ready
+  .then(() => deviceProfileStore.syncAll())
+  .catch((err) => console.error('[device-profiles] 启动同步失败：', err.message));
+
 // ---------------- 代理池（页面「代理设置」可配置，登录/保活等上游请求共用） ----------------
 
 const proxyPool = new ProxyPool({
@@ -273,6 +285,8 @@ async function makeClient({ proxy, timeout, cookies, phone }) {
   // 显式指定的代理优先；未指定时回落到页面配置的代理池
   const effective = String(proxy || '').trim() || (await proxyPool.acquire());
   const digits = String(phone || '').replace(/\D/g, '');
+  // 跨机登录/重登前优先从 PG 拉取该手机号权威设备身份与硬件画像
+  if (phone) await deviceProfileStore.ensurePhoneLocal(phone).catch(() => {});
   // 每个手机号一个浏览器 profile：device_id、硬件画像、Cookie 都跟着这台「设备」走。
   // 之前全池共用一个 profile（= 共用一个 device_id），一个号出事会连坐整个设备簇。
   const profileDir = digits ? path.join(LOGIN_PROFILE_ROOT, `login-${digits}`) : BROWSER_PROFILE;
@@ -537,6 +551,7 @@ const accountStore = new AccountStore({
   profilesRoot: path.join(PROJECT_ROOT, '.doubao-browser-profiles'),
   defaultProfileDir: BROWSER_PROFILE,
   db,
+  deviceProfileStore,
   logger: (line) => console.log(`[accounts] ${line}`),
 });
 accountStore.init(path.join(COOKIE_DIR, DEFAULT_COOKIE_FILE)).then(() => {
@@ -698,6 +713,7 @@ const videoGenerator = new VideoGenerator({
   clusterScheduler,
   healthTracker,
   nurtureService: accountNurture,
+  deviceProfileStore,
   logger: (line) => console.log(line),
 });
 const autoDrive = (task) => videoGenerator.maybeDrive(videoTasks, task);
@@ -860,6 +876,7 @@ const smsBatchEngine = new SmsBatchEngine({
   accountStore,
   clusterManager,
   proxyPool,
+  deviceProfileStore,
   logger: (line) => console.log(line),
 });
 
@@ -1143,6 +1160,7 @@ async function finishLogin(client, user, extra, logs) {
   const cookies = client.cookies.toJSON();
   logs.push(`[成功] Cookie 已保存：${saved}`);
   // 登录成功即登记进账号列表（幂等：同 userId 更新不重复建）
+  if (phone) deviceProfileStore.pushPhoneToDb(phone).catch(() => {});
   const accountId = await accountStore
     .upsertFromLogin(described, cookies, path.basename(saved), { phone, loginMethod: 'doubao_sms' })
     .catch((err) => {

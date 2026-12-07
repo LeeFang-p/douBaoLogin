@@ -97,6 +97,7 @@ class VideoGenerator {
     clusterScheduler = null,
     healthTracker = null,
     nurtureService = null,
+    deviceProfileStore = null,
     logger = () => {},
   } = {}) {
     this.accounts = accounts; // AccountsStore（用 .accounts 原始数组拿 cookies）
@@ -108,6 +109,7 @@ class VideoGenerator {
     this.clusterScheduler = clusterScheduler;
     this.healthTracker = healthTracker;
     this.nurture = nurtureService;
+    this.deviceProfileStore = deviceProfileStore;
     this.log = logger;
     this.running = new Map(); // taskId → { child, canceled, metaDriving }
     this.waitTimers = new Map(); // taskId → setTimeout（待调度到点自动重试）
@@ -1107,6 +1109,9 @@ class VideoGenerator {
         '--proxy', 'direct',
         '--no-precheck',
       );
+      if (acc.phone && this.deviceProfileStore) {
+        await this.deviceProfileStore.ensurePhoneLocal(acc.phone).catch(() => {});
+      }
       const fpFile = acc.phone ? fingerprintFileFor(deviceFileForPhone(acc.phone)) : '';
       if (fpFile && fs.existsSync(fpFile)) {
         args.push('--fp-file', fpFile);
