@@ -38,6 +38,7 @@ const { ProxyPool } = require('./proxy-pool');
 const { startLocalProxyRelay } = require('./local-proxy-relay');
 const { AccountInspector } = require('./account-inspector');
 const { AccountNurtureService } = require('./account-nurture');
+const { resolvePythonBin } = require('./http-persona');
 const { ClusterManager } = require('./cluster-manager');
 const { ClusterScheduler } = require('./cluster-scheduler');
 const { AccountHealthTracker } = require('./account-health');
@@ -666,6 +667,7 @@ const accountNurture = new AccountNurtureService({
   clusterManager,
   healthTracker,
   cookieDir: COOKIE_DIR,
+  pythonBin: resolvePythonBin(),
   cliPath: path.join(PROJECT_ROOT, 'doubao-web-mcp', 'chat_nurture_cli.py'),
   logger: (line) => console.log(line),
 });
@@ -772,7 +774,7 @@ clusterManager.init()
     }, 10 * 60 * 1000);
     if (typeof wmPickupTimer.unref === 'function') wmPickupTimer.unref();
 
-    // 低频串行补采缺失真实 s_v_web_id 的本机绑定号（每 15 分钟至多 1 个号，纯本机 IP 错峰运行）
+    // 低频串行补采缺失真实 s_v_web_id 的本机绑定号（每 5 分钟至多 1 个号，纯本机 IP 错峰运行；养号队列在未采到前会自动延后等待）
     let svidBackfillBusy = false;
     const svidBackfillTimer = setInterval(async () => {
       if (svidBackfillBusy || !clusterManager.isEnabled()) return;
@@ -788,7 +790,7 @@ clusterManager.init()
       } finally {
         svidBackfillBusy = false;
       }
-    }, 15 * 60 * 1000);
+    }, 5 * 60 * 1000);
     if (typeof svidBackfillTimer.unref === 'function') svidBackfillTimer.unref();
     await accountNurture.init().catch(() => {});
     accountNurture.start();
@@ -1142,7 +1144,7 @@ async function finishLogin(client, user, extra, logs) {
   logs.push(`[成功] Cookie 已保存：${saved}`);
   // 登录成功即登记进账号列表（幂等：同 userId 更新不重复建）
   const accountId = await accountStore
-    .upsertFromLogin(described, cookies, path.basename(saved), { loginMethod: 'doubao_sms' })
+    .upsertFromLogin(described, cookies, path.basename(saved), { phone, loginMethod: 'doubao_sms' })
     .catch((err) => {
       logs.push(`[信息] 账号登记失败：${err.message}`);
       return '';

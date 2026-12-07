@@ -14,6 +14,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
+const { resolvePythonBin } = require('./http-persona');
 
 const CONFIG_KEY = 'nurture_config';
 const STATE_KEY = 'nurture_state';
@@ -92,7 +93,7 @@ class AccountNurtureService {
     clusterManager = null,
     healthTracker = null,
     cookieDir,
-    pythonBin = process.env.DOUBAO_PYTHON || 'python',
+    pythonBin = resolvePythonBin(),
     cliPath,
     logger = () => {},
   } = {}) {
@@ -291,7 +292,20 @@ class AccountNurtureService {
     const fname = path.basename(acc.cookieFile || `doubao_${acc.id}.json`);
     const full = path.join(this.cookieDir, fname);
     try {
-      await fs.access(full);
+      const raw = await fs.readFile(full, 'utf8');
+      const disk = JSON.parse(raw);
+      if (disk && typeof disk === 'object' && acc.cookies && typeof acc.cookies === 'object') {
+        let dirty = false;
+        // 同步 DB/内存里最新采到的 s_v_web_id / fp / sessionid 到磁盘（避免文件还是注册期无 svid 旧版）
+        for (const k of ['s_v_web_id', 'fp', 'device_id', 'web_id', 'sessionid', 'sessionid_ss', 'sid_guard']) {
+          const val = acc.cookies[k];
+          if (val && String(disk[k] || '') !== String(val)) {
+            disk[k] = val;
+            dirty = true;
+          }
+        }
+        if (dirty) await fs.writeFile(full, `${JSON.stringify(disk, null, 2)}\n`, 'utf8');
+      }
       return full;
     } catch {
       await fs.mkdir(this.cookieDir, { recursive: true });
@@ -300,8 +314,39 @@ class AccountNurtureService {
     }
   }
 
+  /** 将 Python 养号期间吸收回写的 Set-Cookie 同步回内存账号与 PG 数据库，防止被旧内存覆盖。 */
+  async #syncBackCookiesFromFile(acc, full) {
+    if (!acc || !full) return;
+    try {
+      const raw = await fs.readFile(full, 'utf8');
+      const parsed = JSON.parse(raw);
+      const disk = parsed && typeof parsed.cookies === 'object' ? parsed.cookies : parsed;
+      if (!disk || typeof disk !== 'object') return;
+      acc.cookies = acc.cookies && typeof acc.cookies === 'object' ? acc.cookies : {};
+      let changed = false;
+      for (const [k, v] of Object.entries(disk)) {
+        if (!k || v === undefined || v === null || v === '') continue;
+        if (String(acc.cookies[k] || '') !== String(v)) {
+          acc.cookies[k] = v;
+          changed = true;
+        }
+      }
+      if (changed && this.accountStore && typeof this.accountStore.saveOne === 'function') {
+        await this.accountStore.saveOne(acc).catch(() => {});
+      }
+    } catch { /* ignore */ }
+  }
+
+  async #runSerial(label, fn) {
+    if (this.clusterManager && typeof this.clusterManager.runNonGenSerial === 'function') {
+      return this.clusterManager.runNonGenSerial(label, fn);
+    }
+    return fn();
+  }
+
   /** 对单个账号发一条日常闲聊（用于日常养号或风控冷却后自动复检）。 */
   async nurtureAccount(acc, { reason = 'daily', prompt = '' } = {}) {
+    return this.#runSerial('nurture_account', async () => {
     if (!acc || !acc.cookies || !acc.cookies.sessionid) {
       return { id: acc?.id || '', ok: false, risk: false, error: '账号缺少 sessionid' };
     }
@@ -337,6 +382,7 @@ class AccountNurtureService {
         prompt,
         exclude: prevRecent,
       });
+      await this.#syncBackCookiesFromFile(acc, ckPath);
 
       const now = Date.now();
       const today = todayKey(now);
@@ -418,10 +464,12 @@ class AccountNurtureService {
     } finally {
       this.busyAccounts.delete(aid);
     }
+    });
   }
 
   /** 手动或定时批量养号。 */
   async runDailyRound({ force = false, limit = 0 } = {}) {
+    return this.#runSerial('nurture_daily', async () => {
     if (this.dailyRunning || !this.accountStore) return { skipped: true, reason: 'busy', results: [] };
     if (!force && this.clusterManager && !this.clusterManager.isEnabled()) {
       return { skipped: true, reason: 'node_disabled', results: [] };
@@ -503,6 +551,7 @@ class AccountNurtureService {
     } finally {
       this.dailyRunning = false;
     }
+    });
   }
 
   /** 随机风控静默冷却时长：28~35 分钟。 */
@@ -541,6 +590,7 @@ class AccountNurtureService {
     if (this.clusterManager && !this.clusterManager.isEnabled()) return;
     const now = Date.now();
     this.recheckRunning = true;
+    return this.#runSerial('nurture_recheck', async () => {
     try {
       const blocks = await this.videoQuota.doubaoBlocks(now).catch(() => ({}));
       // 1) 同步正在风控冷却（含服务重启后持久化的 riskRecheckPending）的本机账号
@@ -580,16 +630,18 @@ class AccountNurtureService {
     } finally {
       this.recheckRunning = false;
     }
+    });
   }
 
   /** 新号冷启动定时轮询：按随机时间表对冷启动中的本机账号串行发送 2~4 次闲聊（独立通道锁）。 */
   async runWarmupRound() {
+    return this.#runSerial('nurture_warmup', async () => {
     if (this.warmupRunning || !this.accountStore) return;
     if (this.clusterManager && !this.clusterManager.isEnabled()) return;
     const now = Date.now();
     const candidates = [];
     for (const acc of this.accountStore.accounts || []) {
-      if (!acc || acc.invalid || acc.disabled || !acc.cookies?.sessionid) continue;
+      if (!acc || acc.invalid || acc.disabled || !acc.cookies?.sessionid || !acc.cookies?.s_v_web_id) continue;
       if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) continue;
       const info = this.getWarmupInfo(acc, now);
       if (!info.warmingUp) continue;
@@ -613,6 +665,7 @@ class AccountNurtureService {
     } finally {
       this.warmupRunning = false;
     }
+    });
   }
 
   /** 随机生成单机串行队列的下一轮等待时长（默认 5~10 分钟，避免固定间隔被识别）。 */
@@ -647,10 +700,11 @@ class AccountNurtureService {
     }
 
     this.serialRunning = true;
+    return this.#runSerial('nurture_serial', async () => {
     try {
       const blocks = this.videoQuota ? await this.videoQuota.doubaoBlocks(now).catch(() => ({})) : {};
       const ownAccounts = (this.accountStore.accounts || []).filter((a) => (
-        a && !a.invalid && !a.disabled && a.cookies?.sessionid
+        a && !a.invalid && !a.disabled && a.cookies?.sessionid && a.cookies?.s_v_web_id
         && (!this.clusterManager || this.clusterManager.isAccountOwnedBySelf(a))
       ));
       if (!ownAccounts.length) {
@@ -764,6 +818,7 @@ class AccountNurtureService {
     } finally {
       this.serialRunning = false;
     }
+    });
   }
 
   start() {

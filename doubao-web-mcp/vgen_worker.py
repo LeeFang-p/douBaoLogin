@@ -283,6 +283,7 @@ async def main():
     # 🔴 2026-12-05 断点续传：给定已有会话 ID 时，跳过「提交新 prompt」阶段，
     # 直接轮询该会话取成品。用于确认超时后回查——避免重启 CLI 又开新对话。
     ap.add_argument("--resume-conv", default="", help="已有会话 ID：跳过提交，直接轮询该会话成品")
+    ap.add_argument("--skip-watermark-check", action="store_true", help="跳过重复去水印检查（外层 preflightVideo 已检）")
     args = ap.parse_args()
 
     progress = Progress(Path(args.progress))
@@ -295,11 +296,12 @@ async def main():
     #   该代理会掐断 SSE 长流导致 300s 静默超时，直连实测正常）。
     if args.proxy == 'direct':
         import os as _os
-        for _k in ('HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy'):
+        for _k in ('HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy', 'DOUBAO_EXPLICIT_PROXY'):
             _os.environ.pop(_k, None)
         _os.environ['NO_PROXY'] = '*'
     elif args.proxy:
         import os as _os
+        _os.environ["DOUBAO_EXPLICIT_PROXY"] = args.proxy
         _os.environ["HTTPS_PROXY"] = args.proxy
         _os.environ["HTTP_PROXY"] = args.proxy
         _ca = Path.home() / ".mitmproxy" / "mitmproxy-ca-cert.pem"
@@ -337,25 +339,25 @@ async def main():
         #  - 桌面客户端/飞书账号（显式给了 device_id）：fp=verify_+device_id（抓包真值）
         #  - C 端扫码账号（无 device_id）：fp=s_v_web_id（com12 实测可过风控），
         #    且与 ttwid/odin_tt 同签发批次（采集时已整套同步）
+        from browser_persona import resolve_web_fp, absorb_cookie_updates
         if device_id:
             client_kwargs["device_id"] = str(device_id)
-            if not fp:
-                fp = f"verify_{device_id}"
         if web_id:
             client_kwargs["web_id"] = str(web_id)
         if args.fp_svid and cookies.get("s_v_web_id"):
-            # 显式开关优先，用于 C 端老账号
             fp = cookies["s_v_web_id"]
-        elif not fp and cookies.get("s_v_web_id"):
-            # C 端账号默认走 svid 路径（保留已验证行为）
+        elif cookies.get("s_v_web_id"):
             fp = cookies["s_v_web_id"]
+        else:
+            fp = resolve_web_fp({"s_v_web_id": cookies.get("s_v_web_id", ""), "fp": fp}, str(device_id or cookies.get("sessionid") or ""))
         if fp:
             client_kwargs["fp"] = fp
+        before_cookies = dict(cookies)
         async with DoubaoChatClient(**client_kwargs) as c:
-            # 🔴 2026-12-04 用户反馈：曾出带水印视频。根因是账号级开关
-            # 「内容生成与产物设置→AI生成水印管理→生成的图片、视频」未设为无水印，
-            # 且每个账号状态独立。生成前先核验并按需设为无水印（非阻塞）。
-            wm = await c.ensure_no_watermark()
+            if args.skip_watermark_check:
+                wm = {"ok": True, "skipped": True, "reason": "preflight_done"}
+            else:
+                wm = await c.ensure_no_watermark()
             progress.update("submitting", watermarkCheck=wm,
                             note=("水印检查:" + ("已无水印" if wm.get("ok") else "跳过/" + str(wm.get("reason", "?")))))
 
@@ -428,12 +430,16 @@ async def main():
                         timeout=_hard_timeout,
                     )
                 except asyncio.TimeoutError:
+                    if c.cookies != before_cookies:
+                        absorb_cookie_updates(c.cookies, before_cookies, cookie_file=args.cookies)
                     append_failure_record(args.result, args, "server_busy",
                                           f"提交/渲染超时（{_hard_timeout}s 硬超时）", "", "", wm)
                     result.write({"ok": False, "code": "server_busy",
                                   "error": f"提交/渲染超时（{_hard_timeout}s 硬超时）"})
                     progress.update("failed", note="提交/渲染超时，换号重试")
                     return
+            if c.cookies != before_cookies:
+                absorb_cookie_updates(c.cookies, before_cookies, cookie_file=args.cookies)
         conv_id = getattr(res, "conversation_id", "") or ""
         progress.update("rendering", conversationId=conv_id,
                         note=(getattr(res, "agent_reply", "") or "")[:160])

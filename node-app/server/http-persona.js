@@ -9,6 +9,115 @@
  */
 
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+
+const PROJECT_ROOT = path.resolve(__dirname, '../..');
+const CURL_BRIDGE_PY = path.join(PROJECT_ROOT, 'doubao-web-mcp', 'curl_http_bridge.py');
+
+function resolvePythonBin() {
+  if (process.env.DOUBAO_PYTHON) return process.env.DOUBAO_PYTHON;
+  const winPy = path.join(PROJECT_ROOT, 'doubao-web-mcp', '.venv', 'Scripts', 'python.exe');
+  if (fs.existsSync(winPy)) return winPy;
+  const nixPy = path.join(PROJECT_ROOT, 'doubao-web-mcp', '.venv', 'bin', 'python');
+  if (fs.existsSync(nixPy)) return nixPy;
+  return process.platform === 'win32' ? 'python' : 'python3';
+}
+
+function makeResponseShim(payload) {
+  const status = Number(payload?.status || 0);
+  const rawHeaders = payload?.headers && typeof payload.headers === 'object' ? payload.headers : {};
+  const setCookies = Array.isArray(payload?.setCookies) ? payload.setCookies : [];
+  const textBody = String(payload?.text || '');
+  const b64 = String(payload?.bodyBase64 || '');
+  const headers = {
+    get(name) {
+      const k = String(name || '').toLowerCase();
+      if (k === 'set-cookie') return setCookies[0] || null;
+      return k in rawHeaders ? rawHeaders[k] : null;
+    },
+    getSetCookie() {
+      return setCookies.slice();
+    },
+  };
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers,
+    async text() {
+      return textBody;
+    },
+    async json() {
+      return JSON.parse(textBody);
+    },
+    async arrayBuffer() {
+      const buf = b64 ? Buffer.from(b64, 'base64') : Buffer.from(textBody, 'utf8');
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    },
+  };
+}
+
+/**
+ * 走 Python curl_cffi (chrome146 TLS/HTTP2) 发 HTTP 请求，避免 Node undici TLS 指纹暴露。
+ */
+function chromeFetch(url, options = {}) {
+  const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 15_000;
+  const body = options.body !== undefined && options.body !== null ? String(options.body) : null;
+  const reqSpec = {
+    url: String(url),
+    method: String(options.method || 'GET').toUpperCase(),
+    headers: options.headers || {},
+    body,
+    proxy: String(options.proxy || '').trim(),
+    timeoutMs,
+    redirect: options.redirect || 'follow',
+  };
+  return new Promise((resolve, reject) => {
+    const py = resolvePythonBin();
+    const child = spawn(py, [CURL_BRIDGE_PY], {
+      cwd: path.dirname(CURL_BRIDGE_PY),
+      windowsHide: true,
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
+    });
+    let out = '';
+    let errText = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill(); } catch {}
+      reject(new Error(`chromeFetch timeout (${timeoutMs}ms)`));
+    }, timeoutMs + 5000);
+    if (timer.unref) timer.unref();
+
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { errText += d; });
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        const parsed = JSON.parse(out.trim() || '{}');
+        if (!parsed.status && parsed.error) {
+          return reject(new Error(parsed.error));
+        }
+        resolve(makeResponseShim(parsed));
+      } catch (e) {
+        reject(new Error(`chromeFetch bad response: ${errText || out.slice(0, 120) || e.message}`));
+      }
+    });
+    child.stdin.end(JSON.stringify(reqSpec));
+  });
+}
 
 const WEB_CHROME_MAJOR = '146';
 const WEB_UA =
@@ -106,4 +215,6 @@ module.exports = {
   buildDoubaoHeaders,
   absorbSetCookies,
   makeValidVerifyFp,
+  resolvePythonBin,
+  chromeFetch,
 };

@@ -13,6 +13,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { AsyncLocalStorage } = require('node:async_hooks');
 
 const CLUSTER_CONFIG_KEY = 'cluster_config';
 const NODE_CIRCUIT_KEY = 'cluster_node_circuits';
@@ -102,6 +103,9 @@ class ClusterManager {
     this._getLocalBoundCount = null;
     this._outboundLock = Promise.resolve();
     this._lastOutboundAt = 0;
+    this._nonGenLock = Promise.resolve();
+    this._nonGenAls = new AsyncLocalStorage();
+    this._nonGenActiveLabel = '';
     this._lastAccountDigest = null;
     this.ipDriftAlert = null;
     this._onIpChanged = null;
@@ -129,6 +133,32 @@ class ClusterManager {
       if (wait > 0) await new Promise((r) => setTimeout(r, wait));
       this._lastOutboundAt = Date.now();
     } finally {
+      release();
+    }
+  }
+
+  /**
+   * 全局非生成任务严格串行队列（保活 / 巡检 / 养号 / 去水印 / 补采 s_v_web_id / 接码授权共用）：
+   * 除了视频生成任务本身，同一时间本机只允许执行 1 个非生成任务，且支持同调用链可重入（防死锁）。
+   */
+  async runNonGenSerial(taskLabel, fn, minGapMs = 1500) {
+    if (typeof fn !== 'function') return undefined;
+    if (this._nonGenAls.getStore()) {
+      return fn();
+    }
+    const prev = this._nonGenLock;
+    let release;
+    this._nonGenLock = new Promise((r) => { release = r; });
+    await prev.catch(() => {});
+    this._nonGenActiveLabel = String(taskLabel || 'non_gen');
+    try {
+      return await this._nonGenAls.run(true, () => fn());
+    } finally {
+      this._nonGenActiveLabel = '';
+      if (minGapMs > 0) {
+        const jitterMs = minGapMs + Math.floor(Math.random() * 1000);
+        await new Promise((r) => setTimeout(r, jitterMs));
+      }
       release();
     }
   }

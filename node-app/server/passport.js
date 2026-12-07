@@ -17,7 +17,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { loadDevice, deviceParams, deviceFileFor, fingerprintFileFor } = require('./device');
 const { getSharedTransport, shutdownBrowsers } = require('./browser-transport');
-const { WEB_UA, WEB_SEC_CH_UA } = require('./http-persona');
+const { WEB_UA, WEB_SEC_CH_UA, chromeFetch } = require('./http-persona');
 
 let undici = null;
 try {
@@ -188,13 +188,18 @@ function unwrap(payload, action) {
 
 // ---------------- Cookie 容器 ----------------
 
+const INTERNAL_COOKIE_META_KEYS = new Set(['device_id', 'web_id', 'fp', '_device_id', '_web_id']);
+
 class CookieJar {
   constructor(initial) {
     this.map = new Map(initial ? Object.entries(initial) : []);
   }
 
   header() {
-    return Array.from(this.map, ([k, v]) => `${k}=${v}`).join('; ');
+    return Array.from(this.map)
+      .filter(([k, v]) => k && !INTERNAL_COOKIE_META_KEYS.has(k) && v !== undefined && v !== null && String(v) !== '')
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
   }
 
   get(name) {
@@ -274,7 +279,6 @@ class PassportClient {
   }
 
   async rawFetch(url, options = {}) {
-    const impl = this.proxy ? undici.fetch : fetch;
     const isDoubaoWeb = String(url).startsWith('https://www.doubao.com');
     const headers = {
       'User-Agent': USER_AGENT,
@@ -289,12 +293,12 @@ class PassportClient {
     };
     const cookie = this.cookies.header();
     if (cookie) headers.Cookie = cookie;
-    const res = await impl(url, {
+    const res = await chromeFetch(url, {
       ...options,
       headers,
       redirect: 'manual',
-      signal: AbortSignal.timeout(this.timeout),
-      ...(this.dispatcher ? { dispatcher: this.dispatcher } : {}),
+      timeoutMs: this.timeout,
+      proxy: this.proxy || '',
     });
     this.cookies.absorb(res.headers);
     return res;
@@ -533,6 +537,32 @@ class PassportClient {
     // 绝不把 session_key / access_token / 手机号 / Cookie 等敏感原文写进日志。
     this.log(`[诊断] sms_login 响应摘要：${summarizeForLog(result)}`);
     throw new LoginError(`验证码校验失败（error_code=${err}）：${desc}`, 'API_ERROR');
+  }
+
+  /**
+   * 网页端纯 Web 参数探活（保活专用）：对齐 aid=497858 / account_sdk_source=web，
+   * 不再携带旧桌面客户端 aid=582478、device_platform=desktop 与硬编码核显 account_sdk_source_info。
+   */
+  async fetchWebAccountInfo() {
+    const url = `${API_HOST}/passport/account/info/v2/?aid=497858&account_sdk_source=web&language=zh`;
+    const res = await this.rawFetch(url, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json, text/plain, */*',
+        Origin: 'https://www.doubao.com',
+        Referer: 'https://www.doubao.com/',
+        'sec-fetch-site': 'same-site',
+      },
+    });
+    const text = await res.text();
+    let payload;
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      throw new LoginError(`网页保活接口返回非 JSON（HTTP ${res.status}）：${text.slice(0, 120)}`, 'BAD_RESPONSE');
+    }
+    this.log(`[网络] GET /passport/account/info/v2/ (web) → HTTP ${res.status}`);
+    return payload;
   }
 
   /** 读取当前 Cookie 对应的账号信息，用于校验导入的登录态是否有效。 */

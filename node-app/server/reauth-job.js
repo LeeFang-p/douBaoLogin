@@ -37,7 +37,7 @@ class ReauthJob {
     this.log = logger;
     this.running = false;
     this.stopRequested = false;
-    this.concurrency = 4;
+    this.concurrency = 1;
     this.stats = { total: 0, done: 0, ok: 0, failed: 0, startedAt: 0, finishedAt: 0 };
     this.failures = [];
     this.queue = [];
@@ -61,10 +61,10 @@ class ReauthJob {
     if (this.running) return this.status();
     this.running = true;
     this.stopRequested = false;
-    this.concurrency = Math.max(1, Math.min(12, Number(concurrency) || 4));
+    this.concurrency = 1;
     this.stats = { total: 0, done: 0, ok: 0, failed: 0, startedAt: Date.now(), finishedAt: 0 };
     this.failures = [];
-    this.log(`全量重授权启动：并发 ${this.concurrency} 路`);
+    this.log(`全量重授权启动：严格串行（并发 ${this.concurrency} 路）`);
     // 不 await：任务在后台跑，路由立即返回
     this.#run().catch((err) => {
       this.log(`重授权任务异常终止：${err.message}`);

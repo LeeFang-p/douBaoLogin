@@ -433,11 +433,19 @@ class AccountStore {
     }
   }
 
+  async #runSerial(label, fn) {
+    if (this.clusterManager && typeof this.clusterManager.runNonGenSerial === 'function') {
+      return this.clusterManager.runNonGenSerial(label, fn);
+    }
+    return fn();
+  }
+
   /**
    * 对单个账号应用"源头去水印 + 合规承诺"设置（3 个写接口）。
    * 结果状态：done 成功 | failed 失败 | expired 登录过期；写回内存与 DB。
    */
   async setupWatermark(id, { check = false } = {}) {
+    return this.#runSerial('watermark', async () => {
     const acc = this.accounts.find((a) => a.id === String(id));
     if (!acc) throw new LoginError('账号不存在', 'NOT_FOUND');
     this.#assertOwnedBySelf(acc, '去水印设置');
@@ -479,6 +487,7 @@ class AccountStore {
     }
     this.log(`[去水印] 账号 ${acc.name || acc.id} ${result.ok ? '设置完成' : `设置失败(${result.status})：${result.error || ''}`}`);
     return { id: acc.id, ...result };
+    });
   }
 
   /** 登录后自动设置（非阻塞、仅本机绑定号执行、新号带冷启动错峰延迟防同 IP 并发突发）。 */
@@ -612,6 +621,7 @@ class AccountStore {
    * 做法：用账号 profile 开浏览器 → 注入登录态 → 访问豆包首页让 sec-sdk 签发 → 读回。
    */
   async harvestDeviceVerify(id) {
+    return this.#runSerial('harvest_svid', async () => {
     const acc = this.accounts.find((a) => a.id === String(id));
     if (!acc) throw new LoginError('账号不存在', 'NOT_FOUND');
     this.#assertOwnedBySelf(acc, '设备指纹(s_v_web_id)采集');
@@ -620,12 +630,15 @@ class AccountStore {
     }
     const { getSharedTransport, closeSharedTransport } = require('./browser-transport');
     const profileDir = this.#profileOf(acc);
+    // 尽量沿用登录期按手机号归档的硬件画像，避免直连补采时切换成另一套屏幕/CPU 指纹
+    const fpFile = acc.phone ? fingerprintFileFor(deviceFileForPhone(acc.phone)) : '';
     // 浏览器启动受批量任务/代理波动影响较大，整段重试并强制换新实例（重开浏览器才会换代理）
     let lastErr = null;
     for (let attempt = 1; attempt <= 3; attempt += 1) {
       await closeSharedTransport(profileDir).catch(() => {});
       const t = getSharedTransport({
         profileDir,
+        fpFile,
         // 实测：走代理池时 sec-sdk 不签发 s_v_web_id，直连 3 秒即签发 → 采集必须直连
         proxy: process.env.HARVEST_PROXY !== undefined ? process.env.HARVEST_PROXY : '',
         logger: (l) => this.log(l),
@@ -671,6 +684,7 @@ class AccountStore {
       }
     }
     throw lastErr || new Error('s_v_web_id 采集失败');
+    });
   }
 
   /** 批量采集缺失 s_v_web_id 的账号（仅处理本机绑定号，逐个开浏览器串行防挤占）。 */
@@ -695,8 +709,9 @@ class AccountStore {
     };
   }
 
-  /** 批量补设：对所有未完成的账号应用设置，小并发防风控（仅处理本机绑定号，且跳过入池不足 30 秒的新号以保持冷启动错峰）。 */
-  async setupWatermarkAll({ onlyPending = true, concurrency = 3, minAgeMs = 0 } = {}) {
+  /** 批量补设：对所有未完成的账号应用设置，严格串行防风控（仅处理本机绑定号，且跳过入池不足 30 秒的新号以保持冷启动错峰）。 */
+  async setupWatermarkAll({ onlyPending = true, minAgeMs = 0 } = {}) {
+    return this.#runSerial('watermark_all', async () => {
     const now = Date.now();
     // 已失效的号与非本机绑定的号不再本地直接发包（保证单号单 IP）
     const targets = this.accounts.filter(
@@ -712,7 +727,7 @@ class AccountStore {
       }
       const r = await this.setupWatermark(targets[i].id).catch((err) => ({ id: targets[i].id, ok: false, status: 'failed', error: err.message }));
       results.push(r);
-      if (i < targets.length - 1) await new Promise((res) => setTimeout(res, 800 + Math.floor(Math.random() * 800)));
+      if (i < targets.length - 1) await new Promise((res) => setTimeout(res, 3500 + Math.floor(Math.random() * 4500)));
     }
     return {
       total: targets.length,
@@ -720,6 +735,7 @@ class AccountStore {
       failed: results.filter((r) => !r.ok).length,
       results,
     };
+    });
   }
 
   /** 登录成功后自动注册 / 更新账号（按 userId 幂等）。meta 可携带 com/phone/source。 */
@@ -1039,7 +1055,7 @@ class AccountStore {
       );
       if (timer.unref) timer.unref();
     });
-    const job = Promise.race([this.#doKeepalive(key, log), guard])
+    const job = this.#runSerial('keepalive', () => Promise.race([this.#doKeepalive(key, log), guard]))
       .finally(() => {
         clearTimeout(timer);
         this.busy.delete(key);
@@ -1066,16 +1082,15 @@ class AccountStore {
     // 旧实现起浏览器是为了让页面 SDK 补 a_bogus，但 /passport/account/info/v2
     // 实测直连（带 aid-sign + 设备参数）同样返回正常 JSON 并下发轮换 Cookie，
     // 所以整条链路可退化成一次普通 HTTPS GET。
-    log(`[保活] 账号「${acc.name || acc.id}」直连 Passport 探活（纯 API，不起浏览器）`);
+    log(`[保活] 账号「${acc.name || acc.id}」直连 Passport 网页探活（Chrome 146 TLS，纯 Web 参数）`);
     const client = new PassportClient({
       transport: 'direct',
       cookies: acc.cookies,
-      // 保活与登录用同一个设备（按手机号归档），避免「同一 Cookie 换了台设备」
       deviceFile: deviceFile || undefined,
     });
     client.setLogger(log);
     try {
-      const payload = await client.request('GET', '/passport/account/info/v2/');
+      const payload = await client.fetchWebAccountInfo();
       const info = (payload && payload.data) || {};
       const valid = (payload && payload.message === 'success') || info.user_id_str || info.user_id;
       // 失效判据必须收紧：只有「明确的会话过期」才把账号标记失效。
@@ -1124,12 +1139,15 @@ class AccountStore {
       if (rotated) log(`[成功] sessionid 已轮换（尾号 ${oldSid.slice(-8)} → ${String(acc.cookies.sessionid).slice(-8)}）`);
       else log('[信息] sessionid 未轮换，会话仍被服务端认可');
 
-      // 飞书令牌续签（失败不影响会话保活结果）
+      // 纯豆包短信账号不再调用飞书 biz_auth 续签接口；仅真实绑定飞书的历史号才按需续签
       let lark = null;
-      try {
-        lark = await this.#renewLark(client, acc, log);
-      } catch (err) {
-        log(`[信息] 飞书令牌续签失败（不影响会话）：${err.message}`);
+      const isPureDoubao = isSmsKeepaliveAccount(acc) && !(acc.lark && acc.lark.larkUid);
+      if (!isPureDoubao) {
+        try {
+          lark = await this.#renewLark(client, acc, log);
+        } catch (err) {
+          log(`[信息] 飞书令牌续签失败（不影响会话）：${err.message}`);
+        }
       }
 
       await this.saveOne(acc);
@@ -1151,7 +1169,7 @@ class AccountStore {
       deviceFile: deviceFile || undefined,
     });
     try {
-      const payload = await client.request('GET', '/passport/account/info/v2/');
+      const payload = await client.fetchWebAccountInfo();
       const info = (payload && payload.data) || {};
       const valid = (payload && payload.message === 'success') || info.user_id_str || info.user_id;
       const expired =
@@ -1190,6 +1208,7 @@ class AccountStore {
         return;
       }
       this._sweeping = true;
+      await this.#runSerial('keepalive_sweep', async () => {
       let done = 0;
       let failed = 0;
       let consecutiveFails = 0;
@@ -1265,6 +1284,7 @@ class AccountStore {
       } finally {
         this._sweeping = false;
       }
+      });
     };
     const first = setTimeout(run, 60 * 1000);
     if (first.unref) first.unref();

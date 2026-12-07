@@ -16,7 +16,7 @@
  * 持久化：以 JSON 映射存入 PostgreSQL dl_settings（key = 'account_profiles'），重启不丢失。
  */
 
-const { buildDoubaoHeaders, absorbSetCookies } = require('./http-persona');
+const { buildDoubaoHeaders, absorbSetCookies, chromeFetch } = require('./http-persona');
 
 const SETTINGS_KEY = 'account_profiles';
 const STD_MONTHLY_NORMAL_FEN = 6800; // 标准版连续包月正常原价 ¥68.00
@@ -144,9 +144,9 @@ async function fetchJsonWithRetry(url, options = {}, retries = 2, cookieMap = nu
   let lastErr = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
-      const res = await fetch(url, {
+      const res = await chromeFetch(url, {
         ...options,
-        signal: AbortSignal.timeout(15_000),
+        timeoutMs: 15_000,
       });
       if (cookieMap) absorbSetCookies(res, cookieMap);
       const json = await res.json().catch(() => ({}));
@@ -291,6 +291,13 @@ class AccountInspector {
     this.clusterManager = clusterManager || null;
   }
 
+  async #runSerial(label, fn) {
+    if (this.clusterManager && typeof this.clusterManager.runNonGenSerial === 'function') {
+      return this.clusterManager.runNonGenSerial(label, fn);
+    }
+    return fn();
+  }
+
   /**
    * 检测单个账号：
    *   1) /passport/account/info/v2/ → doubaoMobile & accountKind (doubao | lark)
@@ -298,6 +305,7 @@ class AccountInspector {
    *   3) /alice/commerce/sale/trade/website_plans/ → lowestPriceYuan / hasDiscount
    */
   async inspectAccount(acc) {
+    return this.#runSerial('inspect', async () => {
     if (!acc || !acc.cookies || !Object.keys(acc.cookies).length) {
       throw new Error('账号缺少 Cookie，无法检测');
     }
@@ -308,6 +316,7 @@ class AccountInspector {
       throw new Error(`账号「${acc.name || acc.id}」已绑定至节点「${acc.boundNodeName || acc.boundNodeId}」，禁止本机直连检测`);
     }
     const ck = cookieHeader(acc.cookies);
+    const cookiesSnap = JSON.stringify(acc.cookies || {});
     const baseHeaders = buildDoubaoHeaders({ cookie: ck });
 
     // 1) 账号信息：看 data.mobile 区分原生豆包号 vs 飞书号 + data.user_create_time 获取豆包真实注册时间
@@ -422,6 +431,9 @@ class AccountInspector {
 
     const prev = this.getProfile(acc.id);
     await this.setProfile(acc.id, profile);
+    if (this.accountStore && JSON.stringify(acc.cookies || {}) !== cookiesSnap) {
+      await this.accountStore.saveOne(acc).catch(() => {});
+    }
     const enriched = enrichProfile(profile);
     // 池迁移日志：2.0 Fast 池充值开通付费会员 → 自动进入 2.5 池；会员到期 → 自动迁回 2.0 Fast 池
     if (!prev?.canSeedance25 && enriched.canSeedance25) {
@@ -432,6 +444,7 @@ class AccountInspector {
       this.log(`[池迁移] ${acc.name || acc.id} 付费会员已失效/到期 → 自动迁回 Seedance 2.0 Fast 池`);
     }
     return enriched;
+    });
   }
 
   /**
@@ -440,6 +453,7 @@ class AccountInspector {
    * 已到期的 2.5 号自动落回 2.0 Fast 池。
    */
   async syncMembershipOne(acc) {
+    return this.#runSerial('membership_sync', async () => {
     if (!acc || acc.disabled || !acc.cookies || !acc.cookies.sessionid) return null;
     if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) return null;
     const prev = this.getProfile(acc.id);
@@ -490,11 +504,13 @@ class AccountInspector {
       this.log(`[池迁移] ${acc.name || acc.id} 会员已到期 → 自动迁回 Seedance 2.0 Fast 池`);
     }
     return enriched;
+    });
   }
 
   /** 启动 30 分钟周期的会员状态轻量同步（拟人化严格串行 + 随机 2~5s 错峰，仅扫描本机绑定号）。 */
   /** 启动 60 分钟周期的会员状态轻量同步（拟人化严格串行 + TTL 跳扫 + 连续限流熔断）。 */
   startMembershipSync({ accountStore, clusterManager = null, intervalMs = 60 * 60 * 1000 } = {}) {
+    if (accountStore) this.accountStore = accountStore;
     if (clusterManager) this.clusterManager = clusterManager;
     if (this.memberSyncTimer) clearInterval(this.memberSyncTimer);
     const FRESH_TTL_MS = 45 * 60 * 1000; // 45 分钟内刚同步过则跳过，避免高频直连刷接口
@@ -502,6 +518,7 @@ class AccountInspector {
     const runSync = async () => {
       if (this.sweeping || !accountStore) return;
       if (clusterManager && !clusterManager.isEnabled()) return;
+      await this.#runSerial('membership_sync_round', async () => {
       const now = Date.now();
       const list = (accountStore.accounts || []).filter((a) => {
         if (!a || a.invalid || a.disabled || !a.cookies?.sessionid) return false;
@@ -534,6 +551,7 @@ class AccountInspector {
           await new Promise((r) => setTimeout(r, minMs + Math.floor(Math.random() * (maxMs - minMs + 1))));
         }
       }
+      });
     };
     this.memberSyncTimer = setInterval(runSync, Math.max(15 * 60 * 1000, intervalMs));
     if (typeof this.memberSyncTimer.unref === 'function') this.memberSyncTimer.unref();
@@ -626,6 +644,7 @@ class AccountInspector {
 
   /** 启动定时特惠巡检（严格串行 + 仅扫描本机绑定号 + 节点未启用时静默）。 */
   startDailySweep({ accountStore, clusterManager = null, intervalMs = 12 * 3600 * 1000 } = {}) {
+    if (accountStore) this.accountStore = accountStore;
     if (clusterManager) this.clusterManager = clusterManager;
     if (this.sweepTimer) clearInterval(this.sweepTimer);
     if (this.initSweepTimer) clearTimeout(this.initSweepTimer);
@@ -640,6 +659,7 @@ class AccountInspector {
       );
       if (!list.length) return;
       this.sweeping = true;
+      await this.#runSerial('daily_sweep', async () => {
       try {
         if (clusterManager && clusterManager.paceOutboundRequest) {
           await clusterManager.paceOutboundRequest(2000);
@@ -660,6 +680,7 @@ class AccountInspector {
       } finally {
         this.sweeping = false;
       }
+      });
     };
     this.initSweepTimer = setTimeout(() => runSweep(true), 90_000);
     if (typeof this.initSweepTimer.unref === 'function') this.initSweepTimer.unref();

@@ -13,6 +13,7 @@
 const path = require('node:path');
 const fsp = require('node:fs/promises');
 const { PassportClient } = require('./passport');
+const { deviceFileForPhone } = require('./device');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -41,7 +42,7 @@ class SmsBatchEngine {
 
     this.running = false;
     this.stopping = false;
-    this.concurrency = 3;
+    this.concurrency = 1;
     this.activeWorkers = 0;
     this.queue = [];
     this.abortControllers = new Map(); // taskId -> AbortController
@@ -49,7 +50,7 @@ class SmsBatchEngine {
     this.lastConfig = {
       channelId: 'card_pool_v1',
       targetCount: 5,
-      concurrency: 3,
+      concurrency: 1,
       targetNodeId: 'auto',
       useProxy: false,
     };
@@ -197,13 +198,7 @@ class SmsBatchEngine {
     provider.validateConfig(cfg);
 
     const count = Math.max(1, Math.min(100, Math.round(Number(targetCount) || 1)));
-    const conc = Math.max(1, Math.min(12, Math.round(Number(concurrency) || 1)));
-    const reqNode = String(targetNodeId || 'auto').trim() || 'auto';
-
-    // 启动前先做一次节点容量预检
-    const precheck = await this.#reserveTargetNode(reqNode);
-    this.#releaseTargetNode(precheck.nodeId);
-
+    const conc = 1;
     this.concurrency = conc;
     this.stopping = false;
     this.lastConfig = { channelId, targetCount: count, concurrency: conc, targetNodeId: reqNode, useProxy: Boolean(useProxy) };
@@ -341,6 +336,7 @@ class SmsBatchEngine {
       client = new PassportClient({
         transport: 'browser',
         profileDir,
+        deviceFile: deviceFileForPhone(phone) || undefined,
         proxy: proxy || undefined,
         logger: () => {},
       });

@@ -216,6 +216,8 @@ class ClusterScheduler {
           const bNodeId = String(acc.boundNodeId || '');
           const slot = slotMap.get(bNodeId);
           if (!slot || slot.free <= 0) { reasonCounts.slot += 1; return false; }
+          const nextDispatchAt = this.nodeNextDispatchAt.get(bNodeId) || 0;
+          if (nextDispatchAt > now) { reasonCounts.slot += 1; return false; }
           return true;
         });
 
@@ -282,6 +284,12 @@ class ClusterScheduler {
           pick.slot.free -= 1;
           pick.slot.used += 1;
           accActiveCount.set(String(pick.acc.id), (accActiveCount.get(String(pick.acc.id)) || 0) + 1);
+          const jMin = Math.max(0, Number(this.cluster.config.dispatchJitterMinSec) || 0);
+          const jMax = Math.max(jMin, Number(this.cluster.config.dispatchJitterMaxSec) || 0);
+          if (jMax > 0) {
+            const waitMs = Math.round((jMin + Math.random() * (jMax - jMin)) * 1000);
+            this.nodeNextDispatchAt.set(String(pick.acc.boundNodeId), Date.now() + waitMs);
+          }
           await this.videoTasks.addLog(task.id, {
             level: 'info',
             stage: 'queued',

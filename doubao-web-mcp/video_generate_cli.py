@@ -283,6 +283,7 @@ async def main():
     # 🔴 2026-12-05 断点续传：给定已有会话 ID 时，跳过「提交新 prompt」阶段，
     # 直接轮询该会话取成品。用于确认超时后回查——避免重启 CLI 又开新对话。
     ap.add_argument("--resume-conv", default="", help="已有会话 ID：跳过提交，直接轮询该会话成品")
+    ap.add_argument("--skip-watermark-check", action="store_true", help="跳过重复去水印检查（外层 preflightVideo 已检）")
     args = ap.parse_args()
 
     progress = Progress(Path(args.progress))
@@ -295,11 +296,12 @@ async def main():
     #   该代理会掐断 SSE 长流导致 300s 静默超时，直连实测正常）。
     if args.proxy == 'direct':
         import os as _os
-        for _k in ('HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy'):
+        for _k in ('HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy', 'DOUBAO_EXPLICIT_PROXY'):
             _os.environ.pop(_k, None)
         _os.environ['NO_PROXY'] = '*'
     elif args.proxy:
         import os as _os
+        _os.environ["DOUBAO_EXPLICIT_PROXY"] = args.proxy
         _os.environ["HTTPS_PROXY"] = args.proxy
         _os.environ["HTTP_PROXY"] = args.proxy
         _ca = Path.home() / ".mitmproxy" / "mitmproxy-ca-cert.pem"
@@ -352,10 +354,10 @@ async def main():
             client_kwargs["fp"] = fp
         before_cookies = dict(cookies)
         async with DoubaoChatClient(**client_kwargs) as c:
-            # 🔴 2026-12-04 用户反馈：曾出带水印视频。根因是账号级开关
-            # 「内容生成与产物设置→AI生成水印管理→生成的图片、视频」未设为无水印，
-            # 且每个账号状态独立。生成前先核验并按需设为无水印（非阻塞）。
-            wm = await c.ensure_no_watermark()
+            if args.skip_watermark_check:
+                wm = {"ok": True, "skipped": True, "reason": "preflight_done"}
+            else:
+                wm = await c.ensure_no_watermark()
             progress.update("submitting", watermarkCheck=wm,
                             note=("水印检查:" + ("已无水印" if wm.get("ok") else "跳过/" + str(wm.get("reason", "?")))))
 

@@ -27,6 +27,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const { spawn, execFile } = require('node:child_process');
+const { deviceFileForPhone, fingerprintFileFor } = require('./device');
 
 const MCP_DIR = path.resolve(__dirname, '..', '..', 'doubao-web-mcp');
 const PYTHON = process.env.DOUBAO_PYTHON || (process.platform === 'win32'
@@ -58,6 +59,7 @@ const META_STAGE_MS = 1200;      // script/prepare 自动停留时长
  */
 const CANVAS_FALLBACK_SKIP_CODES = [
   'auth',            // 账号登录态失效，换链路同样 710012000
+  'risk',            // 明确命中风控，不原地零间隔拿同号再撞对话通道
   'content_rejected',// 内容审核不过，换链路也一样
   'executor_error',  // 执行器 spawn 失败，与链路无关
   'no-runner',       // 执行器没领单
@@ -605,6 +607,8 @@ class VideoGenerator {
           }
           const fresh0 = await store.get(id).catch(() => null);
           if (this.#stopped(fresh0)) return;
+          const fbWaitMs = 2500 + Math.floor(Math.random() * 3000);
+          await this.#sleep(fbWaitMs);
           result = await this.#runCli(store, task, acc, attempt, '', 'conversation');
           resultFromCanvas = false;
         }
@@ -1046,11 +1050,12 @@ class VideoGenerator {
     const safeName = String(base).replace(/[^A-Za-z0-9_-]/g, '_');
 
     // 把账号配套的设备指纹三元组一并注入 cookie 文件，供 CLI 读取对齐抓包：
-    // fp=verify_+device_id、tea_uuid=device_id、web_id 与账号授权记录绑定。
+    // s_v_web_id 优先作为 fp，避免旧顶层 acc.fp 覆盖真实 s_v_web_id。
     const cookiePayload = { ...(acc.cookies || {}) };
-    if (acc.device_id) cookiePayload.device_id = String(acc.device_id);
-    if (acc.web_id) cookiePayload.web_id = String(acc.web_id);
-    if (acc.fp) cookiePayload.fp = String(acc.fp);
+    if (acc.device_id && !cookiePayload.device_id) cookiePayload.device_id = String(acc.device_id);
+    if (acc.web_id && !cookiePayload.web_id) cookiePayload.web_id = String(acc.web_id);
+    const resolvedFp = String(cookiePayload.s_v_web_id || cookiePayload.fp || acc.fp || '').trim();
+    if (resolvedFp) cookiePayload.fp = resolvedFp;
     await fsp.writeFile(cookieFile, JSON.stringify(cookiePayload), 'utf8');
     await fsp.writeFile(progressFile, JSON.stringify({ phase: 'starting', elapsed: 0 }), 'utf8');
     // 清掉可能残留的旧结果
@@ -1102,6 +1107,10 @@ class VideoGenerator {
         '--proxy', 'direct',
         '--no-precheck',
       );
+      const fpFile = acc.phone ? fingerprintFileFor(deviceFileForPhone(acc.phone)) : '';
+      if (fpFile && fs.existsSync(fpFile)) {
+        args.push('--fp-file', fpFile);
+      }
       // 参考素材：按 task.materials 的上传先后顺序提取 image/video/audio，再合并 params.ref*，去重保序传入 --ref-media
       const p = task.params || {};
       const orderedMedia = [];
@@ -1149,6 +1158,8 @@ class VideoGenerator {
         '--proxy', proxy || 'direct',
       );
       if (resumeConv) args.push('--resume-conv', String(resumeConv));
+      // 外层 preflightVideo 已检查/补设过去水印，对话 CLI 跳过重复水印检测请求
+      args.push('--skip-watermark-check');
       // 健康账号跳过同步前置闲聊预检（节省 5~25s/单），仅风控刚恢复账号保留一次前置复检
       const riskStreak = this.healthTracker ? this.healthTracker.getRiskStreak(acc.id) : 0;
       const recheckPending = Boolean(this.nurture?.getAccountState?.(acc.id)?.riskRecheckPending);
@@ -1260,7 +1271,35 @@ class VideoGenerator {
     // 只有确认 python 真正退出后才删 cookie；no-runner / 45 分钟超时等情况下 python 可能
     // 仍在职（迟到领单）正要读 cookie，此时删掉会导致它读不到 cookie 早退 exit=5。
     // 由于每次 attempt 已用唯一文件名（_aN_时间戳），残留 cookie 不会串号，留着也无副作用。
+    // 删临时 cookie 文件前，把 Python 运行期间吸收到的新 Set-Cookie（msToken/ttwid/sid_guard 等）
+    // 同步回内存账号与 PG，避免每次出片后动态 token 丢失/倒退。
     if (runnerExited) {
+      try {
+        const rawDisk = await fsp.readFile(cookieFile, 'utf8');
+        const parsedDisk = JSON.parse(rawDisk);
+        const diskCookies = parsedDisk && typeof parsedDisk.cookies === 'object' ? parsedDisk.cookies : parsedDisk;
+        if (diskCookies && typeof diskCookies === 'object' && acc && acc.cookies) {
+          let changed = false;
+          for (const [k, v] of Object.entries(diskCookies)) {
+            if (!k || v === undefined || v === null || v === '') continue;
+            if (String(acc.cookies[k] || '') !== String(v)) {
+              acc.cookies[k] = v;
+              changed = true;
+            }
+          }
+          if (acc.cookies.s_v_web_id && acc.cookies.fp !== acc.cookies.s_v_web_id) {
+            acc.cookies.fp = String(acc.cookies.s_v_web_id);
+            changed = true;
+          }
+          if (changed && this.accounts && typeof this.accounts.saveOne === 'function') {
+            await this.accounts.saveOne(acc).catch(() => {});
+            if (this.accounts.cookieDir && acc.cookieFile) {
+              const persistPath = path.join(this.accounts.cookieDir, path.basename(acc.cookieFile));
+              await fsp.writeFile(persistPath, `${JSON.stringify(acc.cookies, null, 2)}\n`, 'utf8').catch(() => {});
+            }
+          }
+        }
+      } catch { /* 临时文件不存在或损坏则忽略 */ }
       await fsp.rm(cookieFile, { force: true }).catch(() => {});
     } else {
       this.log(`[video-gen] ${base} 未确认 runner 退出，保留 cookie 文件避免迟到进程读取失败`);

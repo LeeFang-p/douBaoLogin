@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -20,6 +22,28 @@ WEB_SEC_CH_UA_PLATFORM = '"Windows"'
 WEB_PC_VERSION = "3.48.5"
 
 _NUMERIC_VERIFY_RE = re.compile(r"^verify_\d+$")
+NON_COOKIE_META_KEYS = {"device_id", "web_id", "fp", "_device_id", "_web_id"}
+
+
+def format_cookie_header(cookies: Any) -> str:
+    """组装标准 HTTP Cookie 头，自动剔除 device_id/web_id/fp 等本地元数据键。"""
+    if isinstance(cookies, dict):
+        return "; ".join(
+            f"{k}={v}"
+            for k, v in cookies.items()
+            if k and k not in NON_COOKIE_META_KEYS and v is not None and str(v) != ""
+        )
+    if isinstance(cookies, list):
+        out = []
+        for c in cookies:
+            if not isinstance(c, dict):
+                continue
+            k = str(c.get("name") or "").strip()
+            v = c.get("value")
+            if k and k not in NON_COOKIE_META_KEYS and v is not None and str(v) != "":
+                out.append(f"{k}={v}")
+        return "; ".join(out)
+    return ""
 
 # 与 node-app/server/fingerprint.js 对齐的真实 Windows 桌面屏幕/硬件组合
 _SIGN_SCREENS = [
@@ -112,6 +136,39 @@ def derive_sign_profile(seed: str = "") -> Dict[str, Any]:
         "hw": hw,
         "mem": mem,
     }
+
+
+def load_sign_profile_from_fp_file(fp_file: str = "", fallback_seed: str = "") -> Dict[str, Any]:
+    """优先读取注册期落盘的 .doubao-devices/<phone>.fingerprint.json，使 X-Bogus 硬件画像与浏览器完全一致。"""
+    if fp_file:
+        try:
+            p = Path(fp_file)
+            if p.exists():
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                prof = raw.get("profile") if isinstance(raw, dict) else None
+                if isinstance(prof, dict):
+                    scr = prof.get("screen") or {}
+                    win = prof.get("win") or {}
+                    hw = prof.get("hardware") or {}
+                    sw = int(scr.get("width") or 0)
+                    sh = int(scr.get("height") or 0)
+                    if sw >= 800 and sh >= 600:
+                        ah = int(scr.get("availHeight") or max(600, sh - 40))
+                        return {
+                            "screenWidth": sw,
+                            "screenHeight": sh,
+                            "availHeight": ah,
+                            "innerWidth": int(win.get("innerWidth") or sw),
+                            "innerHeight": int(win.get("innerHeight") or max(500, ah - 90)),
+                            "outerWidth": int(win.get("outerWidth") or sw),
+                            "outerHeight": int(win.get("outerHeight") or ah),
+                            "dpr": float(scr.get("dpr") or 1),
+                            "hw": int(hw.get("hardwareConcurrency") or 8),
+                            "mem": int(hw.get("deviceMemory") or 8),
+                        }
+        except Exception:
+            pass
+    return derive_sign_profile(fallback_seed)
 
 
 def absorb_cookie_updates(
@@ -211,6 +268,33 @@ class _SyncStreamCtx:
         return self._resp.iter_content(chunk_size=chunk_size)
 
 
+def get_ascii_ca_bundle() -> Optional[str]:
+    """Windows 下若项目路径含中文，libcurl 读非 ASCII CAfile 会报 curl(77)；复制到纯 ASCII 临时目录保持全 TLS 校验。"""
+    try:
+        import certifi
+        src = certifi.where()
+    except Exception:
+        return None
+    if not src or not os.path.exists(src):
+        return None
+    if os.name != "nt" or all(ord(c) < 128 for c in src):
+        return src
+    candidates = [tempfile.gettempdir(), r"C:\Windows\Temp", r"C:\Temp"]
+    for base in candidates:
+        if not base or not all(ord(c) < 128 for c in base):
+            continue
+        try:
+            os.makedirs(base, exist_ok=True)
+            dst = os.path.join(base, "doubao_curl_cacert.pem")
+            src_size = os.path.getsize(src)
+            if not os.path.exists(dst) or os.path.getsize(dst) != src_size:
+                shutil.copyfile(src, dst)
+            return dst
+        except Exception:
+            continue
+    return src
+
+
 class CurlSyncCompatClient:
     """兼容 httpx.Client 接口，底层走 curl_cffi Chrome 146 TLS/HTTP2 指纹并回写 Set-Cookie。"""
 
@@ -218,11 +302,15 @@ class CurlSyncCompatClient:
         from curl_cffi import requests as cr
         self._on_cookies = on_cookies
         self._default_timeout = _extract_timeout(timeout, 120.0)
-        self._sess = cr.Session(
-            impersonate=CURL_IMPERSONATE,
-            proxy=proxy or None,
-            trust_env=trust_env,
-        )
+        ca_bundle = get_ascii_ca_bundle()
+        sess_kwargs: Dict[str, Any] = {
+            "impersonate": CURL_IMPERSONATE,
+            "proxy": proxy or None,
+            "trust_env": trust_env,
+        }
+        if ca_bundle:
+            sess_kwargs["verify"] = ca_bundle
+        self._sess = cr.Session(**sess_kwargs)
 
     def _absorb(self, resp):
         if self._on_cookies:
@@ -357,21 +445,31 @@ class _AsyncReqCtx:
 class CurlAsyncSessionCompat:
     """兼容 aiohttp.ClientSession 接口，底层走 curl_cffi Chrome 146 TLS/HTTP2 指纹并吸收 Set-Cookie。"""
 
-    def __init__(self, cookies: Dict[str, Any], headers: Dict[str, str], trust_env: bool = True, on_cookies=None):
+    def __init__(
+        self,
+        cookies: Dict[str, Any],
+        headers: Dict[str, str],
+        trust_env: bool = False,
+        proxy: Optional[str] = None,
+        on_cookies=None,
+    ):
         from curl_cffi import requests as cr
         self._default_headers = dict(headers or {})
         self._on_cookies = on_cookies
         self._cookies_ref = cookies
-        self._sess = cr.AsyncSession(
-            impersonate=CURL_IMPERSONATE,
-            trust_env=trust_env,
-        )
+        ca_bundle = get_ascii_ca_bundle()
+        sess_kwargs: Dict[str, Any] = {
+            "impersonate": CURL_IMPERSONATE,
+            "trust_env": trust_env,
+        }
+        if proxy:
+            sess_kwargs["proxy"] = proxy
+        if ca_bundle:
+            sess_kwargs["verify"] = ca_bundle
+        self._sess = cr.AsyncSession(**sess_kwargs)
 
     def _cookie_str(self) -> str:
-        return "; ".join(
-            f"{k}={v}" for k, v in (self._cookies_ref or {}).items()
-            if v is not None and str(v) != ""
-        )
+        return format_cookie_header(self._cookies_ref)
 
     def get(self, url: str, **kwargs):
         return _AsyncReqCtx(self._sess, "GET", url, self._default_headers, self._cookie_str(), on_cookies=self._on_cookies, **kwargs)

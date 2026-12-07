@@ -29,7 +29,7 @@ const COOKIE_DIR = process.env.COOKIE_DIR
   ? path.resolve(process.env.COOKIE_DIR)
   : path.join(RUNTIME_DIR, 'cookies');
 const SNAPSHOT_DIR = path.join(RUNTIME_DIR, 'snapshots');
-const CONCURRENCY = Math.max(1, Math.min(12, Number(process.env.REAUTH_CONCURRENCY) || 4));
+const CONCURRENCY = 1;
 const RETRY_PER_ACCOUNT = 2;
 
 let stopped = false;

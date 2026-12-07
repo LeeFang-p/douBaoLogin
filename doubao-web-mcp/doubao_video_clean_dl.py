@@ -32,31 +32,39 @@
   其中 cookies_dict 即 accounts.json 里某账号的 cookies（name->value 字典）。
 """
 import asyncio
+import hashlib
 import json
 import os
 import re
 import uuid
-import aiohttp
 
-# 视频端点通用参数（aid=497858，与网页端一致；不要误用对话端点的 582478）
-_SEC = {
-    "version_code": "20800", "language": "zh", "device_platform": "web",
-    "doubao_device_platform": "web", "aid": "497858", "real_aid": "497858",
-    "pkg_type": "release_version", "device_id": "7699777196361844259",
-    "pc_version": "3.42.3", "doubao_pc_version": "3.42.3",
-    "web_id": "7699777216913720875", "tea_uuid": "7699777216913720875",
-    "region": "CN", "sys_region": "CN", "samantha_web": "1",
-    "web_platform": "browser", "use-olympus-account": "1",
-}
-_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-       "(KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36")
+from browser_persona import (
+    WEB_PC_VERSION,
+    build_web_headers,
+    format_cookie_header,
+    resolve_web_fp,
+    CurlSyncCompatClient,
+)
+
 _ENDPOINT = "https://www.doubao.com/creativity/resource/get_without_watermark"
 
 
 def _cookie_str(cookies) -> str:
-    if isinstance(cookies, dict):
-        return "; ".join(f"{k}={v}" for k, v in cookies.items())
-    return "; ".join(f"{c.get('name')}={c.get('value')}" for c in cookies)
+    return format_cookie_header(cookies)
+
+
+def _derive_ids(cookies) -> tuple:
+    ck = cookies if isinstance(cookies, dict) else {}
+    dev = str(ck.get("device_id") or ck.get("_device_id") or "").strip()
+    web = str(ck.get("web_id") or ck.get("_web_id") or "").strip()
+    if not dev:
+        sid = str(ck.get("sessionid") or "").strip()
+        digest = int(hashlib.sha256(f"doubao_dev:{sid or 'anon'}".encode("utf-8")).hexdigest()[:16], 16)
+        dev = str(10**18 + (digest % (9 * 10**18)))
+    if not web:
+        web = dev
+    fp = resolve_web_fp(ck, dev)
+    return dev, web, fp
 
 
 def _lr(url: str) -> str:
@@ -64,21 +72,47 @@ def _lr(url: str) -> str:
     return m.group(1) if m else "?"
 
 
-async def get_clean_video_url(vid: str, cookies, conversation_id: str) -> str:
-    """拿无水印视频的签名下载 URL。失败返回空串。"""
+def _fetch_clean_url_sync(vid: str, cookies, conversation_id: str) -> str:
     cookie_str = _cookie_str(cookies)
-    params = dict(_SEC)
-    params["web_tab_id"] = str(uuid.uuid4())
+    dev_id, web_id, fp = _derive_ids(cookies)
+    params = {
+        "version_code": "20800",
+        "language": "zh",
+        "device_platform": "web",
+        "doubao_device_platform": "web",
+        "aid": "497858",
+        "real_aid": "497858",
+        "pkg_type": "release_version",
+        "device_id": dev_id,
+        "pc_version": WEB_PC_VERSION,
+        "doubao_pc_version": WEB_PC_VERSION,
+        "web_id": web_id,
+        "tea_uuid": web_id,
+        "region": "CN",
+        "sys_region": "CN",
+        "samantha_web": "1",
+        "web_platform": "browser",
+        "use-olympus-account": "1",
+        "fp": fp,
+        "web_tab_id": str(uuid.uuid4()),
+    }
     qs = "&".join(f"{k}={v}" for k, v in params.items())
     ref = f"https://www.doubao.com/chat/{conversation_id}"
     url = f"{_ENDPOINT}?{qs}&vid={vid}"
-    headers = {
-        "User-Agent": _UA, "Referer": ref,
-        "Content-Type": "application/json", "Cookie": cookie_str,
-    }
-    async with aiohttp.ClientSession() as s:
-        async with s.post(url, headers=headers, data="{}") as r:
-            d = await r.json()
+    headers = build_web_headers(
+        referer=ref,
+        origin="https://www.doubao.com",
+        sec_fetch_site="same-origin",
+        content_type="application/json",
+        cookie_header=cookie_str,
+    )
+    proxy = str(os.environ.get("DOUBAO_EXPLICIT_PROXY") or "").strip() or None
+    client = CurlSyncCompatClient(proxy=proxy, trust_env=False, timeout=30.0)
+    try:
+        r = client.post(url, headers=headers, data="{}")
+        d = r.json()
+    finally:
+        client.close()
     data = d.get("data") or {}
     if not data.get("without_watermark"):
         return ""
@@ -90,6 +124,34 @@ async def get_clean_video_url(vid: str, cookies, conversation_id: str) -> str:
     return ""
 
 
+async def get_clean_video_url(vid: str, cookies, conversation_id: str) -> str:
+    """拿无水印视频的签名下载 URL（统一 Windows Chrome 146 TLS + 账号独立设备 ID）。失败返回空串。"""
+    return await asyncio.to_thread(_fetch_clean_url_sync, vid, cookies, conversation_id)
+
+
+def _download_stream_sync(url: str, ref: str, out_path: str, chunk_size: int) -> str:
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
+    headers = build_web_headers(
+        referer=ref,
+        origin="https://www.doubao.com",
+        sec_fetch_site="cross-site",
+        content_type="",
+        accept="*/*",
+    )
+    proxy = str(os.environ.get("DOUBAO_EXPLICIT_PROXY") or "").strip() or None
+    client = CurlSyncCompatClient(proxy=proxy, trust_env=False, timeout=300.0)
+    try:
+        with client.stream("GET", url, headers=headers, timeout=300.0) as r:
+            r.raise_for_status()
+            with open(out_path, "wb") as f:
+                for chunk in r.iter_bytes(chunk_size=chunk_size):
+                    if chunk:
+                        f.write(chunk)
+    finally:
+        client.close()
+    return out_path
+
+
 async def download_clean_video(
     vid: str, cookies, conversation_id: str, out_path: str, chunk_size: int = 1 << 16
 ) -> str:
@@ -97,17 +159,8 @@ async def download_clean_video(
     url = await get_clean_video_url(vid, cookies, conversation_id)
     if not url:
         raise RuntimeError(f"get_without_watermark 未返回干净 URL (vid={vid})")
-    cookie_str = _cookie_str(cookies)
     ref = f"https://www.doubao.com/chat/{conversation_id}"
-    headers = {"User-Agent": _UA, "Referer": ref, "Cookie": cookie_str}
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
-    async with aiohttp.ClientSession() as s:
-        async with s.get(url, headers=headers) as r:
-            r.raise_for_status()
-            with open(out_path, "wb") as f:
-                async for chunk in r.content.iter_chunked(chunk_size):
-                    f.write(chunk)
-    return out_path
+    return await asyncio.to_thread(_download_stream_sync, url, ref, out_path, chunk_size)
 
 
 if __name__ == "__main__":

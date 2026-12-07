@@ -49,7 +49,9 @@ import httpx
 from browser_persona import (
     WEB_UA,
     build_web_headers,
-    derive_sign_profile,
+    format_cookie_header,
+    resolve_web_fp,
+    load_sign_profile_from_fp_file,
     absorb_cookie_updates,
     CurlSyncCompatClient,
 )
@@ -151,12 +153,13 @@ def image_size(path):
 
 
 class CanvasClient:
-    def __init__(self, cookies, device_id, web_id, proxy=None, cookie_file=None):
+    def __init__(self, cookies, device_id, web_id, proxy=None, cookie_file=None, fp_file=""):
         self.cookies = cookies
         self.device_id = device_id
         self.web_id = web_id
+        self.fp = resolve_web_fp(cookies, str(device_id or cookies.get("sessionid") or ""))
         self.cookie_file = cookie_file
-        self.sign_profile = derive_sign_profile(str(device_id or cookies.get("sessionid") or ""))
+        self.sign_profile = load_sign_profile_from_fp_file(fp_file, str(device_id or cookies.get("sessionid") or ""))
         on_ck = lambda inc: absorb_cookie_updates(inc, self.cookies, cookie_file=self.cookie_file)
         try:
             self.http = CurlSyncCompatClient(
@@ -166,7 +169,9 @@ class CanvasClient:
                 on_cookies=on_ck,
                 timeout=120.0,
             )
-        except Exception:
+        except Exception as exc:
+            if os.environ.get("DOUBAO_ALLOW_STDLIB_TLS") != "1":
+                raise RuntimeError(f"curl_cffi Chrome 146 TLS 初始化失败，拒绝静默降级 httpx：{exc}") from exc
             self.http = httpx.Client(
                 timeout=httpx.Timeout(120.0, connect=30.0),
                 follow_redirects=True,
@@ -197,6 +202,7 @@ class CanvasClient:
             "samantha_web": "1",
             "web_platform": "browser",
             "use-olympus-account": "1",
+            "fp": self.fp,
             "web_tab_id": str(uuid.uuid4()),
         }
 
@@ -206,7 +212,7 @@ class CanvasClient:
             origin=BASE,
             sec_fetch_site="same-origin",
             content_type="application/json",
-            cookie_header="; ".join(f"{k}={v}" for k, v in self.cookies.items() if v is not None and str(v) != ""),
+            cookie_header=format_cookie_header(self.cookies),
             extra={
                 "x-tt-passport-csrf-token": (
                     self.cookies.get("passport_csrf_token")
@@ -285,7 +291,9 @@ class CanvasClient:
         return sig
 
     # ---------------- 画布 ----------------
-    def create_workspace(self, title="自动生成"):
+    def create_workspace(self, title=""):
+        if not title:
+            title = random.choice(["新建画布", "视频草稿", "分镜测试", "短片制作", "灵感画布"])
         ext = json.dumps(
             {"agent_task_param": json.dumps({"runtime_type": 1}), "mode_id": "3",
              "model_item_key": "9", "reasoning_effort": "8"}, ensure_ascii=False)
@@ -590,7 +598,7 @@ class CanvasClient:
                               cws=cws, timeout=60.0)
             except CanvasError as e:
                 log(f"轮询异常（继续）：{e}")
-                time.sleep(interval_s)
+                time.sleep(max(3.0, interval_s * random.uniform(0.8, 1.4)))
                 continue
             if j.get("code") == 0:
                 items = ((j["data"].get("snapshot") or {}).get("doc") or {}).get("items") or {}
@@ -616,7 +624,7 @@ class CanvasClient:
                     )
                 key = asset.get("asset_key") or ""
                 progress.write(phase="rendering", vid="", note=("排队中" if not key else "渲染中"))
-            time.sleep(interval_s)
+            time.sleep(max(3.0, interval_s * random.uniform(0.8, 1.4)))
         raise CanvasError("server_busy", f"轮询 {wait_s}s 未出片")
 
     # ---------------- 工具 ----------------
@@ -678,6 +686,7 @@ def main():
     ap.add_argument("--result", required=True)
     ap.add_argument("--device-id", default="")
     ap.add_argument("--web-id", default="")
+    ap.add_argument("--fp-file", default="")
     ap.add_argument("--proxy", default="")
     ap.add_argument("--poll-interval", type=int, default=10)
     ap.add_argument("--ref-media", action="append", default=[], help="保序参考素材，格式 image:路径 / video:路径 / audio:路径，可多次")
@@ -720,7 +729,7 @@ def main():
     elif args.proxy:
         proxy_val = args.proxy.strip()
 
-    cli = CanvasClient(ck, device_id, web_id, proxy=proxy_val, cookie_file=args.cookies)
+    cli = CanvasClient(ck, device_id, web_id, proxy=proxy_val, cookie_file=args.cookies, fp_file=args.fp_file)
 
     # 做视频前先发 1 句日常闲聊复检（既养号又测风控，命中 710022004 立刻退出进 30 分钟冷却换号）
     if not args.no_precheck:
@@ -754,7 +763,6 @@ def main():
         # 按上传顺序汇总素材（http(s):// 走纯内存直转不落盘，限并发与单文件上限防 OOM）+ 去重 + 严格保序
         import gc as _gc
         import io as _io
-        from concurrent.futures import ThreadPoolExecutor as _TPE
         from urllib.parse import urlparse as _urlparse
 
         MAX_REMOTE_MEM_BYTES = 15 * 1024 * 1024  # 单素材内存上限 15MB（4 并发峰值 < 60MB，2C2G 安全）
@@ -881,22 +889,17 @@ def main():
                         pass
 
             results_by_idx = {}
-            max_w = min(4, len(ordered_unique))
-            if max_w <= 1:
-                idx_, att_ = _upload_one(ordered_unique[0])
+            for idx_i, it in enumerate(ordered_unique):
+                idx_, att_ = _upload_one(it)
                 results_by_idx[idx_] = att_
-            else:
-                with _TPE(max_workers=max_w) as pool:
-                    futs = [pool.submit(_upload_one, it) for it in ordered_unique]
-                    for fut in futs:
-                        idx_, att_ = fut.result()
-                        results_by_idx[idx_] = att_
+                if idx_i < len(ordered_unique) - 1:
+                    time.sleep(random.uniform(0.35, 0.85))
 
             for i in range(len(ordered_unique)):
                 if i in results_by_idx:
                     attachments.append(results_by_idx[i])
             _gc.collect()
-            log(f"参考素材并发上传完成：{len(attachments)} 个（纯内存直转，严格保序，已回收）")
+            log(f"参考素材串行上传完成：{len(attachments)} 个（纯内存直转，严格保序，已回收）")
 
         sub = cli.submit(cws, conv, item_id, version, args.prompt,
                          args.model, args.duration, args.ratio, attachments)

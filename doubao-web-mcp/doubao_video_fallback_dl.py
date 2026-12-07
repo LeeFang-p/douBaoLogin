@@ -27,17 +27,15 @@
 
 依赖：aiohttp（项目已有）+ cryptography（见 requirements.txt）。
 """
+import asyncio
 import base64
 import hashlib
 import json
 import os
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-import aiohttp
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36")
+from browser_persona import WEB_UA as UA, CurlSyncCompatClient
 _SALT_B64 = ("TdTC5rgxYgkOUrPHpnM7pByyRiuCmrWKGWs521cXdST0m69/"
              "COjWjSanLjfBqVovHwWlGJKu8pSXMrYqOKrdWA==")
 
@@ -77,6 +75,18 @@ def transform_fallback(url: str) -> str:
     return urlunsplit((p.scheme, p.netloc, p.path, urlencode(q), p.fragment))
 
 
+def _get_fallback_clean_url_sync(url: str, timeout: int) -> dict:
+    proxy = str(os.environ.get("DOUBAO_EXPLICIT_PROXY") or "").strip() or None
+    client = CurlSyncCompatClient(proxy=proxy, trust_env=False, timeout=float(timeout))
+    try:
+        r = client.get(url, headers={"User-Agent": UA}, timeout=float(timeout))
+        if r.status_code != 200:
+            return {}
+        return json.loads(r.text)
+    finally:
+        client.close()
+
+
 async def get_fallback_clean_url(video_model: dict, timeout: int = 30) -> str:
     """从 video_model 出发拿无水印直链；任意环节失败返回空串（不抛）。"""
     fb = video_model.get("fallback_api") or ""
@@ -84,12 +94,9 @@ async def get_fallback_clean_url(video_model: dict, timeout: int = 30) -> str:
         return ""
     url = transform_fallback(fb)
     try:
-        async with aiohttp.ClientSession() as s:
-            async with s.get(url, headers={"User-Agent": UA},
-                             timeout=aiohttp.ClientTimeout(total=timeout)) as r:
-                if r.status != 200:
-                    return ""
-                data = json.loads(await r.text())
+        data = await asyncio.to_thread(_get_fallback_clean_url_sync, url, timeout)
+        if not data:
+            return ""
         vi = ((data.get("video_info") or {}).get("data") or {})
         seed = vi.get("key_seed") or video_model.get("key_seed") or ""
         vl = vi.get("video_list") or {}
@@ -110,18 +117,26 @@ async def get_fallback_clean_url(video_model: dict, timeout: int = 30) -> str:
     return ""
 
 
+def _download_fallback_sync(url: str, out_path: str, chunk_size: int) -> str:
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
+    proxy = str(os.environ.get("DOUBAO_EXPLICIT_PROXY") or "").strip() or None
+    client = CurlSyncCompatClient(proxy=proxy, trust_env=False, timeout=120.0)
+    try:
+        with client.stream("GET", url, headers={"User-Agent": UA}, timeout=120.0) as r:
+            r.raise_for_status()
+            with open(out_path, "wb") as f:
+                for chunk in r.iter_bytes(chunk_size=chunk_size):
+                    if chunk:
+                        f.write(chunk)
+    finally:
+        client.close()
+    return out_path
+
+
 async def download_fallback_clean(video_model: dict, out_path: str,
                                   chunk_size: int = 1 << 16) -> str:
     """无水印直链落盘；失败抛异常。"""
     url = await get_fallback_clean_url(video_model)
     if not url:
         raise RuntimeError("fallback_api 未返回可用的无水印直链")
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
-    async with aiohttp.ClientSession() as s:
-        async with s.get(url, headers={"User-Agent": UA},
-                         timeout=aiohttp.ClientTimeout(total=120)) as r:
-            r.raise_for_status()
-            with open(out_path, "wb") as f:
-                async for chunk in r.content.iter_chunked(chunk_size):
-                    f.write(chunk)
-    return out_path
+    return await asyncio.to_thread(_download_fallback_sync, url, out_path, chunk_size)

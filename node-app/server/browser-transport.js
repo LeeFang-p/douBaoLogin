@@ -704,10 +704,11 @@ class BrowserTransport {
     return hit ? hit.value : '';
   }
 
-  /** 给任意域注入 Cookie（飞书授权需要把 session 注入 feishu.cn 域）。 */
+  /** 给任意域注入 Cookie（飞书授权需要把 session 注入 feishu.cn 域）；过滤本地元数据键防伪 Cookie 泄露。 */
   async setCookiesForDomain(map, domain) {
     await this.ensure();
-    const entries = Object.entries(map || {}).filter(([name, value]) => name && value);
+    const skip = new Set(['device_id', 'web_id', 'fp', '_device_id', '_web_id']);
+    const entries = Object.entries(map || {}).filter(([name, value]) => name && !skip.has(name) && value);
     if (!entries.length) return 0;
     const cookies = entries.map(([name, value]) => ({
       name,
@@ -776,10 +777,11 @@ class BrowserTransport {
     });
   }
 
-  /** 把落盘的 Cookie 注入浏览器（会话恢复 / 续期前同步）。 */
+  /** 把落盘的 Cookie 注入浏览器（会话恢复 / 续期前同步）；过滤本地元数据键防伪 Cookie 泄露。 */
   async setCookies(map) {
     await this.ensure();
-    const entries = Object.entries(map || {}).filter(([name, value]) => name && value);
+    const skip = new Set(['device_id', 'web_id', 'fp', '_device_id', '_web_id']);
+    const entries = Object.entries(map || {}).filter(([name, value]) => name && !skip.has(name) && value);
     if (!entries.length) return 0;
     const cookies = entries.map(([name, value]) => ({
       name,

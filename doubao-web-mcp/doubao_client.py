@@ -30,7 +30,13 @@ try:  # 包内导入 / 脚本直跑（CLI 把本目录插到 sys.path）两种�
         WEB_UA as _BP_WEB_UA,
         WEB_SEC_CH_UA as _BP_SEC_CH_UA,
         WEB_PC_VERSION as _BP_PC_VERSION,
+        CURL_IMPERSONATE as _BP_CURL_IMPERSONATE,
         CurlAsyncSessionCompat as _CurlAsyncSessionCompat,
+        CurlSyncCompatClient as _CurlSyncCompatClient,
+        format_cookie_header as _format_cookie_header,
+        get_ascii_ca_bundle as _get_ascii_ca_bundle,
+        resolve_web_fp as _bp_resolve_web_fp,
+        is_fake_numeric_fp as _bp_is_fake_numeric_fp,
     )
     from .video_intent import (
         FOLLOWUP_PROMPT_ONLY,
@@ -49,7 +55,13 @@ except ImportError:  # pragma: no cover
         WEB_UA as _BP_WEB_UA,
         WEB_SEC_CH_UA as _BP_SEC_CH_UA,
         WEB_PC_VERSION as _BP_PC_VERSION,
+        CURL_IMPERSONATE as _BP_CURL_IMPERSONATE,
         CurlAsyncSessionCompat as _CurlAsyncSessionCompat,
+        CurlSyncCompatClient as _CurlSyncCompatClient,
+        format_cookie_header as _format_cookie_header,
+        get_ascii_ca_bundle as _get_ascii_ca_bundle,
+        resolve_web_fp as _bp_resolve_web_fp,
+        is_fake_numeric_fp as _bp_is_fake_numeric_fp,
     )
     from video_intent import (
         FOLLOWUP_PROMPT_ONLY,
@@ -706,9 +718,9 @@ class DoubaoChatClient:
         self,
         cookies: Dict[str, str],
         ms_token: str,
-        device_id: str = "714003710229497",
-        web_id: str = "7604137868021548590",
-        fp: str = "verify_mlcfw5f7_TPq0YmFD_NrsC_4RuQ_BJPg_M5W7i58I7wV0",
+        device_id: Optional[str] = None,
+        web_id: Optional[str] = None,
+        fp: Optional[str] = None,
         bot_id: str = DEFAULT_BOT_ID,
         timeout_seconds: int = 120,
         captcha_handler: Union[None, str, "CaptchaHandler"] = "auto",
@@ -735,9 +747,21 @@ class DoubaoChatClient:
 
         self.cookies = cookies
         self.ms_token = ms_token
-        self.device_id = device_id
-        self.web_id = web_id
-        self.fp = fp
+        seed = str(cookies.get("sessionid") or cookies.get("ttwid") or "doubao")
+        def _derive_num_id(tag: str) -> str:
+            h = hashlib.sha256(f"{tag}:{seed}".encode("utf-8")).hexdigest()
+            return "7" + str(int(h[:16], 16) % (10 ** 18)).zfill(18)
+        self.device_id = str(
+            device_id or cookies.get("device_id") or cookies.get("_device_id") or _derive_num_id("did")
+        )
+        self.web_id = str(
+            web_id or cookies.get("web_id") or cookies.get("_web_id") or _derive_num_id("wid")
+        )
+        # 优先使用显式合法 fp，其次从 cookies['s_v_web_id'] 解析，绝不回落全号池共享的硬编码 fp
+        if fp and not _bp_is_fake_numeric_fp(fp):
+            self.fp = str(fp)
+        else:
+            self.fp = _bp_resolve_web_fp(cookies, device_id=self.device_id)
         self.bot_id = bot_id
         self.max_captcha_retries = max_captcha_retries
         self.force_x_bogus = force_x_bogus
@@ -804,19 +828,23 @@ class DoubaoChatClient:
                 for k, v in inc.items():
                     if k and v:
                         self.cookies[k] = str(v)
+        explicit_proxy = str(os.environ.get("DOUBAO_EXPLICIT_PROXY") or "").strip() or None
         try:
             self._session = _CurlAsyncSessionCompat(
                 cookies=self.cookies,
                 headers=hdrs,
-                trust_env=True,
+                trust_env=False,
+                proxy=explicit_proxy,
                 on_cookies=_absorb,
             )
-        except Exception:
+        except Exception as exc:
+            if os.environ.get("DOUBAO_ALLOW_STDLIB_TLS") != "1":
+                raise RuntimeError(f"curl_cffi Chrome 146 TLS 初始化失败，拒绝静默降级原生 aiohttp：{exc}") from exc
             self._session = aiohttp.ClientSession(
-                cookies=self.cookies,
+                cookies={k: v for k, v in self.cookies.items() if k not in ("device_id", "web_id", "fp", "_device_id", "_web_id")},
                 timeout=self.timeout,
                 read_bufsize=2**20,
-                trust_env=True,
+                trust_env=bool(explicit_proxy),
                 headers=hdrs,
             )
         return self
@@ -861,28 +889,53 @@ class DoubaoChatClient:
     def _security_params(self) -> Dict[str, str]:
         is_web = os.environ.get("DOUBAO_FP_MODE") == "web"
         aid = "497858" if is_web else "582478"
-        params = {
-            "aid": aid,
-            "real_aid": aid,
-            "device_id": self.device_id,
-            "tea_uuid": self.device_id,
-            "web_id": self.web_id,
-            "device_platform": "web",
-            "language": "zh",
-            "region": "CN",
-            "sys_region": "CN",
-            "pkg_type": "release_version",
-            "version_code": "20800",
-            "pc_version": _BP_PC_VERSION if is_web else PC_VERSION,
-            "chromium_version": CHROMIUM_BUILD,
-            "client_platform": "pc_client",
-            "runtime": "web",
-            "runtime_version": "3.5.4",
-            "samantha_web": "1",
-            "use-olympus-account": "1",
-            "fp": self.fp,
-            "web_tab_id": str(uuid.uuid4()),
-        }
+        if is_web:
+            params = {
+                "aid": aid,
+                "real_aid": aid,
+                "device_id": self.device_id,
+                "tea_uuid": self.device_id,
+                "web_id": self.web_id,
+                "device_platform": "web",
+                "doubao_device_platform": "web",
+                "doubao_pc_version": _BP_PC_VERSION,
+                "pc_version": _BP_PC_VERSION,
+                "os": "windows",
+                "language": "zh",
+                "region": "CN",
+                "sys_region": "CN",
+                "pkg_type": "release_version",
+                "version_code": "20800",
+                "samantha_web": "1",
+                "use-olympus-account": "1",
+                "web_platform": "browser",
+                "tz_name": "Asia/Shanghai",
+                "fp": self.fp,
+                "web_tab_id": str(uuid.uuid4()),
+            }
+        else:
+            params = {
+                "aid": aid,
+                "real_aid": aid,
+                "device_id": self.device_id,
+                "tea_uuid": self.device_id,
+                "web_id": self.web_id,
+                "device_platform": "web",
+                "language": "zh",
+                "region": "CN",
+                "sys_region": "CN",
+                "pkg_type": "release_version",
+                "version_code": "20800",
+                "pc_version": PC_VERSION,
+                "chromium_version": CHROMIUM_BUILD,
+                "client_platform": "pc_client",
+                "runtime": "web",
+                "runtime_version": "3.5.4",
+                "samantha_web": "1",
+                "use-olympus-account": "1",
+                "fp": self.fp,
+                "web_tab_id": str(uuid.uuid4()),
+            }
         # Only include msToken if we have a real one;
         # empty/fake values trigger rate limiting (710022002)
         if self.ms_token:
@@ -2788,7 +2841,7 @@ class DoubaoChatClient:
                 return
             if raw and len(raw) != last_len:
                 last_len = len(raw)
-            await asyncio.sleep(10)
+            await asyncio.sleep(random.uniform(8.0, 13.5))
         if not result.videos:
             result.agent_reply = (
                 f"{result.agent_reply}\n[超时] 渲染未在 {int(poll_timeout)}s 内完成"
@@ -3480,7 +3533,7 @@ class DoubaoChatClient:
                     return
             except Exception:  # noqa: BLE001
                 pass
-            await asyncio.sleep(15)
+            await asyncio.sleep(random.uniform(12.0, 19.0))
         if not result.agent_reply:
             result.agent_reply = "视频仍在生成中，请在豆包网页端会话查看。"
 
@@ -4139,24 +4192,31 @@ class DoubaoChatClient:
             session_key = upload_addr["SessionKey"]
             upload_hosts = upload_addr.get("UploadHosts", [])
 
-        # Step 3: Upload binary to TOS
+        # Step 3: Upload binary to TOS (走 curl_cffi Chrome 146 TLS，禁止另起原生 aiohttp)
         tos_host = upload_hosts[0] if upload_hosts else "tos-mya2lf.vodupload.com"
         upload_url = f"https://{tos_host}/upload/v1/{store_uri}"
         upload_headers = {
+            "User-Agent": _BP_WEB_UA,
+            "Origin": "https://www.doubao.com",
+            "Referer": "https://www.doubao.com/",
             "Authorization": tos_auth,
             "Content-CRC32": crc32,
         }
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=None, sock_read=None),
-        ) as tos_session:
-            async with tos_session.post(
-                upload_url, data=file_data, headers=upload_headers
-            ) as resp:
-                tos_resp = await resp.json()
-                if tos_resp.get("code") != 2000:
-                    raise DoubaoChatError(
-                        f"TOS upload failed: {tos_resp.get('message', tos_resp)}"
-                    )
+        explicit_proxy = str(os.environ.get("DOUBAO_EXPLICIT_PROXY") or "").strip() or None
+
+        def _tos_post_sync():
+            c = _CurlSyncCompatClient(proxy=explicit_proxy, trust_env=False, timeout=300.0)
+            try:
+                r = c.post(upload_url, data=file_data, headers=upload_headers, timeout=300.0)
+                return r.json()
+            finally:
+                c.close()
+
+        tos_resp = await asyncio.to_thread(_tos_post_sync)
+        if tos_resp.get("code") != 2000:
+            raise DoubaoChatError(
+                f"TOS upload failed: {tos_resp.get('message', tos_resp)}"
+            )
 
         # Step 4: CommitImageUpload
         commit_url = (
@@ -4205,49 +4265,63 @@ class DoubaoChatClient:
             f"{self.BASE_URL}/samantha/pages/upload_image?"
             f"{urlencode(params)}"
         )
-        form = aiohttp.FormData()
-        form.add_field(
-            "data", image_bytes,
-            filename=filename,
-            content_type=f"image/{ext}",
-        )
-        form.add_field("file_type", ext)
-
-        # 独立 session: 避免 self.session 默认 Content-Type: application/json 覆盖 multipart
+        # 走 curl_cffi Chrome 146 TLS multipart 上传（过滤非 Cookie 元数据键，禁止另起原生 aiohttp）
         upload_headers = {
             "User-Agent": _BP_WEB_UA,
             "Origin": "https://www.doubao.com",
             "Referer": "https://www.doubao.com/chat/",
+            "Accept-Language": "zh-CN,zh;q=0.9",
             "sec-ch-ua": _BP_SEC_CH_UA,
             "sec-ch-ua-mobile": "?0",
             "sec-ch-ua-platform": '"Windows"',
             "sec-fetch-site": "same-origin",
             "sec-fetch-mode": "cors",
             "sec-fetch-dest": "empty",
+            "Cookie": _format_cookie_header(self.cookies),
             "x-tt-passport-csrf-token": (
                 self.cookies.get("passport_csrf_token")
                 or self.cookies.get("passport_csrf_token_default")
                 or ""
             ),
         }
-        async with aiohttp.ClientSession(
-            cookies=self.cookies,
-            headers=upload_headers,
-            timeout=aiohttp.ClientTimeout(total=60),
-        ) as upload_session:
-            async with upload_session.post(upload_url, data=form) as resp:
-                if resp.status != 200:
-                    raise DoubaoChatError(
-                        f"Image upload failed ({resp.status}): "
-                        f"{(await resp.text())[:500]}"
-                    )
-                body = await resp.json()
-                if body.get("code") != 0:
-                    raise DoubaoChatError(
-                        f"Image upload error: {body.get('msg', body)}"
-                    )
-                upload_data = body["data"]
-                uri_short = upload_data["uri"]
+        explicit_proxy = str(os.environ.get("DOUBAO_EXPLICIT_PROXY") or "").strip() or None
+
+        def _upload_image_sync():
+            from curl_cffi import requests as cr, CurlMime
+            ca_bundle = _get_ascii_ca_bundle()
+            skw: Dict[str, Any] = {
+                "impersonate": _BP_CURL_IMPERSONATE,
+                "proxy": explicit_proxy,
+                "trust_env": False,
+            }
+            if ca_bundle:
+                skw["verify"] = ca_bundle
+            mp = CurlMime()
+            mp.addpart(name="data", content_type=f"image/{ext}", filename=filename, data=image_bytes)
+            mp.addpart(name="file_type", data=ext.encode("utf-8"))
+            sess = cr.Session(**skw)
+            try:
+                r = sess.post(upload_url, headers=upload_headers, multipart=mp, timeout=60.0)
+                return r.status_code, r.text
+            finally:
+                try:
+                    mp.close()
+                except Exception:
+                    pass
+                sess.close()
+
+        st_code, raw_txt = await asyncio.to_thread(_upload_image_sync)
+        if st_code != 200:
+            raise DoubaoChatError(
+                f"Image upload failed ({st_code}): {raw_txt[:500]}"
+            )
+        body = json.loads(raw_txt)
+        if body.get("code") != 0:
+            raise DoubaoChatError(
+                f"Image upload error: {body.get('msg', body)}"
+            )
+        upload_data = body["data"]
+        uri_short = upload_data["uri"]
 
         file_url_endpoint = (
             f"{self.BASE_URL}/alice/message/get_file_url?"
@@ -4378,9 +4452,9 @@ class DoubaoChatClient:
         # msToken is optional — API works without it, and fake values
         # trigger rate limiting (710022002). Empty string is safest.
         ms_token = cookies.get("msToken", "")
-        device_id = params.get("device_id") or "714003710229497"
-        web_id = params.get("web_id") or "7604137868021548590"
-        fp = params.get("fp") or "verify_mlcfw5f7_TPq0YmFD_NrsC_4RuQ_BJPg_M5W7i58I7wV0"
+        device_id = params.get("device_id") or cookies.get("device_id") or cookies.get("_device_id") or None
+        web_id = params.get("web_id") or cookies.get("web_id") or cookies.get("_web_id") or None
+        fp = params.get("fp") or None
 
         return cls(
             cookies=cookies,

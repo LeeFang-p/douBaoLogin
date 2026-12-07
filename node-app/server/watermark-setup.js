@@ -15,7 +15,7 @@
  * 用 Node 全局 fetch 直连即可，无需浏览器通道。
  */
 
-const { buildDoubaoHeaders, absorbSetCookies } = require('./http-persona');
+const { buildDoubaoHeaders, absorbSetCookies, chromeFetch } = require('./http-persona');
 
 const BASE = 'https://www.doubao.com';
 const TIMEOUT_MS = 15000;
@@ -47,11 +47,11 @@ async function call(cookies, path, body, { log, retries = 2 } = {}) {
   let lastErr = null;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     try {
-      resp = await fetch(url, {
+      resp = await chromeFetch(url, {
         method: 'POST',
         headers: makeHeaders(cookies),
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(TIMEOUT_MS),
+        timeoutMs: TIMEOUT_MS,
       });
       absorbSetCookies(resp, cookies);
       lastErr = null;
