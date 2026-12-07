@@ -20,3 +20,7 @@ playwright>=1.40
 
 # fallback_api 无水印降级：AES-CBC 解密加密视频直链
 cryptography>=41
+
+# 画布参考音频封装为 MP4 所需的内置静态 ffmpeg（免单独配置系统 PATH）
+imageio-ffmpeg>=0.5
+certifi>=2024.0

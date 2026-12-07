@@ -490,6 +490,12 @@ class CanvasClient:
         """豆包画布原生仅支持图片(1)与视频(3)，用 ffmpeg 将音频封装为带原声音轨的 MP4 后走参考视频通道上传（限制 ≤ 5MB）。"""
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
+            try:
+                import imageio_ffmpeg
+                ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+            except Exception:
+                ffmpeg = None
+        if not ffmpeg:
             raise CanvasError("error", "未检测到 ffmpeg，无法将参考音频封装为 MP4")
         src = Path(path)
         out_mp4 = Path(tmp_dir) / f"aud_{uuid.uuid4().hex[:10]}.mp4"

@@ -24,8 +24,8 @@ if ! command -v ffmpeg >/dev/null 2>&1; then
     apt-get update && apt-get install -y ffmpeg
   fi
 fi
-python3 - <<'PY' || pip3 install -i https://pypi.tuna.tsinghua.edu.cn/simple httpx pillow aiohttp boto3 requests pycryptodome
-import httpx, PIL, aiohttp
+python3 - <<'PY' || pip3 install -i https://pypi.tuna.tsinghua.edu.cn/simple httpx pillow aiohttp boto3 requests pycryptodome curl_cffi certifi imageio-ffmpeg
+import httpx, PIL, aiohttp, curl_cffi, certifi, imageio_ffmpeg
 print("PY_DEPS_OK")
 PY
 
