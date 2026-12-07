@@ -95,11 +95,9 @@ class ResultWriter:
         os.replace(tmp, self.path)
 
 
-def image_size(path):
-    """读 PNG/JPEG/WEBP 头拿宽高，避免依赖 PIL。"""
-    try:
-        data = Path(path).read_bytes()
-    except Exception:
+def image_size_bytes(data: bytes):
+    """从内存 bytes 读 PNG/JPEG/WEBP 头拿宽高，避免依赖 PIL。"""
+    if not data:
         return 0, 0
     if data[:8] == b"\x89PNG\r\n\x1a\n":
         w, h = struct.unpack(">II", data[16:24])
@@ -119,6 +117,14 @@ def image_size(path):
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return 0, 0
     return 0, 0
+
+
+def image_size(path):
+    """读 PNG/JPEG/WEBP 文件头拿宽高，避免依赖 PIL。"""
+    try:
+        return image_size_bytes(Path(path).read_bytes())
+    except Exception:
+        return 0, 0
 
 
 class CanvasClient:
@@ -280,9 +286,12 @@ class CanvasClient:
 
     # ---------------- 素材上传 ----------------
     def upload_image(self, path):
-        """图片：prepare_upload(rt=2) → ApplyImageUpload → PUT → Commit，返回 tos uri。"""
-        data = Path(path).read_bytes()
-        name = Path(path).name
+        """从本地路径上传图片。"""
+        p = Path(path)
+        return self.upload_image_bytes(p.read_bytes(), p.name)
+
+    def upload_image_bytes(self, data: bytes, name: str):
+        """纯内存直传图片：prepare_upload(rt=2) → ApplyImageUpload → PUT → Commit，返回 tos uri。"""
         ext = name.rsplit(".", 1)[-1].lower() if "." in name else "jpg"
         crc = format(zlib.crc32(data) & 0xFFFFFFFF, "08x")
 
@@ -332,7 +341,7 @@ class CanvasClient:
         if not results or results[0].get("UriStatus") != 2000:
             raise CanvasError("error", f"CommitImageUpload 失败：{str(cj)[:300]}")
 
-        w, h = image_size(path)
+        w, h = image_size_bytes(data)
         # 注册资源：抓包里上传完必须 register 一次（scene_id=148），否则提交生成时
         # 服务端拿不到资源归属，会直接回「生成失败，请重试」
         import hashlib
@@ -362,9 +371,12 @@ class CanvasClient:
         return {"uri": store_uri, "width": w, "height": h, "name": name, "resource_id": rid}
 
     def upload_video(self, path):
-        """视频：prepare_upload(rt=4, tenant=4/scene=133) → VOD ApplyUploadInner(2020-11-19) → TOS → CommitUploadInner。"""
-        data = Path(path).read_bytes()
-        name = Path(path).name
+        """从本地路径上传视频。"""
+        p = Path(path)
+        return self.upload_video_bytes(p.read_bytes(), p.name)
+
+    def upload_video_bytes(self, data: bytes, name: str):
+        """纯内存直传视频：prepare_upload(rt=4, tenant=4/scene=133) → VOD ApplyUploadInner(2020-11-19) → TOS → CommitUploadInner。"""
         ext = name.rsplit(".", 1)[-1].lower() if "." in name else "mp4"
         crc = format(zlib.crc32(data) & 0xFFFFFFFF, "08x")
 
@@ -698,11 +710,13 @@ def main():
         item_id, version = cli.add_video_node(cws, conv, idgen, version)
         log(f"节点：{item_id}  version={version}")
 
-        # 按上传顺序汇总素材（支持本地路径 & OSS/HTTP 直链）+ SHA-256 去重 + 自动体积保护(图≤2MB/音视频≤5MB) + 并发上传 + 严格保序
-        import hashlib as _hashlib
+        # 按上传顺序汇总素材（http(s):// 走纯内存直转不落盘，限并发与单文件上限防 OOM）+ 去重 + 严格保序
+        import gc as _gc
+        import io as _io
         from concurrent.futures import ThreadPoolExecutor as _TPE
         from urllib.parse import urlparse as _urlparse
-        from media_compress import prepare_image as _prep_img, prepare_video as _prep_vid
+
+        MAX_REMOTE_MEM_BYTES = 15 * 1024 * 1024  # 单素材内存上限 15MB（4 并发峰值 < 60MB，2C2G 安全）
 
         raw_specs = []
         for spec in args.ref_media:
@@ -721,148 +735,127 @@ def main():
             if p and p.strip():
                 raw_specs.append(("audio", p.strip()))
 
-        tmp_media_dir = out_dir / ".tmp_media"
-        temp_files_to_clean = []
+        ordered_unique = []  # [(idx, kind, src)]
+        seen_keys = set()
+        for kind, raw_src in raw_specs:
+            dedup_key = f"{kind}:{raw_src}"
+            if dedup_key in seen_keys:
+                log(f"跳过重复参考素材（已去重）：[{kind}] {raw_src[:80]}")
+                continue
+            if not raw_src.lower().startswith(("http://", "https://")) and not Path(raw_src).exists():
+                log(f"参考{kind}不存在，跳过：{raw_src}")
+                continue
+            seen_keys.add(dedup_key)
+            ordered_unique.append((len(ordered_unique), kind, raw_src))
 
-        import threading as _threading
-        tmp_lock = _threading.Lock()
-
-        def _track_tmp(fp):
-            with tmp_lock:
-                temp_files_to_clean.append(fp)
-
-        def _resolve_local_and_guard(kind_, src_):
-            """若是 HTTP/OSS 直链则流式拉取到节点临时目录；再执行体积上限检查与压缩。"""
-            local_p = Path(src_)
-            if src_.lower().startswith(("http://", "https://")):
-                tmp_media_dir.mkdir(parents=True, exist_ok=True)
-                parsed_u = _urlparse(src_)
-                base_n = Path(parsed_u.path or "").name or f"remote_{kind_}.bin"
-                dst_dl = tmp_media_dir / f"dl_{uuid.uuid4().hex[:10]}_{base_n}"
-                dl_proxies = [None]
+        def _fetch_remote_bytes(kind_, url_):
+            """流式拉取远程素材到内存 bytes，严格限制最大字节数防止 OOM。"""
+            parsed_u = _urlparse(url_)
+            name_ = Path(parsed_u.path or "").name or f"remote_{kind_}.bin"
+            dl_proxies = [None]
+            try:
+                from oss_uploader import load_config as _load_oss
+                oc = _load_oss()
+                if oc.get("proxy"):
+                    dl_proxies.append(oc["proxy"])
+            except Exception:
+                pass
+            last_err = None
+            for px in dl_proxies:
+                buf = _io.BytesIO()
                 try:
-                    from oss_uploader import load_config as _load_oss
-                    oc = _load_oss()
-                    if oc.get("proxy"):
-                        dl_proxies.append(oc["proxy"])
-                except Exception:
-                    pass
-                last_err = None
-                downloaded = False
-                for px in dl_proxies:
-                    try:
-                        with httpx.Client(timeout=httpx.Timeout(120.0, connect=20.0), follow_redirects=True, proxy=px, trust_env=False) as hc:
-                            with hc.stream("GET", src_) as resp:
-                                if resp.status_code >= 300:
-                                    raise RuntimeError(f"HTTP {resp.status_code}")
-                                with dst_dl.open("wb") as f:
-                                    for chunk in resp.iter_bytes():
-                                        if chunk:
-                                            f.write(chunk)
-                        downloaded = True
-                        break
-                    except Exception as ex:
-                        last_err = ex
-                if not downloaded or not dst_dl.exists():
-                    raise CanvasError("error", f"节点拉取参考{kind_}失败({last_err})：{src_[:120]}")
-                _track_tmp(dst_dl)
-                local_p = dst_dl
-
-            if not local_p.exists():
-                return None
-
-            # 体积安全兜底：图 > 2MB 压缩，视频 > 5MB 压缩
-            if kind_ == "image":
-                r_img = _prep_img(local_p, tmp_media_dir / f"c2m_{uuid.uuid4().hex[:8]}.jpg")
-                if r_img.get("compressed"):
-                    cp = Path(r_img["path"])
-                    _track_tmp(cp)
-                    log(f"参考图自动压缩：{local_p.name} {r_img['srcSize']//1024}KB → {r_img['dstSize']//1024}KB")
-                    return cp
-            elif kind_ == "video":
-                r_vid = _prep_vid(local_p, tmp_media_dir / f"c5m_{uuid.uuid4().hex[:8]}.mp4")
-                if r_vid.get("compressed"):
-                    cp = Path(r_vid["path"])
-                    _track_tmp(cp)
-                    log(f"参考视频自动压缩：{local_p.name} {r_vid['srcSize']//1024}KB → {r_vid['dstSize']//1024}KB")
-                    return cp
-            return local_p
+                    with httpx.Client(timeout=httpx.Timeout(90.0, connect=20.0), follow_redirects=True, proxy=px, trust_env=False) as hc:
+                        with hc.stream("GET", url_) as resp:
+                            if resp.status_code >= 300:
+                                raise RuntimeError(f"HTTP {resp.status_code}")
+                            cl = int(resp.headers.get("content-length") or 0)
+                            if cl > MAX_REMOTE_MEM_BYTES:
+                                raise RuntimeError(f"体积 {cl // 1048576}MB 超过内存直转上限 {MAX_REMOTE_MEM_BYTES // 1048576}MB")
+                            total = 0
+                            for chunk in resp.iter_bytes(chunk_size=65536):
+                                if not chunk:
+                                    continue
+                                total += len(chunk)
+                                if total > MAX_REMOTE_MEM_BYTES:
+                                    raise RuntimeError(f"流式读取超过内存上限 {MAX_REMOTE_MEM_BYTES // 1048576}MB")
+                                buf.write(chunk)
+                    return buf.getvalue(), name_
+                except Exception as ex:
+                    last_err = ex
+                finally:
+                    buf.close()
+            raise CanvasError("error", f"节点拉取参考{kind_}失败({last_err})：{url_[:120]}")
 
         attachments = []
-        try:
-            ordered_unique = []  # [(idx, kind, local_path, key)]
-            seen_keys = set()
-            if raw_specs:
-                progress.write(phase="submitting", conversationId=conv, note=f"并发拉取并去重 {len(raw_specs)} 个参考素材")
-                resolved_list = [None] * len(raw_specs)
-                if len(raw_specs) == 1:
-                    resolved_list[0] = (raw_specs[0][0], raw_specs[0][1], _resolve_local_and_guard(raw_specs[0][0], raw_specs[0][1]))
-                else:
-                    def _prep_task(item):
-                        idx_, (k_, s_) = item
-                        return idx_, k_, s_, _resolve_local_and_guard(k_, s_)
-                    with _TPE(max_workers=min(6, len(raw_specs))) as pool:
-                        for idx_, k_, s_, lp_ in pool.map(_prep_task, list(enumerate(raw_specs))):
-                            resolved_list[idx_] = (k_, s_, lp_)
-                for kind, raw_src, lp in resolved_list:
-                    if not lp or not lp.exists():
-                        log(f"参考{kind}不存在，跳过：{raw_src}")
-                        continue
-                    digest = _hashlib.sha256(lp.read_bytes()).hexdigest()
-                    dedup_key = f"{kind}:{digest}"
-                    if dedup_key in seen_keys:
-                        log(f"跳过重复参考素材（已去重不重复上传）：[{kind}] {lp.name}")
-                        continue
-                    seen_keys.add(dedup_key)
-                    ordered_unique.append((len(ordered_unique), kind, str(lp), dedup_key))
+        if ordered_unique:
+            progress.write(phase="submitting", conversationId=conv, note=f"内存并发直传 {len(ordered_unique)} 个参考素材")
+            tmp_media_dir = out_dir / ".tmp_media"
 
-            if ordered_unique:
-                progress.write(phase="submitting", conversationId=conv, note=f"并发上传 {len(ordered_unique)} 个参考素材")
-
-                def _upload_one(item):
-                    idx_, kind_, path_, _key = item
-                    # 每个并发线程独立 httpx.Client，避免共享连接池线程竞争
-                    worker_cli = CanvasClient(ck, device_id, web_id, proxy=proxy_val)
-                    try:
-                        if kind_ == "image":
-                            info = worker_cli.upload_image(path_)
-                            return idx_, {
-                                "attachment_type": 1,
-                                "image": {"uri": info["uri"], "width": info["width"], "height": info["height"]},
-                            }
-                        if kind_ == "video":
-                            info = worker_cli.upload_video(path_)
-                            return idx_, {"attachment_type": 3, "video": {"vid": info["vid"]}}
-                        info = worker_cli.upload_audio_as_video(path_, tmp_media_dir)
+            def _upload_one(item):
+                idx_, kind_, src_ = item
+                worker_cli = CanvasClient(ck, device_id, web_id, proxy=proxy_val)
+                data = None
+                tmp_aud = None
+                try:
+                    is_remote = src_.lower().startswith(("http://", "https://"))
+                    if kind_ == "image":
+                        if is_remote:
+                            data, name_ = _fetch_remote_bytes("image", src_)
+                            info = worker_cli.upload_image_bytes(data, name_)
+                        else:
+                            info = worker_cli.upload_image(src_)
+                        return idx_, {
+                            "attachment_type": 1,
+                            "image": {"uri": info["uri"], "width": info["width"], "height": info["height"]},
+                        }
+                    if kind_ == "video":
+                        if is_remote:
+                            data, name_ = _fetch_remote_bytes("video", src_)
+                            info = worker_cli.upload_video_bytes(data, name_)
+                        else:
+                            info = worker_cli.upload_video(src_)
                         return idx_, {"attachment_type": 3, "video": {"vid": info["vid"]}}
-                    finally:
+                    if is_remote:
+                        data, name_ = _fetch_remote_bytes("audio", src_)
+                        tmp_media_dir.mkdir(parents=True, exist_ok=True)
+                        tmp_aud = tmp_media_dir / f"audin_{uuid.uuid4().hex[:8]}_{name_}"
+                        tmp_aud.write_bytes(data)
+                        del data
+                        data = None
+                        info = worker_cli.upload_audio_as_video(str(tmp_aud), tmp_media_dir)
+                    else:
+                        info = worker_cli.upload_audio_as_video(src_, tmp_media_dir)
+                    return idx_, {"attachment_type": 3, "video": {"vid": info["vid"]}}
+                finally:
+                    if data is not None:
+                        del data
+                    if tmp_aud is not None:
                         try:
-                            worker_cli.http.close()
+                            tmp_aud.unlink(missing_ok=True)
                         except Exception:
                             pass
+                    try:
+                        worker_cli.http.close()
+                    except Exception:
+                        pass
 
-                results_by_idx = {}
-                max_w = min(4, len(ordered_unique))
-                if max_w <= 1:
-                    idx_, att_ = _upload_one(ordered_unique[0])
-                    results_by_idx[idx_] = att_
-                else:
-                    with _TPE(max_workers=max_w) as pool:
-                        futs = [pool.submit(_upload_one, it) for it in ordered_unique]
-                        for fut in futs:
-                            idx_, att_ = fut.result()
-                            results_by_idx[idx_] = att_
+            results_by_idx = {}
+            max_w = min(4, len(ordered_unique))
+            if max_w <= 1:
+                idx_, att_ = _upload_one(ordered_unique[0])
+                results_by_idx[idx_] = att_
+            else:
+                with _TPE(max_workers=max_w) as pool:
+                    futs = [pool.submit(_upload_one, it) for it in ordered_unique]
+                    for fut in futs:
+                        idx_, att_ = fut.result()
+                        results_by_idx[idx_] = att_
 
-                for i in range(len(ordered_unique)):
-                    if i in results_by_idx:
-                        attachments.append(results_by_idx[i])
-                log(f"参考素材并发上传完成：{len(attachments)} 个（严格保序，已去重）")
-        finally:
-            for tf in temp_files_to_clean:
-                try:
-                    tf.unlink(missing_ok=True)
-                except Exception:
-                    pass
+            for i in range(len(ordered_unique)):
+                if i in results_by_idx:
+                    attachments.append(results_by_idx[i])
+            _gc.collect()
+            log(f"参考素材并发上传完成：{len(attachments)} 个（纯内存直转，严格保序，已回收）")
 
         sub = cli.submit(cws, conv, item_id, version, args.prompt,
                          args.model, args.duration, args.ratio, attachments)
