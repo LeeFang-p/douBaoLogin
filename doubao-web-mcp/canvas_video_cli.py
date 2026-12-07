@@ -724,6 +724,13 @@ def main():
         tmp_media_dir = out_dir / ".tmp_media"
         temp_files_to_clean = []
 
+        import threading as _threading
+        tmp_lock = _threading.Lock()
+
+        def _track_tmp(fp):
+            with tmp_lock:
+                temp_files_to_clean.append(fp)
+
         def _resolve_local_and_guard(kind_, src_):
             """若是 HTTP/OSS 直链则流式拉取到节点临时目录；再执行体积上限检查与压缩。"""
             local_p = Path(src_)
@@ -758,7 +765,7 @@ def main():
                         last_err = ex
                 if not downloaded or not dst_dl.exists():
                     raise CanvasError("error", f"节点拉取参考{kind_}失败({last_err})：{src_[:120]}")
-                temp_files_to_clean.append(dst_dl)
+                _track_tmp(dst_dl)
                 local_p = dst_dl
 
             if not local_p.exists():
@@ -769,14 +776,14 @@ def main():
                 r_img = _prep_img(local_p, tmp_media_dir / f"c2m_{uuid.uuid4().hex[:8]}.jpg")
                 if r_img.get("compressed"):
                     cp = Path(r_img["path"])
-                    temp_files_to_clean.append(cp)
+                    _track_tmp(cp)
                     log(f"参考图自动压缩：{local_p.name} {r_img['srcSize']//1024}KB → {r_img['dstSize']//1024}KB")
                     return cp
             elif kind_ == "video":
                 r_vid = _prep_vid(local_p, tmp_media_dir / f"c5m_{uuid.uuid4().hex[:8]}.mp4")
                 if r_vid.get("compressed"):
                     cp = Path(r_vid["path"])
-                    temp_files_to_clean.append(cp)
+                    _track_tmp(cp)
                     log(f"参考视频自动压缩：{local_p.name} {r_vid['srcSize']//1024}KB → {r_vid['dstSize']//1024}KB")
                     return cp
             return local_p
@@ -786,19 +793,28 @@ def main():
             ordered_unique = []  # [(idx, kind, local_path, key)]
             seen_keys = set()
             if raw_specs:
-                progress.write(phase="submitting", conversationId=conv, note=f"准备并去重 {len(raw_specs)} 个参考素材")
-            for kind, raw_src in raw_specs:
-                lp = _resolve_local_and_guard(kind, raw_src)
-                if not lp or not lp.exists():
-                    log(f"参考{kind}不存在，跳过：{raw_src}")
-                    continue
-                digest = _hashlib.sha256(lp.read_bytes()).hexdigest()
-                dedup_key = f"{kind}:{digest}"
-                if dedup_key in seen_keys:
-                    log(f"跳过重复参考素材（已去重不重复上传）：[{kind}] {lp.name}")
-                    continue
-                seen_keys.add(dedup_key)
-                ordered_unique.append((len(ordered_unique), kind, str(lp), dedup_key))
+                progress.write(phase="submitting", conversationId=conv, note=f"并发拉取并去重 {len(raw_specs)} 个参考素材")
+                resolved_list = [None] * len(raw_specs)
+                if len(raw_specs) == 1:
+                    resolved_list[0] = (raw_specs[0][0], raw_specs[0][1], _resolve_local_and_guard(raw_specs[0][0], raw_specs[0][1]))
+                else:
+                    def _prep_task(item):
+                        idx_, (k_, s_) = item
+                        return idx_, k_, s_, _resolve_local_and_guard(k_, s_)
+                    with _TPE(max_workers=min(6, len(raw_specs))) as pool:
+                        for idx_, k_, s_, lp_ in pool.map(_prep_task, list(enumerate(raw_specs))):
+                            resolved_list[idx_] = (k_, s_, lp_)
+                for kind, raw_src, lp in resolved_list:
+                    if not lp or not lp.exists():
+                        log(f"参考{kind}不存在，跳过：{raw_src}")
+                        continue
+                    digest = _hashlib.sha256(lp.read_bytes()).hexdigest()
+                    dedup_key = f"{kind}:{digest}"
+                    if dedup_key in seen_keys:
+                        log(f"跳过重复参考素材（已去重不重复上传）：[{kind}] {lp.name}")
+                        continue
+                    seen_keys.add(dedup_key)
+                    ordered_unique.append((len(ordered_unique), kind, str(lp), dedup_key))
 
             if ordered_unique:
                 progress.write(phase="submitting", conversationId=conv, note=f"并发上传 {len(ordered_unique)} 个参考素材")
