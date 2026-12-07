@@ -73,6 +73,7 @@ const DEFAULT_CFG = {
   canvasRatio: '16:9',
   canvasUseRefImage: true,
   canvasUseRefVideo: true,
+  canvasUseRefAudio: true,
   canvasPollIntervalSec: 10,
   canvasPollTimeoutSec: 900,
 };
@@ -1046,25 +1047,35 @@ class VideoGenerator {
         '--result', resultFile,
         '--proxy', 'direct',
       );
-      // 参考素材：任务参数（params.refImages/refImage）或 materials 里的本地图片路径，按设置开关决定是否上送
+      // 参考素材：按 task.materials 的上传先后顺序提取 image/video/audio，再合并 params.ref*，去重保序传入 --ref-media
       const p = task.params || {};
-      const matImages = Array.isArray(task.materials)
-        ? task.materials.filter((m) => m && m.type === 'image' && m.url && !/^https?:\/\//i.test(m.url)).map((m) => m.url)
-        : [];
-      const refImages = [...new Set([
-        ...(Array.isArray(p.refImages) ? p.refImages : []),
-        ...(p.refImage ? [p.refImage] : []),
-        ...matImages,
-      ].map((x) => String(x || '').trim()).filter(Boolean))];
-      const refVideos = []
-        .concat(Array.isArray(p.refVideos) ? p.refVideos : [])
-        .concat(p.refVideo ? [p.refVideo] : []);
-      if (cfg.canvasUseRefImage !== false) {
-        for (const f of refImages) if (f) args.push('--ref-image', String(f));
+      const orderedMedia = [];
+      const seenMedia = new Set();
+      const pushMedia = (kind, rawPath) => {
+        const s = String(rawPath || '').trim();
+        if (!s || /^https?:\/\//i.test(s)) return;
+        if (kind === 'image' && cfg.canvasUseRefImage === false) return;
+        if (kind === 'video' && cfg.canvasUseRefVideo === false) return;
+        if (kind === 'audio' && cfg.canvasUseRefAudio === false) return;
+        const key = `${kind}:${s}`;
+        if (seenMedia.has(key)) return;
+        seenMedia.add(key);
+        orderedMedia.push(`${kind}:${s}`);
+      };
+      if (Array.isArray(task.materials)) {
+        for (const m of task.materials) {
+          if (!m || !m.url) continue;
+          const t = m.type === 'video' ? 'video' : m.type === 'audio' ? 'audio' : 'image';
+          pushMedia(t, m.url);
+        }
       }
-      if (cfg.canvasUseRefVideo !== false) {
-        for (const f of refVideos) if (f) args.push('--ref-video', String(f));
-      }
+      for (const f of (Array.isArray(p.refImages) ? p.refImages : [])) pushMedia('image', f);
+      if (p.refImage) pushMedia('image', p.refImage);
+      for (const f of (Array.isArray(p.refVideos) ? p.refVideos : [])) pushMedia('video', f);
+      if (p.refVideo) pushMedia('video', p.refVideo);
+      for (const f of (Array.isArray(p.refAudios) ? p.refAudios : [])) pushMedia('audio', f);
+      if (p.refAudio) pushMedia('audio', p.refAudio);
+      for (const spec of orderedMedia) args.push('--ref-media', spec);
     } else {
       args.push(
         '--cookies', cookieFile,

@@ -249,6 +249,8 @@ function normalizeParams(input) {
   if (Array.isArray(src.refImages)) out.refImages = src.refImages.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 10);
   if (src.refVideo) out.refVideo = String(src.refVideo).slice(0, 2000);
   if (Array.isArray(src.refVideos)) out.refVideos = src.refVideos.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 10);
+  if (src.refAudio) out.refAudio = String(src.refAudio).slice(0, 2000);
+  if (Array.isArray(src.refAudios)) out.refAudios = src.refAudios.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 10);
   if (src.extra && typeof src.extra === 'object') out.extra = src.extra;
   return out;
 }

@@ -31,6 +31,7 @@ const DEFAULTS = Object.freeze({
   canvasRatio: '16:9',
   canvasUseRefImage: true,    // 任务带参考图时是否上送到画布
   canvasUseRefVideo: true,    // 任务带参考视频时是否上送到画布
+  canvasUseRefAudio: true,    // 任务带参考音频时是否自动转 MP4 走参考视频通道上送
   canvasPollIntervalSec: 10,  // 轮询 doc/get 间隔
   canvasPollTimeoutSec: 900,  // 单任务最长等待出片
 });
@@ -52,7 +53,7 @@ const ENUMS = {
   canvasRatio: ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'],
 };
 
-const BOOLS = ['conciseLogs', 'canvasUseRefImage', 'canvasUseRefVideo'];
+const BOOLS = ['conciseLogs', 'canvasUseRefImage', 'canvasUseRefVideo', 'canvasUseRefAudio'];
 
 function normalize(input) {
   const src = input && typeof input === 'object' ? input : {};

@@ -362,9 +362,10 @@ class CanvasClient:
         return {"uri": store_uri, "width": w, "height": h, "name": name, "resource_id": rid}
 
     def upload_video(self, path):
-        """视频：prepare_upload(rt=4, tenant=4/scene=133) → VOD ApplyUpload → PUT → Commit。"""
+        """视频：prepare_upload(rt=4, tenant=4/scene=133) → VOD ApplyUploadInner(2020-11-19) → TOS → CommitUploadInner。"""
         data = Path(path).read_bytes()
         name = Path(path).name
+        ext = name.rsplit(".", 1)[-1].lower() if "." in name else "mp4"
         crc = format(zlib.crc32(data) & 0xFFFFFFFF, "08x")
 
         j = self.post("/alice/resource/prepare_upload",
@@ -375,24 +376,32 @@ class CanvasClient:
         tok = d["upload_auth_token"]
 
         apply_url = (
-            f"{BASE}/top/v1?Action=ApplyUpload&Version=2021-01-01"
-            f"&ServiceId={service_id}&FileSize={len(data)}&FileType=video"
+            f"https://vod.bytedanceapi.com/?Action=ApplyUploadInner&Version=2020-11-19"
+            f"&SpaceName={service_id}&FileType=video&IsInner=1"
+            f"&FileSize={len(data)}&FileExtension=.{ext}"
         )
-        r = self.http.get(apply_url, headers=self._aws_headers("GET", apply_url, "", tok))
+        r = self.http.get(apply_url, headers=self._aws_headers("GET", apply_url, "", tok, service="vod"))
         body = r.json()
         res = body.get("Result")
         if not res:
             err = (body.get("ResponseMetadata") or {}).get("Error") or {}
-            raise CanvasError("error", f"ApplyUpload(video) 失败：{err.get('Code')} {err.get('Message')}")
-        store_uri = res.get("StoreUri") or (res.get("InnerUploadAddress") or {}).get("StoreInfos", [{}])[0].get("StoreUri")
-        session_key = res.get("SessionKey")
-        auth = res.get("Auth") or (res.get("InnerUploadAddress") or {}).get("StoreInfos", [{}])[0].get("Auth")
-        hosts = res.get("UploadHosts") or ["vodupload.com"]
+            raise CanvasError("error", f"ApplyUploadInner(video) 失败：{err.get('Code')} {err.get('Message')}")
+        inner = res.get("InnerUploadAddress") or {}
+        nodes = inner.get("UploadNodes") or []
+        if not nodes:
+            raise CanvasError("error", f"ApplyUploadInner(video) 无 UploadNodes：{str(body)[:300]}")
+        node = nodes[0]
+        store = (node.get("StoreInfos") or [{}])[0]
+        store_uri = store.get("StoreUri") or ""
+        auth = store.get("Auth") or ""
+        session_key = node.get("SessionKey") or ""
+        host = node.get("UploadHost") or "tos-cn-v-3640cb.snssdk.com"
+        pre_vid = node.get("Vid") or ""
 
         up = self.http.post(
-            f"https://{hosts[0]}/upload/v1/{store_uri}",
+            f"https://{host}/upload/v1/{store_uri}",
             content=data,
-            headers={"Authorization": auth or "", "Content-CRC32": crc},
+            headers={"Authorization": auth, "Content-CRC32": crc},
             timeout=httpx.Timeout(600.0, connect=30.0),
         )
         try:
@@ -402,22 +411,78 @@ class CanvasClient:
         if upj.get("code") not in (2000, 0):
             raise CanvasError("error", f"VOD 上传失败：{upj.get('message', upj)}")
 
-        commit_url = f"{BASE}/top/v1?Action=CommitUpload&Version=2021-01-01&ServiceId={service_id}"
-        cbody = json.dumps({"SessionKey": session_key})
-        hh = self._aws_headers("POST", commit_url, cbody, tok)
+        commit_url = f"https://vod.bytedanceapi.com/?Action=CommitUploadInner&Version=2020-11-19&SpaceName={service_id}"
+        cbody = json.dumps({"SessionKey": session_key, "Functions": []})
+        hh = self._aws_headers("POST", commit_url, cbody, tok, service="vod")
         hh["Content-Type"] = "application/json"
         cr = self.http.post(commit_url, content=cbody, headers=hh)
         cj = cr.json()
-        vid = (((cj.get("Result") or {}).get("Results") or [{}])[0] or {}).get("Vid") or ""
+        results = (cj.get("Result") or {}).get("Results") or []
+        vid = (results[0].get("Vid") if results else "") or pre_vid
         if not vid:
-            # 兜底：从 store_uri 里推 vid
-            vid = (store_uri or "").rsplit("/", 1)[-1]
-        log(f"视频已上传：vid={vid}")
+            raise CanvasError("error", f"CommitUploadInner(video) 失败：{str(cj)[:300]}")
+        log(f"视频已上传：vid={vid} ({name})")
         return {"vid": vid, "store_uri": store_uri, "name": name}
 
-    def _aws_headers(self, method, url, body, tok):
-        from doubao_client import _aws_sign_v4  # 复用现有的 AWS V4 签名
-        return _aws_sign_v4(method, url, body, tok["access_key"], tok["secret_key"], tok["session_token"])
+    def upload_audio_as_video(self, path, tmp_dir):
+        """豆包画布原生仅支持图片(1)与视频(3)，用 ffmpeg 将音频封装为带原声音轨的 MP4 后走参考视频通道上传。"""
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            raise CanvasError("error", "未检测到 ffmpeg，无法将参考音频封装为 MP4")
+        src = Path(path)
+        out_mp4 = Path(tmp_dir) / f"aud_{uuid.uuid4().hex[:10]}.mp4"
+        out_mp4.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            ffmpeg, "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=black:s=640x360:r=15",
+            "-i", str(src),
+            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k",
+            "-shortest", "-movflags", "+faststart",
+            str(out_mp4),
+        ]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if p.returncode != 0 or not out_mp4.exists():
+            raise CanvasError("error", f"参考音频转封装 MP4 失败：{(p.stderr or '')[:300]}")
+        try:
+            info = self.upload_video(str(out_mp4))
+            log(f"参考音频已封装并上传：{src.name} -> vid={info['vid']}")
+            return info
+        finally:
+            try:
+                out_mp4.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    def _aws_headers(self, method, url, body, tok, service="imagex", region="cn-north-1"):
+        if service == "imagex":
+            from doubao_client import _aws_sign_v4  # 复用现有的 AWS V4 签名
+            return _aws_sign_v4(method, url, body, tok["access_key"], tok["secret_key"], tok["session_token"])
+        import datetime, hashlib, hmac
+        from urllib.parse import urlparse, parse_qsl, quote
+        u = urlparse(url)
+        now = datetime.datetime.now(datetime.timezone.utc)
+        amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+        date_stamp = now.strftime("%Y%m%d")
+        payload_hash = hashlib.sha256((body or "").encode("utf-8")).hexdigest()
+        qs_pairs = sorted(parse_qsl(u.query, keep_blank_values=True))
+        canon_qs = "&".join(f"{quote(k, safe='-_.~')}={quote(v, safe='-_.~')}" for k, v in qs_pairs)
+        canon_headers = f"x-amz-date:{amz_date}\nx-amz-security-token:{tok['session_token']}\n"
+        signed_headers = "x-amz-date;x-amz-security-token"
+        canon_req = "\n".join([method.upper(), u.path or "/", canon_qs, canon_headers, signed_headers, payload_hash])
+        cred_scope = f"{date_stamp}/{region}/{service}/aws4_request"
+        str_to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, cred_scope, hashlib.sha256(canon_req.encode()).hexdigest()])
+        def _h(k, m): return hmac.new(k, m.encode("utf-8"), hashlib.sha256).digest()
+        k_date = _h(("AWS4" + tok["secret_key"]).encode("utf-8"), date_stamp)
+        k_region = _h(k_date, region)
+        k_service = _h(k_region, service)
+        k_sign = _h(k_service, "aws4_request")
+        sig = hmac.new(k_sign, str_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+        return {
+            "X-Amz-Date": amz_date,
+            "X-Amz-Security-Token": tok["session_token"],
+            "Authorization": f"AWS4-HMAC-SHA256 Credential={tok['access_key']}/{cred_scope}, SignedHeaders={signed_headers}, Signature={sig}",
+        }
 
     # ---------------- 提交与轮询 ----------------
     def submit(self, cws, conv, item_id, version, prompt, model, duration, ratio, attachments):
@@ -555,8 +620,10 @@ def main():
     ap.add_argument("--web-id", default="")
     ap.add_argument("--proxy", default="")
     ap.add_argument("--poll-interval", type=int, default=10)
+    ap.add_argument("--ref-media", action="append", default=[], help="保序参考素材，格式 image:路径 / video:路径 / audio:路径，可多次")
     ap.add_argument("--ref-image", action="append", default=[], help="参考图路径，可多次")
     ap.add_argument("--ref-video", action="append", default=[], help="参考视频路径，可多次")
+    ap.add_argument("--ref-audio", action="append", default=[], help="参考音频路径（自动封装 MP4 走参考视频通道），可多次")
     # 雨云 OSS 托管（与 video_generate_cli.py 对齐）：不传参则读 oss-config.json
     ap.add_argument("--oss-endpoint", default="", help="OSS 端点，缺省读 oss-config.json")
     ap.add_argument("--oss-bucket", default="")
@@ -625,20 +692,85 @@ def main():
         item_id, version = cli.add_video_node(cws, conv, idgen, version)
         log(f"节点：{item_id}  version={version}")
 
-        attachments = []
+        # 按上传顺序汇总素材 + 内容 SHA-256 去重（绝不重复上传）+ 并发上传 + 严格按原序组装 attachments
+        import hashlib as _hashlib
+        from concurrent.futures import ThreadPoolExecutor as _TPE
+
+        raw_specs = []
+        for spec in args.ref_media:
+            if ":" in spec:
+                k, p = spec.split(":", 1)
+                k = k.strip().lower()
+                if k in ("image", "video", "audio") and p.strip():
+                    raw_specs.append((k, p.strip()))
         for p in args.ref_image:
-            if not Path(p).exists():
-                log(f"参考图不存在，跳过：{p}")
-                continue
-            info = cli.upload_image(p)
-            attachments.append({"attachment_type": 1,
-                                "image": {"uri": info["uri"], "width": info["width"], "height": info["height"]}})
+            if p and p.strip():
+                raw_specs.append(("image", p.strip()))
         for p in args.ref_video:
-            if not Path(p).exists():
-                log(f"参考视频不存在，跳过：{p}")
+            if p and p.strip():
+                raw_specs.append(("video", p.strip()))
+        for p in args.ref_audio:
+            if p and p.strip():
+                raw_specs.append(("audio", p.strip()))
+
+        ordered_unique = []  # [(idx, kind, path, key)]
+        seen_keys = set()
+        for kind, p in raw_specs:
+            fp = Path(p)
+            if not fp.exists():
+                log(f"参考{kind}不存在，跳过：{p}")
                 continue
-            info = cli.upload_video(p)
-            attachments.append({"attachment_type": 2, "video": {"vid": info["vid"]}})
+            digest = _hashlib.sha256(fp.read_bytes()).hexdigest()
+            dedup_key = f"{kind}:{digest}"
+            if dedup_key in seen_keys:
+                log(f"跳过重复参考素材（已去重不重复上传）：[{kind}] {fp.name}")
+                continue
+            seen_keys.add(dedup_key)
+            ordered_unique.append((len(ordered_unique), kind, str(fp), dedup_key))
+
+        attachments = []
+        if ordered_unique:
+            progress.write(phase="submitting", conversationId=conv, note=f"并发上传 {len(ordered_unique)} 个参考素材")
+            tmp_media_dir = out_dir / ".tmp_media"
+
+            def _upload_one(item):
+                idx_, kind_, path_, _key = item
+                # 每个并发线程独立 httpx.Client，避免共享连接池线程竞争
+                worker_cli = CanvasClient(ck, device_id, web_id, proxy=proxy_val)
+                try:
+                    if kind_ == "image":
+                        info = worker_cli.upload_image(path_)
+                        return idx_, {
+                            "attachment_type": 1,
+                            "image": {"uri": info["uri"], "width": info["width"], "height": info["height"]},
+                        }
+                    if kind_ == "video":
+                        info = worker_cli.upload_video(path_)
+                        return idx_, {"attachment_type": 3, "video": {"vid": info["vid"]}}
+                    info = worker_cli.upload_audio_as_video(path_, tmp_media_dir)
+                    return idx_, {"attachment_type": 3, "video": {"vid": info["vid"]}}
+                finally:
+                    try:
+                        worker_cli.http.close()
+                    except Exception:
+                        pass
+
+            results_by_idx = {}
+            max_w = min(4, len(ordered_unique))
+            if max_w <= 1:
+                idx_, att_ = _upload_one(ordered_unique[0])
+                results_by_idx[idx_] = att_
+            else:
+                with _TPE(max_workers=max_w) as pool:
+                    futs = [pool.submit(_upload_one, it) for it in ordered_unique]
+                    for fut in futs:
+                        idx_, att_ = fut.result()
+                        results_by_idx[idx_] = att_
+
+            for i in range(len(ordered_unique)):
+                if i in results_by_idx:
+                    attachments.append(results_by_idx[i])
+            log(f"参考素材并发上传完成：{len(attachments)} 个（严格保序，已去重）")
 
         sub = cli.submit(cws, conv, item_id, version, args.prompt,
                          args.model, args.duration, args.ratio, attachments)

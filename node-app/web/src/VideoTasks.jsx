@@ -1437,10 +1437,60 @@ export default function VideoTasksView() {
             {(fields, { add, remove }) => (
               <div className="vt-form-materials">
                 <div className="vt-form-materials-head">
-                  <span>素材来源（可选）</span>
-                  <Button type="dashed" size="small" icon={<PlusOutlined />} onClick={() => add({ type: 'image' })}>
-                    添加素材
-                  </Button>
+                  <span>参考素材（图片 / 视频 / 音频，按顺序并发上传且自动去重）</span>
+                  <Space size={6}>
+                    <Button
+                      type="primary"
+                      ghost
+                      size="small"
+                      icon={<PlusOutlined />}
+                      onClick={() => {
+                        const input = document.createElement('input');
+                        input.type = 'file';
+                        input.multiple = true;
+                        input.accept = 'image/*,video/*,audio/*,.mp4,.mov,.webm,.mp3,.wav,.m4a,.aac,.flac';
+                        input.onchange = async () => {
+                          const files = Array.from(input.files || []);
+                          if (!files.length) return;
+                          const hide = message.loading(`正在上传 ${files.length} 个素材...`, 0);
+                          try {
+                            const uploaded = await Promise.all(
+                              files.map(async (file) => {
+                                const resp = await fetch(`/api/materials/upload?filename=${encodeURIComponent(file.name)}`, {
+                                  method: 'POST',
+                                  headers: { 'Content-Type': 'application/octet-stream' },
+                                  body: file,
+                                });
+                                const data = await resp.json();
+                                if (!resp.ok || !data.ok) throw new Error(data.error || `上传失败：${file.name}`);
+                                return data;
+                              }),
+                            );
+                            const current = form.getFieldValue('materials') || [];
+                            const existingUrls = new Set(current.map((m) => m && m.url).filter(Boolean));
+                            let added = 0;
+                            for (const item of uploaded) {
+                              if (existingUrls.has(item.url)) continue;
+                              existingUrls.add(item.url);
+                              add({ type: item.type, name: item.name, url: item.url });
+                              added += 1;
+                            }
+                            message.success(added < uploaded.length ? `已添加 ${added} 个素材（自动跳过 ${uploaded.length - added} 个重复文件）` : `已上传并添加 ${added} 个素材`);
+                          } catch (err) {
+                            message.error(err.message || '素材上传失败');
+                          } finally {
+                            hide();
+                          }
+                        };
+                        input.click();
+                      }}
+                    >
+                      选择本地文件
+                    </Button>
+                    <Button type="dashed" size="small" icon={<PlusOutlined />} onClick={() => add({ type: 'image' })}>
+                      手动填路径
+                    </Button>
+                  </Space>
                 </div>
                 {fields.map((field) => (
                   <Space key={field.key} align="baseline" className="vt-form-material">

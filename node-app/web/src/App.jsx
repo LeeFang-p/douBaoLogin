@@ -3167,7 +3167,16 @@ function MainWorkspace({ authUser, onLogout }) {
                       name="canvasUseRefVideo"
                       valuePropName="checked"
                       className="grid-item"
-                      tooltip="任务带参考视频时是否上传到 VOD 并作为 attachment_type=2 附带"
+                      tooltip="任务带参考视频时是否上传到 VOD 并作为 attachment_type=3 附带"
+                    >
+                      <Switch checkedChildren="上送" unCheckedChildren="忽略" />
+                    </Form.Item>
+                    <Form.Item
+                      label="上送参考音频"
+                      name="canvasUseRefAudio"
+                      valuePropName="checked"
+                      className="grid-item"
+                      tooltip="任务带参考音频时是否自动用 ffmpeg 封装为 MP4 走参考视频通道（attachment_type=3）上送"
                     >
                       <Switch checkedChildren="上送" unCheckedChildren="忽略" />
                     </Form.Item>

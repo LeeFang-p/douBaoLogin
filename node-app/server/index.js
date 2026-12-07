@@ -1715,6 +1715,43 @@ app.post(
   }),
 );
 
+// 本地参考素材上传（图片 / 视频 / 音频）：按内容 SHA-256 去重落盘到 doubao_output/.materials，返回本地绝对路径。
+const MATERIALS_DIR = path.resolve(__dirname, '..', '..', 'doubao_output', '.materials');
+app.post(
+  '/api/materials/upload',
+  express.raw({ type: '*/*', limit: '200mb' }),
+  asyncRoute(async (req, res) => {
+    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (!buf.length) {
+      return res.status(400).json({ ok: false, error: '上传文件为空' });
+    }
+    const rawName = String(req.query.filename || req.headers['x-filename'] || 'material.bin');
+    let decodedName = rawName;
+    try { decodedName = decodeURIComponent(rawName); } catch {}
+    const safeName = path.basename(decodedName).replace(/[^\w.\-\u4e00-\u9fa5]/g, '_').slice(0, 80) || 'material.bin';
+    const ext = path.extname(safeName).toLowerCase();
+    const type = /\.(mp4|mov|webm|mkv|avi)$/i.test(ext)
+      ? 'video'
+      : /\.(mp3|wav|m4a|aac|flac|ogg|wma)$/i.test(ext)
+        ? 'audio'
+        : 'image';
+    const hash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
+    await fsp.mkdir(MATERIALS_DIR, { recursive: true });
+    const filePath = path.join(MATERIALS_DIR, `${hash}_${safeName}`);
+    if (!fs.existsSync(filePath)) {
+      await fsp.writeFile(filePath, buf);
+    }
+    res.json({
+      ok: true,
+      type,
+      name: safeName,
+      url: filePath,
+      size: buf.length,
+      sha256: hash,
+    });
+  }),
+);
+
 // 元数据接口：只返回筛选选项 / 阶段定义 / 分页配置 / 去水印契约，不含任何统计汇总。
 app.get(
   '/api/video-tasks/meta',
