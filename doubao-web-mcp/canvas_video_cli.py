@@ -425,19 +425,25 @@ class CanvasClient:
         return {"vid": vid, "store_uri": store_uri, "name": name}
 
     def upload_audio_as_video(self, path, tmp_dir):
-        """豆包画布原生仅支持图片(1)与视频(3)，用 ffmpeg 将音频封装为带原声音轨的 MP4 后走参考视频通道上传。"""
+        """豆包画布原生仅支持图片(1)与视频(3)，用 ffmpeg 将音频封装为带原声音轨的 MP4 后走参考视频通道上传（限制 ≤ 5MB）。"""
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
             raise CanvasError("error", "未检测到 ffmpeg，无法将参考音频封装为 MP4")
         src = Path(path)
         out_mp4 = Path(tmp_dir) / f"aud_{uuid.uuid4().hex[:10]}.mp4"
         out_mp4.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            from media_compress import probe_duration_sec, MEDIA_MAX_BYTES
+            dur = probe_duration_sec(src) or 15.0
+            a_kbps = max(48, min(128, int((MEDIA_MAX_BYTES * 8 * 0.65) / max(1.0, dur) / 1000)))
+        except Exception:
+            a_kbps = 96
         cmd = [
             ffmpeg, "-y", "-loglevel", "error",
             "-f", "lavfi", "-i", "color=c=black:s=640x360:r=15",
             "-i", str(src),
             "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "128k",
+            "-c:a", "aac", "-b:a", f"{a_kbps}k",
             "-shortest", "-movflags", "+faststart",
             str(out_mp4),
         ]
@@ -692,9 +698,11 @@ def main():
         item_id, version = cli.add_video_node(cws, conv, idgen, version)
         log(f"节点：{item_id}  version={version}")
 
-        # 按上传顺序汇总素材 + 内容 SHA-256 去重（绝不重复上传）+ 并发上传 + 严格按原序组装 attachments
+        # 按上传顺序汇总素材（支持本地路径 & OSS/HTTP 直链）+ SHA-256 去重 + 自动体积保护(图≤2MB/音视频≤5MB) + 并发上传 + 严格保序
         import hashlib as _hashlib
         from concurrent.futures import ThreadPoolExecutor as _TPE
+        from urllib.parse import urlparse as _urlparse
+        from media_compress import prepare_image as _prep_img, prepare_video as _prep_vid
 
         raw_specs = []
         for spec in args.ref_media:
@@ -713,64 +721,132 @@ def main():
             if p and p.strip():
                 raw_specs.append(("audio", p.strip()))
 
-        ordered_unique = []  # [(idx, kind, path, key)]
-        seen_keys = set()
-        for kind, p in raw_specs:
-            fp = Path(p)
-            if not fp.exists():
-                log(f"参考{kind}不存在，跳过：{p}")
-                continue
-            digest = _hashlib.sha256(fp.read_bytes()).hexdigest()
-            dedup_key = f"{kind}:{digest}"
-            if dedup_key in seen_keys:
-                log(f"跳过重复参考素材（已去重不重复上传）：[{kind}] {fp.name}")
-                continue
-            seen_keys.add(dedup_key)
-            ordered_unique.append((len(ordered_unique), kind, str(fp), dedup_key))
+        tmp_media_dir = out_dir / ".tmp_media"
+        temp_files_to_clean = []
+
+        def _resolve_local_and_guard(kind_, src_):
+            """若是 HTTP/OSS 直链则流式拉取到节点临时目录；再执行体积上限检查与压缩。"""
+            local_p = Path(src_)
+            if src_.lower().startswith(("http://", "https://")):
+                tmp_media_dir.mkdir(parents=True, exist_ok=True)
+                parsed_u = _urlparse(src_)
+                base_n = Path(parsed_u.path or "").name or f"remote_{kind_}.bin"
+                dst_dl = tmp_media_dir / f"dl_{uuid.uuid4().hex[:10]}_{base_n}"
+                dl_proxies = [None]
+                try:
+                    from oss_uploader import load_config as _load_oss
+                    oc = _load_oss()
+                    if oc.get("proxy"):
+                        dl_proxies.append(oc["proxy"])
+                except Exception:
+                    pass
+                last_err = None
+                downloaded = False
+                for px in dl_proxies:
+                    try:
+                        with httpx.Client(timeout=httpx.Timeout(120.0, connect=20.0), follow_redirects=True, proxy=px, trust_env=False) as hc:
+                            with hc.stream("GET", src_) as resp:
+                                if resp.status_code >= 300:
+                                    raise RuntimeError(f"HTTP {resp.status_code}")
+                                with dst_dl.open("wb") as f:
+                                    for chunk in resp.iter_bytes():
+                                        if chunk:
+                                            f.write(chunk)
+                        downloaded = True
+                        break
+                    except Exception as ex:
+                        last_err = ex
+                if not downloaded or not dst_dl.exists():
+                    raise CanvasError("error", f"节点拉取参考{kind_}失败({last_err})：{src_[:120]}")
+                temp_files_to_clean.append(dst_dl)
+                local_p = dst_dl
+
+            if not local_p.exists():
+                return None
+
+            # 体积安全兜底：图 > 2MB 压缩，视频 > 5MB 压缩
+            if kind_ == "image":
+                r_img = _prep_img(local_p, tmp_media_dir / f"c2m_{uuid.uuid4().hex[:8]}.jpg")
+                if r_img.get("compressed"):
+                    cp = Path(r_img["path"])
+                    temp_files_to_clean.append(cp)
+                    log(f"参考图自动压缩：{local_p.name} {r_img['srcSize']//1024}KB → {r_img['dstSize']//1024}KB")
+                    return cp
+            elif kind_ == "video":
+                r_vid = _prep_vid(local_p, tmp_media_dir / f"c5m_{uuid.uuid4().hex[:8]}.mp4")
+                if r_vid.get("compressed"):
+                    cp = Path(r_vid["path"])
+                    temp_files_to_clean.append(cp)
+                    log(f"参考视频自动压缩：{local_p.name} {r_vid['srcSize']//1024}KB → {r_vid['dstSize']//1024}KB")
+                    return cp
+            return local_p
 
         attachments = []
-        if ordered_unique:
-            progress.write(phase="submitting", conversationId=conv, note=f"并发上传 {len(ordered_unique)} 个参考素材")
-            tmp_media_dir = out_dir / ".tmp_media"
+        try:
+            ordered_unique = []  # [(idx, kind, local_path, key)]
+            seen_keys = set()
+            if raw_specs:
+                progress.write(phase="submitting", conversationId=conv, note=f"准备并去重 {len(raw_specs)} 个参考素材")
+            for kind, raw_src in raw_specs:
+                lp = _resolve_local_and_guard(kind, raw_src)
+                if not lp or not lp.exists():
+                    log(f"参考{kind}不存在，跳过：{raw_src}")
+                    continue
+                digest = _hashlib.sha256(lp.read_bytes()).hexdigest()
+                dedup_key = f"{kind}:{digest}"
+                if dedup_key in seen_keys:
+                    log(f"跳过重复参考素材（已去重不重复上传）：[{kind}] {lp.name}")
+                    continue
+                seen_keys.add(dedup_key)
+                ordered_unique.append((len(ordered_unique), kind, str(lp), dedup_key))
 
-            def _upload_one(item):
-                idx_, kind_, path_, _key = item
-                # 每个并发线程独立 httpx.Client，避免共享连接池线程竞争
-                worker_cli = CanvasClient(ck, device_id, web_id, proxy=proxy_val)
-                try:
-                    if kind_ == "image":
-                        info = worker_cli.upload_image(path_)
-                        return idx_, {
-                            "attachment_type": 1,
-                            "image": {"uri": info["uri"], "width": info["width"], "height": info["height"]},
-                        }
-                    if kind_ == "video":
-                        info = worker_cli.upload_video(path_)
-                        return idx_, {"attachment_type": 3, "video": {"vid": info["vid"]}}
-                    info = worker_cli.upload_audio_as_video(path_, tmp_media_dir)
-                    return idx_, {"attachment_type": 3, "video": {"vid": info["vid"]}}
-                finally:
+            if ordered_unique:
+                progress.write(phase="submitting", conversationId=conv, note=f"并发上传 {len(ordered_unique)} 个参考素材")
+
+                def _upload_one(item):
+                    idx_, kind_, path_, _key = item
+                    # 每个并发线程独立 httpx.Client，避免共享连接池线程竞争
+                    worker_cli = CanvasClient(ck, device_id, web_id, proxy=proxy_val)
                     try:
-                        worker_cli.http.close()
-                    except Exception:
-                        pass
+                        if kind_ == "image":
+                            info = worker_cli.upload_image(path_)
+                            return idx_, {
+                                "attachment_type": 1,
+                                "image": {"uri": info["uri"], "width": info["width"], "height": info["height"]},
+                            }
+                        if kind_ == "video":
+                            info = worker_cli.upload_video(path_)
+                            return idx_, {"attachment_type": 3, "video": {"vid": info["vid"]}}
+                        info = worker_cli.upload_audio_as_video(path_, tmp_media_dir)
+                        return idx_, {"attachment_type": 3, "video": {"vid": info["vid"]}}
+                    finally:
+                        try:
+                            worker_cli.http.close()
+                        except Exception:
+                            pass
 
-            results_by_idx = {}
-            max_w = min(4, len(ordered_unique))
-            if max_w <= 1:
-                idx_, att_ = _upload_one(ordered_unique[0])
-                results_by_idx[idx_] = att_
-            else:
-                with _TPE(max_workers=max_w) as pool:
-                    futs = [pool.submit(_upload_one, it) for it in ordered_unique]
-                    for fut in futs:
-                        idx_, att_ = fut.result()
-                        results_by_idx[idx_] = att_
+                results_by_idx = {}
+                max_w = min(4, len(ordered_unique))
+                if max_w <= 1:
+                    idx_, att_ = _upload_one(ordered_unique[0])
+                    results_by_idx[idx_] = att_
+                else:
+                    with _TPE(max_workers=max_w) as pool:
+                        futs = [pool.submit(_upload_one, it) for it in ordered_unique]
+                        for fut in futs:
+                            idx_, att_ = fut.result()
+                            results_by_idx[idx_] = att_
 
-            for i in range(len(ordered_unique)):
-                if i in results_by_idx:
-                    attachments.append(results_by_idx[i])
-            log(f"参考素材并发上传完成：{len(attachments)} 个（严格保序，已去重）")
+                for i in range(len(ordered_unique)):
+                    if i in results_by_idx:
+                        attachments.append(results_by_idx[i])
+                log(f"参考素材并发上传完成：{len(attachments)} 个（严格保序，已去重）")
+        finally:
+            for tf in temp_files_to_clean:
+                try:
+                    tf.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
         sub = cli.submit(cws, conv, item_id, version, args.prompt,
                          args.model, args.duration, args.ratio, attachments)

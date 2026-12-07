@@ -1053,7 +1053,7 @@ class VideoGenerator {
       const seenMedia = new Set();
       const pushMedia = (kind, rawPath) => {
         const s = String(rawPath || '').trim();
-        if (!s || /^https?:\/\//i.test(s)) return;
+        if (!s) return;
         if (kind === 'image' && cfg.canvasUseRefImage === false) return;
         if (kind === 'video' && cfg.canvasUseRefVideo === false) return;
         if (kind === 'audio' && cfg.canvasUseRefAudio === false) return;

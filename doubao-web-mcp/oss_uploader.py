@@ -122,6 +122,19 @@ def _sign_headers(method, url, headers, body, ak, sk, region, service="s3"):
 def presigned_get(endpoint, bucket, key, ak, sk, region=DEFAULT_REGION,
                   expires=MAX_PRESIGN, download_name=""):
     """生成带签名的临时下载 URL（SigV4 query string，最长 7 天）。"""
+    return _presigned_url("GET", endpoint, bucket, key, ak, sk, region=region,
+                          expires=expires, download_name=download_name)
+
+
+def presigned_put(endpoint, bucket, key, ak, sk, region=DEFAULT_REGION,
+                  expires=900):
+    """生成带签名的直传 PUT URL（SigV4 query string，供浏览器直接上传 OSS，不走服务器）。"""
+    return _presigned_url("PUT", endpoint, bucket, key, ak, sk, region=region,
+                          expires=expires)
+
+
+def _presigned_url(method, endpoint, bucket, key, ak, sk, region=DEFAULT_REGION,
+                   expires=MAX_PRESIGN, download_name=""):
     from urllib.parse import urlsplit
     expires = min(int(expires) or MAX_PRESIGN, MAX_PRESIGN)
     now = datetime.now(timezone.utc)
@@ -137,13 +150,13 @@ def presigned_get(endpoint, bucket, key, ak, sk, region=DEFAULT_REGION,
         "X-Amz-Expires": str(expires),
         "X-Amz-SignedHeaders": "host",
     }
-    if download_name:
+    if download_name and method.upper() == "GET":
         # SigV4 规范：response-content-disposition 必须放在 query 参数中参与签名，不能拼到 canonical_uri
         query["response-content-disposition"] = f'attachment; filename="{download_name}"'
     canonical_query = urlencode(sorted(query.items()), safe="~", quote_via=quote)
     canonical_headers = f"host:{host}\n"
     canonical_request = "\n".join([
-        "GET", canonical_uri, canonical_query,
+        method.upper(), canonical_uri, canonical_query,
         canonical_headers, "host", "UNSIGNED-PAYLOAD",
     ])
     string_to_sign = "\n".join([

@@ -1715,8 +1715,98 @@ app.post(
   }),
 );
 
-// 本地参考素材上传（图片 / 视频 / 音频）：按内容 SHA-256 去重落盘到 doubao_output/.materials，返回本地绝对路径。
+// 参考素材管理（图≤2MB / 音视频≤5MB + 浏览器直传 OSS/COS 预签名 + 兜底服务端压缩落盘）
 const MATERIALS_DIR = path.resolve(__dirname, '..', '..', 'doubao_output', '.materials');
+const MCP_PY = process.env.DOUBAO_PYTHON || path.resolve(__dirname, '..', '..', 'doubao-web-mcp', '.venv', 'Scripts', 'python.exe');
+const MEDIA_COMPRESS_PY = path.resolve(__dirname, '..', '..', 'doubao-web-mcp', 'media_compress.py');
+const OSS_CONFIG_JSON = path.resolve(__dirname, '..', '..', 'doubao-web-mcp', 'oss-config.json');
+
+function loadOssConfig() {
+  let cfg = {};
+  try {
+    if (fs.existsSync(OSS_CONFIG_JSON)) {
+      cfg = JSON.parse(fs.readFileSync(OSS_CONFIG_JSON, 'utf8'));
+    }
+  } catch { /* ignore */ }
+  return {
+    endpoint: String(process.env.OSS_ENDPOINT || cfg.endpoint || '').replace(/\/+$/, ''),
+    region: String(process.env.OSS_REGION || cfg.region || 'cn-nb2'),
+    accessKey: String(process.env.OSS_ACCESS_KEY || cfg.access_key || ''),
+    secretKey: String(process.env.OSS_SECRET_KEY || cfg.secret_key || ''),
+    bucket: String(process.env.OSS_BUCKET || cfg.bucket || ''),
+    proxy: String(process.env.OSS_PROXY || cfg.proxy || ''),
+  };
+}
+
+function presignS3Url(method, cfg, key, expiresSec = 900) {
+  const u = new URL(cfg.endpoint);
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const dateStamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}`;
+  const amzDate = `${dateStamp}T${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}Z`;
+  const scope = `${dateStamp}/${cfg.region}/s3/aws4_request`;
+  const encSeg = (s) => encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  const canonicalUri = `/${cfg.bucket}/${key.split('/').map(encSeg).join('/')}`;
+  const query = [
+    ['X-Amz-Algorithm', 'AWS4-HMAC-SHA256'],
+    ['X-Amz-Credential', `${cfg.accessKey}/${scope}`],
+    ['X-Amz-Date', amzDate],
+    ['X-Amz-Expires', String(Math.min(604800, Math.max(60, expiresSec)))],
+    ['X-Amz-SignedHeaders', 'host'],
+  ].sort((a, b) => a[0].localeCompare(b[0]));
+  const canonicalQuery = query.map(([k, v]) => `${encSeg(k)}=${encSeg(v)}`).join('&');
+  const canonicalRequest = [method.toUpperCase(), canonicalUri, canonicalQuery, `host:${u.host}\n`, 'host', 'UNSIGNED-PAYLOAD'].join('\n');
+  const hashReq = crypto.createHash('sha256').update(canonicalRequest).digest('hex');
+  const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, hashReq].join('\n');
+  const hmac = (k, d) => crypto.createHmac('sha256', k).update(d).digest();
+  const kSign = hmac(hmac(hmac(hmac(`AWS4${cfg.secretKey}`, dateStamp), cfg.region), 's3'), 'aws4_request');
+  const sig = crypto.createHmac('sha256', kSign).update(stringToSign).digest('hex');
+  return `${cfg.endpoint}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${sig}`;
+}
+
+function classifyMaterialExt(name) {
+  const ext = path.extname(name).toLowerCase();
+  if (/\.(mp4|mov|webm|mkv|avi)$/i.test(ext)) return 'video';
+  if (/\.(mp3|wav|m4a|aac|flac|ogg|wma)$/i.test(ext)) return 'audio';
+  return 'image';
+}
+
+function safeMaterialFilename(rawName) {
+  let decoded = String(rawName || 'material.bin');
+  try { decoded = decodeURIComponent(decoded); } catch {}
+  return path.basename(decoded).replace(/[^\w.\-\u4e00-\u9fa5]/g, '_').slice(0, 80) || 'material.bin';
+}
+
+function execPython(args, timeoutMs = 180000) {
+  const { execFile } = require('node:child_process');
+  return new Promise((resolve, reject) => {
+    execFile(MCP_PY, args, { windowsHide: true, timeout: timeoutMs }, (err, stdout, stderr) => {
+      if (err) return reject(new Error((stderr || err.message || '').trim().slice(0, 300)));
+      resolve(String(stdout || '').trim());
+    });
+  });
+}
+
+// 预签名直传：浏览器端压缩后直接 PUT 进 OSS/COS，完全不占用服务端带宽与内存
+app.post(
+  '/api/materials/presign',
+  asyncRoute(async (req, res) => {
+    const body = req.body || {};
+    const safeName = safeMaterialFilename(body.filename || body.name || 'material.bin');
+    const type = body.type || classifyMaterialExt(safeName);
+    const sha = String(body.sha256 || '').replace(/[^a-f0-9]/gi, '').slice(0, 16) || crypto.randomBytes(8).toString('hex');
+    const cfg = loadOssConfig();
+    if (!cfg.endpoint || !cfg.bucket || !cfg.accessKey || !cfg.secretKey) {
+      return res.json({ ok: true, directUpload: false, reason: 'OSS 未配置' });
+    }
+    const key = `materials/${sha}_${safeName}`;
+    const putUrl = presignS3Url('PUT', cfg, key, 900);
+    const getUrl = presignS3Url('GET', cfg, key, 604800);
+    res.json({ ok: true, directUpload: true, type, name: safeName, key, sha256: sha, putUrl, getUrl });
+  }),
+);
+
+// 兜底上传：自动调用 media_compress.py 压缩（图≤2MB/音视频≤5MB），优先推送 OSS 供跨节点 2C2G 拉取，失败则留本地
 app.post(
   '/api/materials/upload',
   express.raw({ type: '*/*', limit: '200mb' }),
@@ -1725,29 +1815,81 @@ app.post(
     if (!buf.length) {
       return res.status(400).json({ ok: false, error: '上传文件为空' });
     }
-    const rawName = String(req.query.filename || req.headers['x-filename'] || 'material.bin');
-    let decodedName = rawName;
-    try { decodedName = decodeURIComponent(rawName); } catch {}
-    const safeName = path.basename(decodedName).replace(/[^\w.\-\u4e00-\u9fa5]/g, '_').slice(0, 80) || 'material.bin';
-    const ext = path.extname(safeName).toLowerCase();
-    const type = /\.(mp4|mov|webm|mkv|avi)$/i.test(ext)
-      ? 'video'
-      : /\.(mp3|wav|m4a|aac|flac|ogg|wma)$/i.test(ext)
-        ? 'audio'
-        : 'image';
-    const hash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
+    const safeName = safeMaterialFilename(req.query.filename || req.headers['x-filename'] || 'material.bin');
+    const type = classifyMaterialExt(safeName);
+    const rawHash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
     await fsp.mkdir(MATERIALS_DIR, { recursive: true });
-    const filePath = path.join(MATERIALS_DIR, `${hash}_${safeName}`);
-    if (!fs.existsSync(filePath)) {
-      await fsp.writeFile(filePath, buf);
+    const rawPath = path.join(MATERIALS_DIR, `${rawHash}_${safeName}`);
+    if (!fs.existsSync(rawPath)) {
+      await fsp.writeFile(rawPath, buf);
     }
+
+    let finalPath = rawPath;
+    let compressed = false;
+    let finalSize = buf.length;
+    try {
+      const outJson = await execPython([MEDIA_COMPRESS_PY, '--kind', type, '--src', rawPath]);
+      const parsed = JSON.parse(outJson);
+      if (parsed && parsed.ok && parsed.path && fs.existsSync(parsed.path)) {
+        finalPath = parsed.path;
+        compressed = Boolean(parsed.compressed);
+        finalSize = Number(parsed.dstSize) || fs.statSync(finalPath).size;
+      }
+    } catch { /* fallback raw */ }
+
+    const finalBuf = finalPath === rawPath ? buf : await fsp.readFile(finalPath);
+    const finalHash = crypto.createHash('sha256').update(finalBuf).digest('hex').slice(0, 16);
+    const dedupName = path.basename(finalPath).replace(/^[a-f0-9]{16}_/, '');
+    const storedPath = path.join(MATERIALS_DIR, `${finalHash}_${dedupName}`);
+    if (finalPath !== storedPath) {
+      if (!fs.existsSync(storedPath)) await fsp.rename(finalPath, storedPath);
+      else if (finalPath !== rawPath) await fsp.unlink(finalPath).catch(() => {});
+    }
+    if (compressed && rawPath !== storedPath) {
+      await fsp.unlink(rawPath).catch(() => {});
+    }
+
+    // 若已配 OSS，推送一份到 OSS（便于远程 2C2G 节点直接拉取），失败则继续返回本地路径
+    let outUrl = storedPath;
+    const cfg = loadOssConfig();
+    if (cfg.endpoint && cfg.bucket && cfg.accessKey && cfg.secretKey) {
+      try {
+        const key = `materials/${finalHash}_${dedupName}`;
+        const pyUpload = [
+          '-c',
+          'import asyncio, json, sys; from oss_uploader import load_config, put_file, presigned_get; '
+          + 'c=load_config(); st=0; err=""; '
+          + '\nfor px in ("", c.get("proxy","")):\n'
+          + '  if px is None: continue\n'
+          + '  try:\n'
+          + '    st,et,err = asyncio.run(put_file(c["endpoint"], c["bucket"], sys.argv[2], sys.argv[1], c["access_key"], c["secret_key"], region=c.get("region","cn-nb2"), proxy=px))\n'
+          + '    if st < 300: break\n'
+          + '  except Exception as ex: err = str(ex)\n'
+          + 'assert 0 < st < 300, err; '
+          + 'print(presigned_get(c["endpoint"], c["bucket"], sys.argv[2], c["access_key"], c["secret_key"], region=c.get("region","cn-nb2")))',
+          storedPath,
+          key,
+        ];
+        const ossUrl = await new Promise((resolve, reject) => {
+          const { execFile } = require('node:child_process');
+          execFile(MCP_PY, pyUpload, { cwd: path.dirname(MEDIA_COMPRESS_PY), windowsHide: true, timeout: 60000 }, (e, out, err) => {
+            if (e) return reject(new Error(err || e.message));
+            resolve(String(out || '').trim());
+          });
+        });
+        if (/^https?:\/\//i.test(ossUrl)) outUrl = ossUrl;
+      } catch { /* keep local storedPath */ }
+    }
+
     res.json({
       ok: true,
       type,
       name: safeName,
-      url: filePath,
-      size: buf.length,
-      sha256: hash,
+      url: outUrl,
+      size: finalSize,
+      originalSize: buf.length,
+      compressed,
+      sha256: finalHash,
     });
   }),
 );

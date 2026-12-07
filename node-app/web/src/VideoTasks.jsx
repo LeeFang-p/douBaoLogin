@@ -52,6 +52,117 @@ const { Text, Paragraph } = Typography;
 const DEFAULT_PAGE_SIZE = 20;
 const PAGE_SIZE_OPTIONS = [10, 20, 50];
 
+const IMG_MAX_BYTES = 2 * 1024 * 1024;
+const IMG_MAX_DIM = 2560;
+const MEDIA_MAX_BYTES = 5 * 1024 * 1024;
+
+function guessMaterialType(name = '', mime = '') {
+  const n = name.toLowerCase();
+  if (mime.startsWith('video/') || /\.(mp4|mov|webm|mkv|avi)$/i.test(n)) return 'video';
+  if (mime.startsWith('audio/') || /\.(mp3|wav|m4a|aac|flac|ogg|wma)$/i.test(n)) return 'audio';
+  return 'image';
+}
+
+async function sha256HexPrefix(blob) {
+  try {
+    const buf = await blob.arrayBuffer();
+    const hashBuf = await crypto.subtle.digest('SHA-256', buf);
+    return Array.from(new Uint8Array(hashBuf)).map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 16);
+  } catch {
+    return `${Date.now().toString(16)}_${Math.random().toString(16).slice(2, 10)}`;
+  }
+}
+
+async function compressImageInBrowser(file) {
+  try {
+    const bmp = await createImageBitmap(file);
+    const { width, height } = bmp;
+    if (file.size <= IMG_MAX_BYTES && Math.max(width, height) <= IMG_MAX_DIM) {
+      bmp.close?.();
+      return { blob: file, name: file.name, compressed: false };
+    }
+    const baseRatio = Math.min(1, IMG_MAX_DIM / Math.max(width, height));
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    for (const scale of [1, 0.85, 0.72, 0.6]) {
+      const w = Math.max(64, Math.round(width * baseRatio * scale));
+      const h = Math.max(64, Math.round(height * baseRatio * scale));
+      canvas.width = w;
+      canvas.height = h;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(bmp, 0, 0, w, h);
+      for (const q of [0.9, 0.82, 0.74, 0.65, 0.55]) {
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', q));
+        if (blob && blob.size <= IMG_MAX_BYTES) {
+          bmp.close?.();
+          const outName = file.name.replace(/\.[^.]+$/, '') + '.jpg';
+          return { blob, name: outName, compressed: true };
+        }
+      }
+    }
+    bmp.close?.();
+  } catch { /* fallback raw */ }
+  return { blob: file, name: file.name, compressed: false };
+}
+
+async function uploadMaterialSmart(file) {
+  const type = guessMaterialType(file.name, file.type || '');
+  let payloadBlob = file;
+  let uploadName = file.name;
+  let clientCompressed = false;
+
+  if (type === 'image') {
+    const r = await compressImageInBrowser(file);
+    payloadBlob = r.blob;
+    uploadName = r.name;
+    clientCompressed = r.compressed;
+  }
+
+  // 图片 ≤2MB 或 音视频 ≤5MB：直接拿雨云 OSS 预签名，浏览器直传 OSS，不走服务器带宽与内存
+  const canDirectOss = (type === 'image' && payloadBlob.size <= IMG_MAX_BYTES)
+    || (type !== 'image' && payloadBlob.size <= MEDIA_MAX_BYTES);
+  if (canDirectOss) {
+    try {
+      const sha256 = await sha256HexPrefix(payloadBlob);
+      const presignResp = await fetch('/api/materials/presign', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sha256, filename: uploadName, type, size: payloadBlob.size }),
+      });
+      const presign = await presignResp.json();
+      if (presignResp.ok && presign.ok && presign.directUpload && presign.putUrl) {
+        const putResp = await fetch(presign.putUrl, {
+          method: 'PUT',
+          body: payloadBlob,
+        });
+        if (putResp.ok) {
+          return {
+            ok: true,
+            type: presign.type || type,
+            name: presign.name || uploadName,
+            url: presign.getUrl,
+            size: payloadBlob.size,
+            originalSize: file.size,
+            compressed: clientCompressed,
+            directOss: true,
+          };
+        }
+      }
+    } catch { /* 直传异常时自动回退服务端压缩+中转 */ }
+  }
+
+  // 兜底（如 >5MB 的视频/音频需服务端 ffmpeg 压到 ≤5MB，或浏览器直传 OSS 不通时）
+  const resp = await fetch(`/api/materials/upload?filename=${encodeURIComponent(uploadName)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: payloadBlob,
+  });
+  const data = await resp.json();
+  if (!resp.ok || !data.ok) throw new Error(data.error || `上传失败：${file.name}`);
+  return { ...data, compressed: data.compressed || clientCompressed, originalSize: file.size };
+}
+
 async function api(path, { method = 'GET', body } = {}) {
   let res;
   try {
@@ -1437,7 +1548,7 @@ export default function VideoTasksView() {
             {(fields, { add, remove }) => (
               <div className="vt-form-materials">
                 <div className="vt-form-materials-head">
-                  <span>参考素材（图片 / 视频 / 音频，按顺序并发上传且自动去重）</span>
+                  <span>参考素材（图自动压 ≤2MB · 音视频压 ≤5MB · 雨云 OSS 直传免走服务器，总长建议 ≤15s）</span>
                   <Space size={6}>
                     <Button
                       type="primary"
@@ -1452,30 +1563,27 @@ export default function VideoTasksView() {
                         input.onchange = async () => {
                           const files = Array.from(input.files || []);
                           if (!files.length) return;
-                          const hide = message.loading(`正在上传 ${files.length} 个素材...`, 0);
+                          const hide = message.loading(`正在压缩并并发上传 ${files.length} 个素材...`, 0);
                           try {
-                            const uploaded = await Promise.all(
-                              files.map(async (file) => {
-                                const resp = await fetch(`/api/materials/upload?filename=${encodeURIComponent(file.name)}`, {
-                                  method: 'POST',
-                                  headers: { 'Content-Type': 'application/octet-stream' },
-                                  body: file,
-                                });
-                                const data = await resp.json();
-                                if (!resp.ok || !data.ok) throw new Error(data.error || `上传失败：${file.name}`);
-                                return data;
-                              }),
-                            );
+                            const uploaded = await Promise.all(files.map(uploadMaterialSmart));
                             const current = form.getFieldValue('materials') || [];
                             const existingUrls = new Set(current.map((m) => m && m.url).filter(Boolean));
                             let added = 0;
+                            let directCount = 0;
+                            let compCount = 0;
                             for (const item of uploaded) {
                               if (existingUrls.has(item.url)) continue;
                               existingUrls.add(item.url);
                               add({ type: item.type, name: item.name, url: item.url });
                               added += 1;
+                              if (item.directOss) directCount += 1;
+                              if (item.compressed) compCount += 1;
                             }
-                            message.success(added < uploaded.length ? `已添加 ${added} 个素材（自动跳过 ${uploaded.length - added} 个重复文件）` : `已上传并添加 ${added} 个素材`);
+                            const hints = [];
+                            if (directCount) hints.push(`OSS 直传 ${directCount} 个`);
+                            if (compCount) hints.push(`自动压缩 ${compCount} 个`);
+                            if (added < uploaded.length) hints.push(`去重跳过 ${uploaded.length - added} 个`);
+                            message.success(`已添加 ${added} 个素材${hints.length ? `（${hints.join(' · ')}）` : ''}`);
                           } catch (err) {
                             message.error(err.message || '素材上传失败');
                           } finally {
