@@ -8,6 +8,7 @@ import {
   Dropdown,
   Empty,
   Form,
+  Image,
   Input,
   InputNumber,
   Modal,
@@ -38,6 +39,7 @@ import {
   PlayCircleFilled,
   PlusOutlined,
   ReloadOutlined,
+  SoundOutlined,
   StopOutlined,
   SyncOutlined,
   ThunderboltOutlined,
@@ -337,6 +339,114 @@ function Thumb({ task }) {
     <span className="vt-thumb vt-thumb-empty" style={{ '--tone': tone }} aria-hidden="true">
       {task.stage === 'failed' ? <CloseCircleFilled /> : <VideoCameraOutlined />}
     </span>
+  );
+}
+
+/**
+ * 素材内联预览网格：
+ *  - 图片：直接渲染缩略图，支持 Antd PreviewGroup 点击放大/左右切换；
+ *  - 视频：采用 #t=0.1 + preload="metadata" 直接展示首帧，点击页内播放器播放；
+ *  - 音频：主流内联 <audio controls preload="metadata">，无需弹窗直接试听。
+ */
+function MaterialPreviewGrid({ materials = [], onPlayVideo, onRemove }) {
+  if (!materials || !materials.length) return null;
+  const detectType = (m) => {
+    const t = String(m?.type || '').toLowerCase();
+    if (t === 'video' || t === 'audio' || t === 'image') return t;
+    const u = String(m?.url || m?.name || '').toLowerCase();
+    if (/\.(mp4|mov|webm|mkv)(\?|#|$)/.test(u)) return 'video';
+    if (/\.(mp3|wav|m4a|aac|flac|ogg)(\?|#|$)/.test(u)) return 'audio';
+    return 'image';
+  };
+  const images = [];
+  const videos = [];
+  const audios = [];
+  materials.forEach((m, idx) => {
+    if (!m || (!m.url && !m.name)) return;
+    const kind = detectType(m);
+    const item = { ...m, kind, _idx: idx };
+    if (kind === 'video') videos.push(item);
+    else if (kind === 'audio') audios.push(item);
+    else images.push(item);
+  });
+
+  return (
+    <div className="vt-mat-preview-wrap">
+      {(images.length > 0 || videos.length > 0) && (
+        <Image.PreviewGroup>
+          <div className="vt-mat-grid">
+            {images.map((m) => (
+              <div className="vt-mat-card" key={`img-${m._idx}-${m.url || m.name}`}>
+                {m.url ? (
+                  <Image
+                    src={m.url}
+                    alt={m.name || '参考图'}
+                    width="100%"
+                    height="100%"
+                    style={{ objectFit: 'cover' }}
+                    loading="lazy"
+                  />
+                ) : (
+                  <div className="vt-mat-empty"><FileImageOutlined /></div>
+                )}
+                <span className="vt-mat-badge">图</span>
+                <span className="vt-mat-caption" title={m.name || m.url}>{m.name || '图片'}</span>
+                {onRemove ? (
+                  <button type="button" className="vt-mat-del" title="移除" onClick={() => onRemove(m._idx)}>×</button>
+                ) : null}
+              </div>
+            ))}
+            {videos.map((m) => {
+              const firstFrameSrc = m.url ? (m.url.includes('#') ? m.url : `${m.url}#t=0.1`) : '';
+              return (
+                <div className="vt-mat-card vt-mat-video-card" key={`vid-${m._idx}-${m.url || m.name}`}>
+                  {firstFrameSrc ? (
+                    <button
+                      type="button"
+                      className="vt-mat-video-btn"
+                      title={`点击在线播放：${m.name || '参考视频'}`}
+                      onClick={() => onPlayVideo?.(m.url, m.name || '参考视频')}
+                    >
+                      <video src={firstFrameSrc} preload="metadata" muted playsInline />
+                      <span className="vt-mat-play-icon"><PlayCircleFilled /></span>
+                    </button>
+                  ) : (
+                    <div className="vt-mat-empty"><VideoCameraOutlined /></div>
+                  )}
+                  <span className="vt-mat-badge video">视频</span>
+                  <span className="vt-mat-caption" title={m.name || m.url}>{m.name || '视频'}</span>
+                  {onRemove ? (
+                    <button type="button" className="vt-mat-del" title="移除" onClick={() => onRemove(m._idx)}>×</button>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        </Image.PreviewGroup>
+      )}
+
+      {audios.length > 0 && (
+        <div className="vt-mat-audio-list">
+          {audios.map((m) => (
+            <div className="vt-mat-audio-card" key={`aud-${m._idx}-${m.url || m.name}`}>
+              <div className="vt-mat-audio-head">
+                <SoundOutlined style={{ color: '#2563eb' }} />
+                <span className="vt-mat-audio-name" title={m.name || m.url}>{m.name || '参考音频'}</span>
+                <Tag color="purple" style={{ margin: 0, fontSize: 11 }}>音频</Tag>
+                {onRemove ? (
+                  <Button type="text" size="small" danger onClick={() => onRemove(m._idx)}>移除</Button>
+                ) : null}
+              </div>
+              {m.url ? (
+                <audio className="vt-mat-audio-player" controls preload="metadata" src={m.url} />
+              ) : (
+                <Text type="secondary" style={{ fontSize: 12 }}>无音频地址</Text>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -1455,20 +1565,10 @@ export default function VideoTasksView() {
               <div className="vt-field">
                 <span className="vt-field-label">素材</span>
                 {detail.materials?.length ? (
-                  <div className="vt-materials">
-                    {detail.materials.map((m, i) => (
-                      <span className="vt-material" key={`${m.name}-${i}`}>
-                        {MATERIAL_ICON[m.type] || <FileImageOutlined />}
-                        <span className="vt-material-name">{m.name}</span>
-                        <span className="vt-material-type">{MATERIAL_TEXT[m.type] || m.type}</span>
-                        {m.url ? (
-                          <a href={m.url} target="_blank" rel="noreferrer" className="vt-material-link">
-                            查看
-                          </a>
-                        ) : null}
-                      </span>
-                    ))}
-                  </div>
+                  <MaterialPreviewGrid
+                    materials={detail.materials}
+                    onPlayVideo={(url, title) => openPlayer(url, title)}
+                  />
                 ) : (
                   <Text type="secondary" className="small">无参考素材（纯文生视频）</Text>
                 )}
@@ -1610,6 +1710,20 @@ export default function VideoTasksView() {
                     </Button>
                   </Space>
                 </div>
+                <Form.Item noStyle shouldUpdate>
+                  {() => {
+                    const mats = form.getFieldValue('materials') || [];
+                    return mats.some((m) => m && m.url) ? (
+                      <div style={{ marginBottom: 10 }}>
+                        <MaterialPreviewGrid
+                          materials={mats}
+                          onPlayVideo={(url, title) => openPlayer(url, title)}
+                          onRemove={(idx) => remove(idx)}
+                        />
+                      </div>
+                    ) : null;
+                  }}
+                </Form.Item>
                 {fields.map((field) => (
                   <Space key={field.key} align="baseline" className="vt-form-material">
                     <Form.Item name={[field.name, 'type']} noStyle>
