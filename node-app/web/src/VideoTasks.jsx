@@ -341,24 +341,34 @@ function Thumb({ task }) {
 }
 
 /**
- * 「豆包原片」列：只加载 metadata 显示首帧，不自动播放、不触发下载；
- * 点击缩略图用页内播放器在线播放 CDN 原片（签名直链过期时显示占位）。
+ * 「原片」列：优先取 CDN 原片（params.extra.oss.url），若本地归档则回落到 outputUrl；
+ * 优先渲染 thumbnailUrl 封面图（轻量不缓冲），无封面时用 video preload=metadata 显示首帧，
+ * 点击缩略图用页内播放器在线播放。
  */
 function CdnFrameCell({ task, onPlay }) {
-  const cdnUrl = task.params?.extra?.oss?.url || '';
+  const videoUrl = task.params?.extra?.oss?.url || task.outputUrl || '';
+  const thumbUrl = task.thumbnailUrl || '';
+  const [thumbFailed, setThumbFailed] = useState(false);
   const [failed, setFailed] = useState(false);
-  useEffect(() => { setFailed(false); }, [cdnUrl]);
-  if (!cdnUrl) return <span className="vt-cell-muted" title="该任务没有 CDN 原片地址">—</span>;
-  if (failed) return <span className="vt-cell-muted" title={cdnUrl}>链接已失效</span>;
+  useEffect(() => {
+    setThumbFailed(false);
+    setFailed(false);
+  }, [videoUrl, thumbUrl]);
+  if (!videoUrl) return <span className="vt-cell-muted" title="该任务尚无原片地址">—</span>;
+  if (failed && (!thumbUrl || thumbFailed)) return <span className="vt-cell-muted" title={videoUrl}>链接已失效</span>;
   return (
     <button
       type="button"
       className="vt-cdn-frame"
-      title="点击在线播放豆包原片"
-      aria-label="在线播放豆包原片"
-      onClick={() => onPlay(cdnUrl, task.title, task.thumbnailUrl)}
+      title="点击在线播放原片"
+      aria-label="在线播放原片"
+      onClick={() => onPlay(videoUrl, task.title, thumbUrl)}
     >
-      <video src={cdnUrl} preload="metadata" muted playsInline onError={() => setFailed(true)} />
+      {thumbUrl && !thumbFailed ? (
+        <img src={thumbUrl} alt={`${task.title} 首帧`} loading="lazy" onError={() => setThumbFailed(true)} />
+      ) : (
+        <video src={videoUrl} preload="metadata" muted playsInline onError={() => setFailed(true)} />
+      )}
       <span className="vt-cdn-frame-play"><PlayCircleFilled /></span>
     </button>
   );
