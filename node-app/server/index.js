@@ -49,6 +49,7 @@ const { VideoQuotaService } = require('./video-quota');
 const { VideoSettings, DEFAULTS: VideoSettingsDefaults } = require('./video-settings');
 const videoDewatermark = require('./video-dewatermark');
 const dirImport = require('./dir-import');
+const { createNewApiRouter } = require('./newapi-compat');
 
 const app = express();
 const PORT = Number(process.env.PORT || 3001);
@@ -682,6 +683,12 @@ const videoGenerator = new VideoGenerator({
   logger: (line) => console.log(line),
 });
 const autoDrive = (task) => videoGenerator.maybeDrive(videoTasks, task);
+
+app.use('/v1', createNewApiRouter({
+  videoTasks,
+  videoGenerator,
+  getApiKey: () => INTERNAL_API_TOKEN,
+}));
 
 // 跨机定向指令处理器：收到来自其他节点控制台的操作指令时，在本机用本机 IP 安全执行
 clusterManager.setCommandHandler(async (cmd) => {
