@@ -357,8 +357,11 @@ class SmsBatchEngine {
         },
       });
 
-      // 6. 提交登录
-      await setStage('logging_in', `收到验证码 ${code}，提交登录中...`);
+      // 6. 模拟真人看短信与输入验证码的 1.5~3.5 秒停顿，再提交登录
+      const humanDelayMs = 1500 + Math.floor(Math.random() * 2000);
+      await setStage('logging_in', `收到验证码 ${code}，拟人停顿 ${(humanDelayMs / 1000).toFixed(1)}s 后提交登录...`);
+      await new Promise((r) => setTimeout(r, humanDelayMs));
+      if (ac.signal.aborted) throw new Error('任务已停止');
       const result = await client.login(phone, code, { sessionReady: true });
       if (result.status === 'need_account') {
         throw new Error(`该手机号已绑定多个豆包号（${(result.accounts || []).length} 个），跳过入库`);

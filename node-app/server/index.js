@@ -1274,7 +1274,9 @@ app.post(
         intervalMs: 2000,
       });
       usedCode = hit.code;
-      logs.push(`[接码] 自动获取到验证码 ${usedCode}（来源 ${hit.simnum || '?'}）`);
+      const humanDelayMs = 1500 + Math.floor(Math.random() * 2000);
+      logs.push(`[接码] 自动获取到验证码 ${usedCode}（来源 ${hit.simnum || '?'}），拟人停顿 ${(humanDelayMs / 1000).toFixed(1)}s 后提交`);
+      await new Promise((r) => setTimeout(r, humanDelayMs));
     }
 
     let client = null;
