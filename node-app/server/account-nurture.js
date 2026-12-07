@@ -24,12 +24,15 @@ const DEFAULT_CONFIG = {
   minIntervalHours: 10,
   quietStartHour: 0,
   quietEndHour: 7,
-  maxPerRound: 3,
+  run24h: true, // 默认 24 小时全天均匀铺开，确保本机绑定号一天内都能串行过一遍对话
+  serialGapMinMin: 5, // 单机串行队列：每次对话结束后随机等待 5~10 分钟再执行下一个号
+  serialGapMaxMin: 10,
+  maxPerRound: 1,
   cooldownMinutes: 30,
   warmupMinutes: 120, // 刚注册/新入池账号先停 2 小时冷却期才开始接单
   warmupMinChats: 2, // 2 小时内随机聊 2~4 次
   warmupMaxChats: 4,
-  nurtureAfterWarmup: false, // 养好了就不再每天定时一直养（靠做视频前复检）
+  nurtureAfterWarmup: true, // 养好后每天仍通过单机 5~10 分钟串行队列过一遍自然对话
 };
 
 function todayKey(now = Date.now()) {
@@ -105,18 +108,24 @@ class AccountNurtureService {
     this.config = { ...DEFAULT_CONFIG };
     this.state = {}; // accountId -> { lastNurtureAt, lastNurtureOk, lastQuestion, lastReply, lastError, dayKey, dayCount, ... }
     this.riskWatch = new Map(); // accountId -> blockedUntil (用于检测冷却刚到期时自动复检)
-    // 分通道独立互斥锁 + 单账号并发保护：避免冷启动大批量闲聊阻塞风控到期自动复检（risk-recheck）
+    // 单机唯一串行养号队列锁 + 单账号并发保护（每台服务器不并发养，5~10 分钟随机错峰）
+    this.serialRunning = false;
     this.dailyRunning = false;
     this.warmupRunning = false;
     this.recheckRunning = false;
     this.busyAccounts = new Set();
+    this.nextSlotAt = 0;
+    this.lastSlotGapMs = 0;
+    this.lastPickedReason = '';
+    this.lastPickedAccount = '';
+    this.serialTimer = null;
     this.nurtureTimer = null;
     this.warmupTimer = null;
     this.recheckTimer = null;
   }
 
   get running() {
-    return Boolean(this.dailyRunning || this.warmupRunning || this.recheckRunning);
+    return Boolean(this.serialRunning || this.dailyRunning || this.warmupRunning || this.recheckRunning);
   }
 
   async init() {
@@ -181,6 +190,15 @@ class AccountNurtureService {
     }
     if (typeof patch.nurtureAfterWarmup === 'boolean') {
       next.nurtureAfterWarmup = patch.nurtureAfterWarmup;
+    }
+    if (typeof patch.run24h === 'boolean') {
+      next.run24h = patch.run24h;
+    }
+    if (Number.isFinite(Number(patch.serialGapMinMin))) {
+      next.serialGapMinMin = Math.max(1, Math.min(60, Number(patch.serialGapMinMin)));
+    }
+    if (Number.isFinite(Number(patch.serialGapMaxMin))) {
+      next.serialGapMaxMin = Math.max(next.serialGapMinMin, Math.min(120, Number(patch.serialGapMaxMin)));
     }
     this.config = next;
     if (this.db) await this.db.setSetting(CONFIG_KEY, this.config).catch(() => {});
@@ -594,35 +612,187 @@ class AccountNurtureService {
     }
   }
 
+  /** 随机生成单机串行队列的下一轮等待时长（默认 5~10 分钟，避免固定间隔被识别）。 */
+  #randomSerialGapMs() {
+    const minMin = Math.max(1, Number(this.config.serialGapMinMin) || 5);
+    const maxMin = Math.max(minMin, Number(this.config.serialGapMaxMin) || 10);
+    const minMs = Math.round(minMin * 60_000);
+    const maxMs = Math.round(maxMin * 60_000);
+    return minMs + Math.floor(Math.random() * (maxMs - minMs + 1));
+  }
+
+  /**
+   * 单机唯一串行养号节拍（不并发养）：
+   *   - 每台服务器只调度绑定在本机的账号（bound_node_id === self），严格并发 = 1；
+   *   - 每次只挑 1 个号发 1 句对话，结束后随机间隔 5~10 分钟再执行下一个号；
+   *   - 优先级：① 风控冷却到期复检（risk-recheck） → ② 新号冷启动计划（warmup） → ③ 今日尚未对话的本机号（daily，最久未聊优先）。
+   */
+  async serialTick(now = Date.now()) {
+    if (this.serialRunning || !this.accountStore) return { skipped: true, reason: 'busy' };
+    if (this.clusterManager && !this.clusterManager.isEnabled()) {
+      return { skipped: true, reason: 'node_disabled' };
+    }
+    if (!this.config.enabled) return { skipped: true, reason: 'disabled' };
+    if (!this.config.run24h) {
+      const h = cnHour(now);
+      if (h >= this.config.quietStartHour && h < this.config.quietEndHour) {
+        return { skipped: true, reason: 'quiet_hours' };
+      }
+    }
+    if (this.nextSlotAt > now) {
+      return { skipped: true, reason: 'cooldown_gap', nextSlotAt: this.nextSlotAt };
+    }
+
+    this.serialRunning = true;
+    try {
+      const blocks = this.videoQuota ? await this.videoQuota.doubaoBlocks(now).catch(() => ({})) : {};
+      const ownAccounts = (this.accountStore.accounts || []).filter((a) => (
+        a && !a.invalid && a.cookies?.sessionid
+        && (!this.clusterManager || this.clusterManager.isAccountOwnedBySelf(a))
+      ));
+      if (!ownAccounts.length) {
+        this.nextSlotAt = now + 5 * 60_000;
+        return { skipped: true, reason: 'no_local_accounts' };
+      }
+
+      // 同步本机处于风控冷却/待复检的账号列表
+      for (const acc of ownAccounts) {
+        const key = String(acc.accId || acc.userId || acc.id);
+        const blk = blocks[key];
+        if (blk && Number(blk.blockedUntil || 0) > now && /风控|710022004|risk-cooldown|冷却/.test(String(blk.reason || ''))) {
+          this.riskWatch.set(String(acc.id), Number(blk.blockedUntil));
+        }
+        const st = this.state[acc.id];
+        if (st && st.riskRecheckPending) {
+          const until = Number(st.riskCooldownUntil || 0);
+          if (!this.riskWatch.has(String(acc.id))) {
+            this.riskWatch.set(String(acc.id), until);
+          }
+        }
+      }
+
+      const ownById = new Map(ownAccounts.map((a) => [String(a.id), a]));
+      let picked = null;
+
+      // ① 优先级 1：风控冷却已到期的本机账号（最早到期优先）
+      const dueRisk = [];
+      for (const [accId, until] of this.riskWatch.entries()) {
+        if (until <= now && ownById.has(accId)) {
+          dueRisk.push({ acc: ownById.get(accId), until });
+        }
+      }
+      if (dueRisk.length) {
+        dueRisk.sort((a, b) => a.until - b.until);
+        this.riskWatch.delete(String(dueRisk[0].acc.id));
+        picked = { acc: dueRisk[0].acc, reason: 'risk-recheck' };
+      }
+
+      // ② 优先级 2：处于 2h 冷启动且已到计划时间点的本机新号（最早到点优先）
+      if (!picked) {
+        const dueWarmup = [];
+        for (const acc of ownAccounts) {
+          const info = this.getWarmupInfo(acc, now);
+          if (!info.warmingUp) continue;
+          const st = this.state[acc.id];
+          const schedule = Array.isArray(st?.warmupSchedule) ? st.warmupSchedule : [];
+          const done = Number(st?.warmupChatsDone || 0);
+          const nextDue = schedule[done] || 0;
+          if (done < info.chatsTarget && nextDue > 0 && now >= nextDue) {
+            dueWarmup.push({ acc, nextDue });
+          }
+        }
+        if (dueWarmup.length) {
+          dueWarmup.sort((a, b) => a.nextDue - b.nextDue);
+          picked = { acc: dueWarmup[0].acc, reason: 'warmup' };
+        }
+      }
+
+      // ③ 优先级 3：今日尚未发过对话的本机活跃号（最久未聊优先，24h 内全员自然轮一遍）
+      if (!picked && this.config.nurtureAfterWarmup !== false) {
+        const today = todayKey(now);
+        const target = Math.max(1, Number(this.config.dailyTargetPerAccount) || 1);
+        const minGapMs = Math.max(1, Number(this.config.minIntervalHours) || 10) * 3600 * 1000;
+        const quotaMap = new Map();
+        if (this.videoQuota && typeof this.videoQuota.describeMany === 'function') {
+          const qList = await this.videoQuota.describeMany(ownAccounts, now).catch(() => []);
+          qList.forEach((d) => { if (d && d.accountId) quotaMap.set(String(d.accountId), d); });
+        }
+        const dailyCands = ownAccounts.filter((a) => {
+          const key = String(a.accId || a.userId || a.id);
+          const blk = blocks[key];
+          if (blk && Number(blk.blockedUntil || 0) > now) return false;
+          if (this.isWarmingUp(a, now)) return false;
+          if (this.isRiskCooldownPending(a.id, now)) return false;
+          const qd = quotaMap.get(key);
+          if (qd) {
+            const quotaDone = qd.dedicatedTo25
+              ? Boolean(qd.vip25Paused)
+              : (Number(qd.used || 0) >= Number(qd.limit || 0) && Number(qd.limit || 0) > 0);
+            if (quotaDone) return false;
+          }
+          const st = this.state[a.id];
+          if (!st) return true;
+          const cnt = st.dayKey === today ? Number(st.dayCount || 0) : 0;
+          if (cnt >= target) return false;
+          if (now - Number(st.lastNurtureAt || 0) < minGapMs) return false;
+          return true;
+        });
+        if (dailyCands.length) {
+          dailyCands.sort((a, b) => Number(this.state[a.id]?.lastNurtureAt || 0) - Number(this.state[b.id]?.lastNurtureAt || 0));
+          picked = { acc: dailyCands[0], reason: 'daily' };
+        }
+      }
+
+      if (!picked) {
+        this.nextSlotAt = now + 5 * 60_000;
+        return { skipped: true, reason: 'idle', nextSlotAt: this.nextSlotAt };
+      }
+
+      const res = await this.nurtureAccount(picked.acc, { reason: picked.reason });
+      const gapMs = this.#randomSerialGapMs();
+      this.lastSlotGapMs = gapMs;
+      this.nextSlotAt = Date.now() + gapMs;
+      this.lastPickedReason = picked.reason;
+      this.lastPickedAccount = picked.acc.name || picked.acc.id;
+      this.log(
+        `[养号串行] 完成「${this.lastPickedAccount}」（${picked.reason}），下一号将在 ${(gapMs / 60_000).toFixed(1)} 分钟后执行（${new Date(this.nextSlotAt).toLocaleTimeString('zh-CN')}）`,
+      );
+      return { skipped: false, reason: picked.reason, result: res, nextSlotAt: this.nextSlotAt, gapMs };
+    } finally {
+      this.serialRunning = false;
+    }
+  }
+
   start() {
-    if (this.nurtureTimer) clearInterval(this.nurtureTimer);
-    if (this.warmupTimer) clearInterval(this.warmupTimer);
-    if (this.recheckTimer) clearInterval(this.recheckTimer);
-    // 每 2 分钟检查新号 2 小时冷启动随机时间表
-    this.warmupTimer = setInterval(() => {
-      this.runWarmupRound().catch((e) => this.log(`[新号冷启动] 异常：${e.message}`));
-    }, 2 * 60 * 1000);
-    if (typeof this.warmupTimer.unref === 'function') this.warmupTimer.unref();
+    this.stop();
+    // 启动后随机延迟 30~90 秒再进入首个槽位，避免服务重启瞬间立刻发请求
+    this.nextSlotAt = Date.now() + (30_000 + Math.floor(Math.random() * 60_000));
+    this.serialTimer = setInterval(() => {
+      this.serialTick().catch((e) => this.log(`[养号串行] 调度异常：${e.message}`));
+    }, 30 * 1000);
+    if (typeof this.serialTimer.unref === 'function') this.serialTimer.unref();
+    const minM = Number(this.config.serialGapMinMin) || 5;
+    const maxM = Number(this.config.serialGapMaxMin) || 10;
+    this.log(`[养号] 单机串行队列已启动（仅本机绑定号，并发=1，每条间隔随机 ${minM}~${maxM} 分钟，24h 全员轮询）`);
+  }
 
-    // 每 30 分钟检查一次日常养号（仅当开启 nurtureAfterWarmup 时）
-    this.nurtureTimer = setInterval(() => {
-      this.runDailyRound({ force: false }).catch((e) => this.log(`[养号] 定时任务异常：${e.message}`));
-    }, 30 * 60 * 1000);
-    if (typeof this.nurtureTimer.unref === 'function') this.nurtureTimer.unref();
-
-    // 每 1 分钟巡检一次是否有风控冷却（随机 28~35 分钟）刚到期需要闲聊复检
-    this.recheckTimer = setInterval(() => {
-      this.checkExpiredRiskBlocks().catch(() => {});
-    }, 60 * 1000);
-    if (typeof this.recheckTimer.unref === 'function') this.recheckTimer.unref();
-    this.log('[养号] 新号2h冷启动 + 风控到期自动复检调度器已启动');
+  stop() {
+    if (this.serialTimer) { clearInterval(this.serialTimer); this.serialTimer = null; }
+    if (this.nurtureTimer) { clearInterval(this.nurtureTimer); this.nurtureTimer = null; }
+    if (this.warmupTimer) { clearInterval(this.warmupTimer); this.warmupTimer = null; }
+    if (this.recheckTimer) { clearInterval(this.recheckTimer); this.recheckTimer = null; }
   }
 
   getStatus() {
     const today = todayKey();
     const now = Date.now();
     const accounts = (this.accountStore?.accounts || []).filter((a) => !a.invalid);
+    const localAccounts = accounts.filter((a) => !this.clusterManager || this.clusterManager.isAccountOwnedBySelf(a));
     const nurturedToday = accounts.filter((a) => {
+      const st = this.state[a.id];
+      return st && st.dayKey === today && Number(st.dayCount || 0) > 0;
+    }).length;
+    const localNurturedToday = localAccounts.filter((a) => {
       const st = this.state[a.id];
       return st && st.dayKey === today && Number(st.dayCount || 0) > 0;
     }).length;
@@ -632,9 +802,16 @@ class AccountNurtureService {
       running: this.running,
       today,
       nurturedToday,
+      localNurturedToday,
+      localTotalAccounts: localAccounts.length,
       warmingUpCount,
       watchingRiskCount: this.riskWatch.size,
       totalAccounts: accounts.length,
+      nextSlotAt: this.nextSlotAt || 0,
+      nextSlotInSec: this.nextSlotAt > now ? Math.ceil((this.nextSlotAt - now) / 1000) : 0,
+      lastSlotGapSec: Math.round((this.lastSlotGapMs || 0) / 1000),
+      lastPickedReason: this.lastPickedReason || '',
+      lastPickedAccount: this.lastPickedAccount || '',
     };
   }
 }
