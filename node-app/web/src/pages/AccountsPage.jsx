@@ -37,8 +37,7 @@ export default function AccountsPage({ onOpenImport }) {
   const [session, setSession] = useState('');
   const [nodeId, setNodeId] = useState('');
   const [busyId, setBusyId] = useState('');
-  const [inspectAllBusy, setInspectAllBusy] = useState(false);
-  const [nurtureBatchBusy, setNurtureBatchBusy] = useState(false);
+  const [nurtureToggleBusy, setNurtureToggleBusy] = useState(false);
   const [nurtureDrawerId, setNurtureDrawerId] = useState('');
   const [disableBatchBusy, setDisableBatchBusy] = useState(false);
   const [selectedRowKeys, setSelectedRowKeys] = useState([]);
@@ -50,6 +49,13 @@ export default function AccountsPage({ onOpenImport }) {
     queryKey: ['cluster-nodes'],
     queryFn: () => apiGet('/api/cluster/nodes'),
   });
+
+  const nurtureQ = useQuery({
+    queryKey: ['nurture-status'],
+    queryFn: () => apiGet('/api/nurture/status'),
+    refetchInterval: 15000,
+  });
+  const autoNurtureEnabled = Boolean(nurtureQ.data?.config?.enabled);
 
   const onConfirmBatchRebind = async () => {
     if (!targetNodeId) return message.warning('请先选择目标服务器');
@@ -92,34 +98,18 @@ export default function AccountsPage({ onOpenImport }) {
   const data = listQ.data || {};
   const summary = data.summary || {};
 
-  const onInspectAll = async () => {
-    setInspectAllBusy(true);
+  const onToggleAutoNurture = async () => {
+    const nextEnabled = !autoNurtureEnabled;
+    setNurtureToggleBusy(true);
     try {
-      const payload = selectedRowKeys.length > 0 ? { ids: selectedRowKeys } : {};
-      const r = await apiPost('/api/accounts/inspect-all', payload);
-      const s = r.summary || {};
-      message.success(`检测完成（${s.total || 0}）：原生 ${s.doubaoCount || 0} · 会员 ${s.vipCount || 0} · 特惠 ${s.discountCount || 0}`);
-      if (selectedRowKeys.length > 0) setSelectedRowKeys([]);
-      qc.invalidateQueries({ queryKey: ['accounts-list'] });
+      await apiPost('/api/nurture/config', { enabled: nextEnabled });
+      message.success(nextEnabled ? '已开启全局自动养号' : '已关闭全局自动养号');
+      qc.invalidateQueries({ queryKey: ['nurture-status'] });
+      qc.invalidateQueries({ queryKey: ['system-health'] });
     } catch (e) {
       message.error(e.message);
     } finally {
-      setInspectAllBusy(false);
-    }
-  };
-
-  const onNurtureBatch = async () => {
-    setNurtureBatchBusy(true);
-    try {
-      const payload = selectedRowKeys.length > 0 ? { ids: selectedRowKeys } : { limit: 5 };
-      const r = await apiPost('/api/nurture/run-now', payload);
-      message.success(`养号完成：共处理 ${r.processed || 0} 个账号`);
-      if (selectedRowKeys.length > 0) setSelectedRowKeys([]);
-      qc.invalidateQueries({ queryKey: ['accounts-list'] });
-    } catch (e) {
-      message.error(e.message);
-    } finally {
-      setNurtureBatchBusy(false);
+      setNurtureToggleBusy(false);
     }
   };
 
@@ -420,25 +410,19 @@ export default function AccountsPage({ onOpenImport }) {
                 </Button>
               </Popconfirm>
               <Popconfirm
-                title={selectedRowKeys.length > 0 ? `确认对已选的 ${selectedRowKeys.length} 个账号执行养号？` : '确认一键养号（自动抽选最多 5 个待养账号）？'}
-                description="将通过各账号绑定节点发送自然对话请求"
-                okText="确认养号"
+                title={autoNurtureEnabled ? '确认关闭全局自动养号？' : '确认开启全局自动养号？'}
+                description={autoNurtureEnabled ? '关闭后将暂停新号预热与老号定时串行养号' : '开启后将按串行间隔自动完成新号预热与日常养号'}
+                okText={autoNurtureEnabled ? '确认关闭' : '确认开启'}
                 cancelText="取消"
-                onConfirm={onNurtureBatch}
+                onConfirm={onToggleAutoNurture}
               >
-                <Button icon={<ThunderboltOutlined />} loading={nurtureBatchBusy}>
-                  {selectedRowKeys.length > 0 ? `批量养号 (${selectedRowKeys.length})` : '一键养号'}
-                </Button>
-              </Popconfirm>
-              <Popconfirm
-                title={selectedRowKeys.length > 0 ? `确认检测已选的 ${selectedRowKeys.length} 个账号的会员/特惠状态？` : '确认全池检测所有账号的会员/特惠状态？'}
-                description={selectedRowKeys.length > 0 ? '仅检测当前勾选的账号' : '未勾选账号将逐个重扫全池，耗时较长；如需单测或批量测请先勾选'}
-                okText="确认检测"
-                cancelText="取消"
-                onConfirm={onInspectAll}
-              >
-                <Button type="primary" ghost loading={inspectAllBusy}>
-                  {selectedRowKeys.length > 0 ? `检测会员/特惠 (${selectedRowKeys.length})` : '检测号型/特惠'}
+                <Button
+                  type={autoNurtureEnabled ? 'primary' : 'default'}
+                  ghost={autoNurtureEnabled}
+                  icon={<ThunderboltOutlined />}
+                  loading={nurtureToggleBusy}
+                >
+                  {autoNurtureEnabled ? '自动养号：已开启' : '开启自动养号'}
                 </Button>
               </Popconfirm>
               {onOpenImport && <Button icon={<ImportOutlined />} onClick={onOpenImport}>导入 CK</Button>}
