@@ -430,8 +430,8 @@ export default function AccountsPage({ onOpenImport }) {
             current: page,
             pageSize,
             total: data.total || 0,
-            showSizeChanger: true,
-            pageSizeOptions: [15, 20, 50],
+            showSizeChanger: { getPopupContainer: () => document.body },
+            pageSizeOptions: [15, 20, 50, 100],
             showTotal: (t) => `共 ${t} 个账号`,
             onChange: (p, ps) => { setPage(p); setPageSize(ps); },
           }}

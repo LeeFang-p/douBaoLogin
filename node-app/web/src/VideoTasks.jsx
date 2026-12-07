@@ -1113,7 +1113,7 @@ export default function VideoTasksView() {
               current: page,
               pageSize,
               total,
-              showSizeChanger: true,
+              showSizeChanger: { getPopupContainer: () => document.body },
               pageSizeOptions: PAGE_SIZE_OPTIONS,
               showQuickJumper: true,
               showTotal: (t, range) => `共 ${t} 个任务 · 当前 ${range[0]}-${range[1]}`,

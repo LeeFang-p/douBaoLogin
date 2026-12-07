@@ -3368,7 +3368,7 @@ function MainWorkspace({ authUser, onLogout }) {
                         current: ledgerPage,
                         pageSize: ledgerPageSize,
                         total: ledgerData.total,
-                        showSizeChanger: true,
+                        showSizeChanger: { getPopupContainer: () => document.body },
                         pageSizeOptions: [20, 50, 100],
                         showQuickJumper: true,
                         showTotal: (total, range) =>
