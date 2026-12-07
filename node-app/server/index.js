@@ -191,7 +191,7 @@ db.ready
 const deviceProfileStore = new DeviceProfileStore({
   db,
   devicesDir: path.join(PROJECT_ROOT, '.doubao-devices'),
-  sourceNode: process.env.CLUSTER_NODE_NAME || os.hostname(),
+  sourceNode: process.env.CLUSTER_NODE_NAME || require('node:os').hostname(),
   logger: (line) => console.log(line),
 });
 db.ready
