@@ -304,7 +304,7 @@ class VideoGenerator {
     const cfg = this.#cfg();
     const chainMode = String(cfg.chain || 'canvas-first');
     const valid = (all || []).filter((a) => {
-      if (!a || !a.cookies || !a.cookies.sessionid || a.invalid) return false;
+      if (!a || !a.cookies || !a.cookies.sessionid || a.invalid || a.disabled) return false;
       if (this.clusterManager && !options.forceAccountId && !this.clusterManager.isAccountOwnedBySelf(a)) {
         return false;
       }

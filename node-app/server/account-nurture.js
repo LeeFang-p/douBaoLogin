@@ -157,7 +157,7 @@ class AccountNurtureService {
     if (!this.accountStore || !this.videoQuota) return;
     const blocks = await this.videoQuota.doubaoBlocks(now).catch(() => ({}));
     for (const acc of this.accountStore.accounts || []) {
-      if (!acc || acc.invalid) continue;
+      if (!acc || acc.invalid || acc.disabled) continue;
       if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) continue;
       const key = String(acc.accId || acc.userId || acc.id);
       const blk = blocks[key];
@@ -305,6 +305,9 @@ class AccountNurtureService {
     if (!acc || !acc.cookies || !acc.cookies.sessionid) {
       return { id: acc?.id || '', ok: false, risk: false, error: '账号缺少 sessionid' };
     }
+    if (acc.disabled) {
+      return { id: acc.id, name: acc.name || acc.id, ok: false, risk: false, skipped: true, error: '账号已手动停用，跳过养号' };
+    }
     if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) {
       return {
         id: acc.id,
@@ -446,7 +449,7 @@ class AccountNurtureService {
       // 0 点刷新后仍有剩余额度（尚未接满/未接到单子）的账号才参与日常养号
       const blocks = this.videoQuota ? await this.videoQuota.doubaoBlocks(now).catch(() => ({})) : {};
       const allOwn = (this.accountStore.accounts || []).filter((a) => (
-        a && !a.invalid && a.cookies?.sessionid
+        a && !a.invalid && !a.disabled && a.cookies?.sessionid
         && (!this.clusterManager || this.clusterManager.isAccountOwnedBySelf(a))
       ));
       const quotaMap = new Map();
@@ -542,7 +545,7 @@ class AccountNurtureService {
       const blocks = await this.videoQuota.doubaoBlocks(now).catch(() => ({}));
       // 1) 同步正在风控冷却（含服务重启后持久化的 riskRecheckPending）的本机账号
       for (const acc of this.accountStore.accounts || []) {
-        if (!acc || acc.invalid) continue;
+        if (!acc || acc.invalid || acc.disabled) continue;
         if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) continue;
         const key = String(acc.accId || acc.userId || acc.id);
         const blk = blocks[key];
@@ -566,7 +569,7 @@ class AccountNurtureService {
         const accId = dueIds[i];
         this.riskWatch.delete(accId);
         const acc = (this.accountStore.accounts || []).find((a) => String(a.id) === accId);
-        if (!acc || acc.invalid || !acc.cookies?.sessionid) continue;
+        if (!acc || acc.invalid || acc.disabled || !acc.cookies?.sessionid) continue;
         await this.nurtureAccount(acc, { reason: 'risk-recheck' });
         if (i < dueIds.length - 1) {
           await new Promise((r) => setTimeout(r, 2000 + Math.floor(Math.random() * 2000)));
@@ -586,7 +589,7 @@ class AccountNurtureService {
     const now = Date.now();
     const candidates = [];
     for (const acc of this.accountStore.accounts || []) {
-      if (!acc || acc.invalid || !acc.cookies?.sessionid) continue;
+      if (!acc || acc.invalid || acc.disabled || !acc.cookies?.sessionid) continue;
       if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) continue;
       const info = this.getWarmupInfo(acc, now);
       if (!info.warmingUp) continue;
@@ -647,7 +650,7 @@ class AccountNurtureService {
     try {
       const blocks = this.videoQuota ? await this.videoQuota.doubaoBlocks(now).catch(() => ({})) : {};
       const ownAccounts = (this.accountStore.accounts || []).filter((a) => (
-        a && !a.invalid && a.cookies?.sessionid
+        a && !a.invalid && !a.disabled && a.cookies?.sessionid
         && (!this.clusterManager || this.clusterManager.isAccountOwnedBySelf(a))
       ));
       if (!ownAccounts.length) {
@@ -786,7 +789,7 @@ class AccountNurtureService {
   getStatus() {
     const today = todayKey();
     const now = Date.now();
-    const accounts = (this.accountStore?.accounts || []).filter((a) => !a.invalid);
+    const accounts = (this.accountStore?.accounts || []).filter((a) => !a.invalid && !a.disabled);
     const localAccounts = accounts.filter((a) => !this.clusterManager || this.clusterManager.isAccountOwnedBySelf(a));
     const nurturedToday = accounts.filter((a) => {
       const st = this.state[a.id];

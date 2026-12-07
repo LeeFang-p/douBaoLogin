@@ -635,7 +635,7 @@ const clusterManager = new ClusterManager({
   logger: (line) => console.log(line),
 });
 clusterManager.setBindingSyncHandler({
-  getLocalBoundCount: (nodeId) => (accountStore.accounts || []).filter((a) => !a.invalid && String(a.boundNodeId || '') === String(nodeId)).length,
+  getLocalBoundCount: (nodeId) => (accountStore.accounts || []).filter((a) => !a.invalid && !a.disabled && String(a.boundNodeId || '') === String(nodeId)).length,
   syncAccounts: () => accountStore.load(),
   syncRuntime: async () => {
     await Promise.all([
@@ -649,7 +649,7 @@ clusterManager.setIpChangeHandler(async ({ oldIp, newIp }) => {
   const protectMin = Math.max(5, Number(clusterManager.config?.rebindProtectMinutes) || 30);
   const until = Date.now() + protectMin * 60_000;
   for (const acc of accountStore.accounts || []) {
-    if (!acc || acc.invalid) continue;
+    if (!acc || acc.invalid || acc.disabled) continue;
     if (String(acc.boundNodeId || '') === String(clusterManager.nodeId)) {
       await healthTracker.setRebindProtect(acc.id, until).catch(() => {});
     }
@@ -777,7 +777,7 @@ clusterManager.init()
     const svidBackfillTimer = setInterval(async () => {
       if (svidBackfillBusy || !clusterManager.isEnabled()) return;
       const missing = (accountStore.accounts || []).find(
-        (a) => !a.invalid && a.cookies?.sessionid && !a.cookies?.s_v_web_id
+        (a) => !a.invalid && !a.disabled && a.cookies?.sessionid && !a.cookies?.s_v_web_id
           && clusterManager.isAccountOwnedBySelf(a)
           && (!a.createdAt || (Date.now() - Number(a.createdAt)) >= 120_000),
       );
@@ -977,7 +977,7 @@ app.post(
     const { id, all = false, limit = 10 } = req.body || {};
     if (all) {
       const targets = (accountStore.accounts || [])
-        .filter((a) => !a.invalid && a.cookies && a.cookies.sessionid && !a.cookies.s_v_web_id)
+        .filter((a) => !a.invalid && !a.disabled && a.cookies && a.cookies.sessionid && !a.cookies.s_v_web_id)
         .slice(0, Number(limit) || 10);
       const results = [];
       for (const a of targets) {
@@ -1009,7 +1009,7 @@ app.post(
     const { id, all = false, check = false } = req.body || {};
     if (all) {
       const targets = (accountStore.accounts || []).filter(
-        (a) => !a.invalid && (req.body.includeDone || a.watermarkStatus !== 'done'),
+        (a) => !a.invalid && !a.disabled && (req.body.includeDone || a.watermarkStatus !== 'done'),
       );
       const results = [];
       for (const a of targets) {
@@ -1042,7 +1042,7 @@ app.post(
   asyncRoute(async (_req, res) => {
     // 失效号会话已经死了，再探必然 expired：直接排除，只标注在结果里；跨机账号转发绑定机执行
     const accounts = accountStore.accounts || [];
-    const live = accounts.filter((a) => !a.invalid);
+    const live = accounts.filter((a) => !a.invalid && !a.disabled);
     const skipped = accounts.length - live.length;
     const results = [];
     for (const a of live) {
@@ -2300,7 +2300,7 @@ app.post(
     const results = [];
     const allAccounts = accountStore.list();
     // 已失效的号不再参与批量保活（会话已死，探活必然 SESSION_INVALID，白跑）
-    const targets = allAccounts.filter((a) => !a.invalid && isSmsKeepaliveAccount(a));
+    const targets = allAccounts.filter((a) => !a.invalid && !a.disabled && isSmsKeepaliveAccount(a));
     for (const acc of targets) {
       const logs = [];
       try {
@@ -2612,6 +2612,7 @@ app.get('/api/accounts/list', asyncRoute(async (req, res) => {
       homeNodeId: acc.homeNodeId || acc.boundNodeId || '',
       homeNodeName: acc.homeNodeName || acc.boundNodeName || '',
       failoverActive: Boolean(acc.failoverActive),
+      disabled: Boolean(acc.disabled),
       sessionValid,
       sessionRemainingDays: remDays,
       quotaUsed: q ? q.used : 0,
@@ -2652,8 +2653,10 @@ app.get('/api/accounts/list', asyncRoute(async (req, res) => {
   else if (kind === 'lark') items = items.filter((x) => x.accountKind === 'lark');
   else if (kind === 'vip') items = items.filter((x) => x.isVip);
   else if (kind === 'discount') items = items.filter((x) => x.hasDiscount);
-  if (session === 'valid') items = items.filter((x) => x.sessionValid);
+  if (session === 'valid') items = items.filter((x) => x.sessionValid && !x.disabled);
   else if (session === 'invalid') items = items.filter((x) => !x.sessionValid);
+  else if (session === 'disabled') items = items.filter((x) => x.disabled);
+  else if (session === 'enabled') items = items.filter((x) => !x.disabled);
   if (nodeId) items = items.filter((x) => x.boundNodeId === nodeId);
 
   const total = items.length;
@@ -2665,12 +2668,25 @@ app.get('/api/accounts/list', asyncRoute(async (req, res) => {
     pageSize,
     summary: {
       total: all.length,
-      valid: all.filter((a) => !a.invalid).length,
-      vip: all.filter((a) => accountInspector.getProfile(a.id)?.isVip).length,
-      discount: all.filter((a) => accountInspector.getProfile(a.id)?.hasDiscount).length,
+      valid: all.filter((a) => !a.invalid && !a.disabled).length,
+      disabled: all.filter((a) => a.disabled).length,
+      vip: all.filter((a) => !a.disabled && accountInspector.getProfile(a.id)?.isVip).length,
+      discount: all.filter((a) => !a.disabled && accountInspector.getProfile(a.id)?.hasDiscount).length,
     },
     items: items.slice(start, start + pageSize),
   });
+}));
+
+// 批量/单个停用或启用账号（不影响会话本身，停用后不参与调度/养号/保活/巡检）
+app.post('/api/accounts/set-disabled', asyncRoute(async (req, res) => {
+  const { id, ids, all = false, disabled = true } = req.body || {};
+  const list = Array.isArray(ids) ? ids.map(String).filter(Boolean) : (id ? [String(id)] : []);
+  if (!all && !list.length) {
+    return res.status(400).json({ ok: false, error: '请传入 id / ids 或 all=true' });
+  }
+  const result = await accountStore.setDisabled({ ids: list, all: Boolean(all), disabled: Boolean(disabled) });
+  _accountsQuotaCache.at = 0;
+  res.json({ ok: true, ...result });
 }));
 
 app.get('/api/accounts/:id/nurture', asyncRoute(async (req, res) => {
@@ -2857,7 +2873,7 @@ app.post('/api/accounts/inspect-all', asyncRoute(async (req, res) => {
   const reqIds = Array.isArray(req.body?.ids) ? req.body.ids.map(String).filter(Boolean) : [];
   const idSet = reqIds.length ? new Set(reqIds) : null;
   const list = (accountStore.accounts || []).filter((a) => (
-    a && a.cookies && a.cookies.sessionid && !a.invalid
+    a && a.cookies && a.cookies.sessionid && !a.invalid && !a.disabled
     && (!idSet || idSet.has(String(a.id)))
   ));
   const results = [];
@@ -2926,7 +2942,7 @@ app.post('/api/nurture/run-now', asyncRoute(async (req, res) => {
   if (reqIds.length) {
     const idSet = new Set(reqIds);
     const targets = (accountStore.accounts || []).filter(
-      (a) => a && !a.invalid && a.cookies?.sessionid && idSet.has(String(a.id)),
+      (a) => a && !a.invalid && !a.disabled && a.cookies?.sessionid && idSet.has(String(a.id)),
     );
     const results = [];
     for (let i = 0; i < targets.length; i += 1) {
@@ -3015,7 +3031,8 @@ app.get('/api/system/health', asyncRoute(async (_req, res) => {
   // 4) 配额概览
   let quotaSummary = null;
   try {
-    const qs = await videoQuota.status({ accounts: accountStore.accounts || [] });
+    const activeAccounts = (accountStore.accounts || []).filter((a) => !a.invalid && !a.disabled);
+    const qs = await videoQuota.status({ accounts: activeAccounts });
     quotaSummary = {
       totalAccounts: (qs.accounts || []).length,
       remaining: (qs.summary || []).reduce((acc, s) => acc + Number(s.remaining || 0), 0),

@@ -81,12 +81,12 @@ pgTypes.setTypeParser(20, (v) => (v == null ? null : Number(v)));
  * 批量路径一律压成一条 json_to_recordset 多行 upsert，往返次数与账号数无关。
  */
 const DOUBAO_COLS = `acc_id, user_id, name, sec_uid, avatar, mobile, cookie_file, cookies, cookie_count,
-         dpop_priv, dpop_pub, lark, last_keepalive_at, next_due_at, invalid, last_error,
+         dpop_priv, dpop_pub, lark, last_keepalive_at, next_due_at, invalid, disabled, last_error,
          profile_dir, com, phone, source, watermark_status, watermark_at, gen_confirm_status, gen_confirm_at, login_method, created_at, updated_at`;
 
 const DOUBAO_JSON_TYPES = `acc_id text, user_id text, name text, sec_uid text, avatar text, mobile text,
           cookie_file text, cookies text, cookie_count integer, dpop_priv text, dpop_pub text,
-          lark text, last_keepalive_at bigint, next_due_at bigint, invalid integer,
+          lark text, last_keepalive_at bigint, next_due_at bigint, invalid integer, disabled integer,
           last_error text, profile_dir text, com text, phone text, source text,
           watermark_status text, watermark_at bigint, gen_confirm_status text, gen_confirm_at bigint, login_method text, created_at bigint, updated_at bigint`;
 
@@ -94,7 +94,7 @@ const DOUBAO_SELECT = `x.acc_id, x.user_id, coalesce(x.name, ''), coalesce(x.sec
          coalesce(x.avatar, ''), coalesce(x.mobile, ''), coalesce(x.cookie_file, ''),
          coalesce(x.cookies, '{}'), coalesce(x.cookie_count, 0), coalesce(x.dpop_priv, ''),
          coalesce(x.dpop_pub, ''), coalesce(x.lark, ''), coalesce(x.last_keepalive_at, 0),
-         coalesce(x.next_due_at, 0), coalesce(x.invalid, 0), coalesce(x.last_error, ''),
+         coalesce(x.next_due_at, 0), coalesce(x.invalid, 0), coalesce(x.disabled, 0), coalesce(x.last_error, ''),
          coalesce(x.profile_dir, ''), coalesce(x.com, ''), coalesce(x.phone, ''),
          coalesce(x.source, ''), coalesce(x.watermark_status, ''), coalesce(x.watermark_at, 0),
          coalesce(x.gen_confirm_status, ''), coalesce(x.gen_confirm_at, 0),
@@ -447,6 +447,7 @@ class Db {
       `ALTER TABLE dl_doubao_accounts ADD COLUMN home_node_id TEXT DEFAULT ''`,
       `ALTER TABLE dl_doubao_accounts ADD COLUMN home_node_name TEXT DEFAULT ''`,
       `ALTER TABLE dl_doubao_accounts ADD COLUMN failover_active BOOLEAN DEFAULT FALSE`,
+      `ALTER TABLE dl_doubao_accounts ADD COLUMN disabled INTEGER DEFAULT 0`,
       `CREATE INDEX IF NOT EXISTS idx_dl_doubao_accounts_bound_node ON dl_doubao_accounts(bound_node_id)`,
       // 视频任务统一调度与租约列
       `ALTER TABLE dl_video_tasks ADD COLUMN assigned_node_id TEXT DEFAULT ''`,
@@ -825,6 +826,7 @@ class Db {
       last_keepalive_at: a.lastKeepAliveAt || 0,
       next_due_at: a.nextDueAt || 0,
       invalid: a.invalid ? 1 : 0,
+      disabled: a.disabled ? 1 : 0,
       last_error: a.lastError || '',
       profile_dir: a.profileDir || '',
       com: a.com || '',
@@ -846,7 +848,7 @@ class Db {
           mobile=@mobile, cookie_file=@cookie_file, cookies=@cookies, cookie_count=@cookie_count,
           dpop_priv=@dpop_priv, dpop_pub=@dpop_pub, lark=@lark,
           last_keepalive_at=@last_keepalive_at, next_due_at=@next_due_at,
-          invalid=@invalid, last_error=@last_error, profile_dir=@profile_dir,
+          invalid=@invalid, disabled=@disabled, last_error=@last_error, profile_dir=@profile_dir,
           watermark_status=CASE WHEN @watermark_status != '' THEN @watermark_status ELSE watermark_status END,
           watermark_at=CASE WHEN @watermark_at != 0::bigint THEN @watermark_at ELSE watermark_at END,
           gen_confirm_status=CASE WHEN @gen_confirm_status != '' THEN @gen_confirm_status ELSE gen_confirm_status END,
@@ -864,12 +866,12 @@ class Db {
     await this.#query(`
       INSERT INTO dl_doubao_accounts
         (acc_id, user_id, name, sec_uid, avatar, mobile, cookie_file, cookies, cookie_count,
-         dpop_priv, dpop_pub, lark, last_keepalive_at, next_due_at, invalid, last_error,
+         dpop_priv, dpop_pub, lark, last_keepalive_at, next_due_at, invalid, disabled, last_error,
          profile_dir, com, phone, source, watermark_status, watermark_at,
          gen_confirm_status, gen_confirm_at, login_method, created_at, updated_at)
       VALUES (@acc_id, @user_id, @name, @sec_uid, @avatar, @mobile, @cookie_file, @cookies,
          @cookie_count, @dpop_priv, @dpop_pub, @lark, @last_keepalive_at, @next_due_at,
-         @invalid, @last_error, @profile_dir, @com, @phone, @source, @watermark_status, @watermark_at,
+         @invalid, @disabled, @last_error, @profile_dir, @com, @phone, @source, @watermark_status, @watermark_at,
          @gen_confirm_status, @gen_confirm_at, @login_method, @created_at, @updated_at)
     `, row);
   }
@@ -894,6 +896,7 @@ class Db {
       last_keepalive_at: Number(a.lastKeepAliveAt) || 0,
       next_due_at: Number(a.nextDueAt) || 0,
       invalid: a.invalid ? 1 : 0,
+      disabled: a.disabled ? 1 : 0,
       last_error: a.lastError || '',
       profile_dir: a.profileDir || '',
       com: a.com || '',
@@ -941,6 +944,7 @@ class Db {
         last_keepalive_at=excluded.last_keepalive_at,
         next_due_at=excluded.next_due_at,
         invalid=excluded.invalid,
+        disabled=excluded.disabled,
         last_error=excluded.last_error,
         profile_dir=excluded.profile_dir,
         watermark_status=CASE WHEN excluded.watermark_status <> '' THEN excluded.watermark_status
@@ -1009,6 +1013,8 @@ class Db {
                          THEN dl_doubao_accounts.next_due_at ELSE excluded.next_due_at END,
         invalid=CASE WHEN coalesce(dl_doubao_accounts.invalid, 0) <> 0 THEN dl_doubao_accounts.invalid
                      ELSE excluded.invalid END,
+        disabled=CASE WHEN coalesce(dl_doubao_accounts.disabled, 0) <> 0 THEN dl_doubao_accounts.disabled
+                      ELSE excluded.disabled END,
         last_error=CASE WHEN coalesce(dl_doubao_accounts.last_error, '') <> '' THEN dl_doubao_accounts.last_error
                         ELSE excluded.last_error END,
         profile_dir=CASE WHEN coalesce(dl_doubao_accounts.profile_dir, '') <> '' THEN dl_doubao_accounts.profile_dir
@@ -1066,6 +1072,7 @@ class Db {
       lastKeepAliveAt: row.last_keepalive_at || a.lastKeepAliveAt || 0,
       nextDueAt: row.next_due_at || a.nextDueAt || 0,
       invalid: row.invalid || a.invalid || false,
+      disabled: row.disabled || a.disabled || false,
       lastError: row.last_error || a.lastError || '',
       profileDir: row.profile_dir || a.profileDir || '',
       watermarkStatus: row.watermark_status || a.watermarkStatus || '',
@@ -1100,6 +1107,27 @@ class Db {
       'UPDATE dl_doubao_accounts SET gen_confirm_status = $1, gen_confirm_at = $2, updated_at = $2 WHERE acc_id = $3',
       [status || '', at, String(accId)],
     );
+  }
+
+  /** 批量/单个启停账号：disabled=1 停用（暂停调度、养号、保活与巡检，不改动 Cookie，不占用节点配额）。 */
+  async setDoubaoAccountsDisabled({ ids = [], all = false, disabled = true } = {}) {
+    await this.ready;
+    const now = Date.now();
+    const flag = disabled ? 1 : 0;
+    if (all) {
+      const r = await this.#query(
+        'UPDATE dl_doubao_accounts SET disabled = $1, updated_at = $2',
+        [flag, now],
+      );
+      return Number(r.rowCount || 0);
+    }
+    const list = (Array.isArray(ids) ? ids : []).map((x) => String(x || '').trim()).filter(Boolean);
+    if (!list.length) return 0;
+    const r = await this.#query(
+      'UPDATE dl_doubao_accounts SET disabled = $1, updated_at = $2 WHERE acc_id = ANY($3::text[])',
+      [flag, now, list],
+    );
+    return Number(r.rowCount || 0);
   }
 
   /** 修复无 acc_id 的遗留行：有 userId 的补稳定 id；双写时代留下的空行清理。 */
@@ -2046,14 +2074,14 @@ class Db {
     await this.ready;
     if (nodeId) {
       const r = await this.#query(
-        'SELECT COUNT(*)::int AS n FROM dl_doubao_accounts WHERE bound_node_id = $1 AND (invalid IS NULL OR invalid = 0)',
+        'SELECT COUNT(*)::int AS n FROM dl_doubao_accounts WHERE bound_node_id = $1 AND (invalid IS NULL OR invalid = 0) AND (disabled IS NULL OR disabled = 0)',
         [String(nodeId)],
       );
       return Number(r.rows[0]?.n || 0);
     }
     const r = await this.#query(
       `SELECT COALESCE(bound_node_id, '') AS node_id, COUNT(*)::int AS n
-       FROM dl_doubao_accounts WHERE (invalid IS NULL OR invalid = 0)
+       FROM dl_doubao_accounts WHERE (invalid IS NULL OR invalid = 0) AND (disabled IS NULL OR disabled = 0)
        GROUP BY COALESCE(bound_node_id, '')`,
     );
     return Object.fromEntries(r.rows.map((x) => [x.node_id, Number(x.n)]));
@@ -2754,6 +2782,7 @@ function rowToDoubao(row) {
     lastKeepAliveAt: row.last_keepalive_at || 0,
     nextDueAt: row.next_due_at || 0,
     invalid: Boolean(row.invalid),
+    disabled: Boolean(row.disabled),
     lastError: row.last_error || '',
     profileDir: row.profile_dir || '',
     com: row.com,

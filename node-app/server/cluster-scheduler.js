@@ -156,7 +156,7 @@ class ClusterScheduler {
 
       // 5) 加载有效账号与当前封锁情况
       const allAccounts = (this.accounts?.accounts || []).filter(
-        (a) => a && !a.invalid && a.cookies?.sessionid,
+        (a) => a && !a.invalid && !a.disabled && a.cookies?.sessionid,
       );
       if (!allAccounts.length) {
         for (const t of unassigned) {
@@ -318,7 +318,7 @@ class ClusterScheduler {
    *   2) 若某节点离线超过 offlineFailoverHours（默认 24 小时），将其名下账号随机分配给其他有余量的在线节点，并保留原节点记录。
    */
   async #syncOfflineFailoverAndRestore(now, nodes = [], activeTasks = []) {
-    const allAccounts = (this.accounts?.accounts || []).filter((a) => a && !a.invalid);
+    const allAccounts = (this.accounts?.accounts || []).filter((a) => a && !a.invalid && !a.disabled);
     if (!allAccounts.length || !nodes.length) return;
 
     const nodeMap = new Map(nodes.map((n) => [String(n.nodeId), n]));

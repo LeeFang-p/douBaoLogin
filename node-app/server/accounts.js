@@ -249,6 +249,7 @@ class AccountStore {
       lastKeepAliveAt: acc.lastKeepAliveAt || 0,
       nextDueAt: acc.nextDueAt || 0,
       invalid: Boolean(acc.invalid),
+      disabled: Boolean(acc.disabled),
       lastError: acc.lastError || '',
       profileDir: acc.profileDir || '',
       com: acc.com || '',
@@ -282,6 +283,30 @@ class AccountStore {
     if (!acc) return;
     if (this.db) await this.db.saveDoubaoAccount(this.#toDbRow(acc));
     await this.#writeSnapshot();
+  }
+
+  async setDisabled({ ids = [], all = false, disabled = true } = {}) {
+    const flag = Boolean(disabled);
+    const idSet = new Set((Array.isArray(ids) ? ids : []).map(String).filter(Boolean));
+    let affected = 0;
+    for (const acc of this.accounts) {
+      if (!acc) continue;
+      if (all || idSet.has(String(acc.id)) || idSet.has(String(acc.accId || ''))) {
+        acc.disabled = flag;
+        affected += 1;
+      }
+    }
+    if (this.db) {
+      const dbUpdated = await this.db.setDoubaoAccountsDisabled({
+        ids: [...idSet],
+        all: Boolean(all),
+        disabled: flag,
+      });
+      if (dbUpdated > 0) affected = dbUpdated;
+    }
+    await this.#writeSnapshot().catch(() => {});
+    this.log(`[账号] 已${flag ? '停用' : '启用'} ${affected} 个账号`);
+    return { affected, disabled: flag };
   }
 
   /**
@@ -369,6 +394,7 @@ class AccountStore {
       lastKeepAliveAt: 0,
       nextDueAt: Date.now() + Math.floor(Math.random() * FIRST_DUE_JITTER_MS),
       invalid: false,
+      disabled: false,
       lastError: '',
       createdAt: Date.now(),
       profileDir: '',
@@ -395,6 +421,9 @@ class AccountStore {
 
   /** 硬拦截：严格绑定模式下，非本机绑定账号绝不允许从本机 IP 发起任何豆包请求。 */
   #assertOwnedBySelf(acc, actionLabel = '操作') {
+    if (acc && acc.disabled) {
+      throw new LoginError(`账号「${acc.name || acc.id}」已手动停用，禁止执行${actionLabel}`, 'ACCOUNT_DISABLED');
+    }
     if (this.clusterManager && acc && !this.clusterManager.isAccountOwnedBySelf(acc)) {
       const target = acc.boundNodeName || acc.boundNodeId || '其他节点';
       throw new LoginError(
@@ -454,6 +483,7 @@ class AccountStore {
 
   /** 登录后自动设置（非阻塞、仅本机绑定号执行、新号带冷启动错峰延迟防同 IP 并发突发）。 */
   autoSetupWatermark(acc, { delayMs = 0 } = {}) {
+    if (!acc || acc.disabled) return;
     if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) {
       this.log(`[去水印] 账号 ${acc.name || acc.id} 归属远端节点「${acc.boundNodeName || acc.boundNodeId}」，本机跳过直连设置`);
       return;
@@ -469,7 +499,7 @@ class AccountStore {
 
   /** 登录入池后自动检测号型（原生/飞书）、会员状态与特惠价（非阻塞、仅本机绑定号执行、新号错峰）。 */
   autoInspect(acc, { delayMs = 0 } = {}) {
-    if (!this.inspector || !acc || !acc.cookies?.sessionid) return;
+    if (!this.inspector || !acc || acc.disabled || !acc.cookies?.sessionid) return;
     if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) {
       this.log(`[账号画像] 账号 ${acc.name || acc.id} 归属远端节点「${acc.boundNodeName || acc.boundNodeId}」，本机跳过直连检测`);
       return;
@@ -646,7 +676,7 @@ class AccountStore {
   /** 批量采集缺失 s_v_web_id 的账号（仅处理本机绑定号，逐个开浏览器串行防挤占）。 */
   async harvestDeviceVerifyAll({ limit = 10 } = {}) {
     const targets = this.accounts
-      .filter((a) => !a.invalid
+      .filter((a) => !a.invalid && !a.disabled
         && a.cookies && a.cookies.sessionid && !a.cookies.s_v_web_id
         && (!this.clusterManager || this.clusterManager.isAccountOwnedBySelf(a)))
       .slice(0, limit);
@@ -670,7 +700,7 @@ class AccountStore {
     const now = Date.now();
     // 已失效的号与非本机绑定的号不再本地直接发包（保证单号单 IP）
     const targets = this.accounts.filter(
-      (a) => !a.invalid
+      (a) => !a.invalid && !a.disabled
         && (!onlyPending || a.watermarkStatus !== 'done')
         && (!minAgeMs || !a.createdAt || (now - Number(a.createdAt)) >= minAgeMs)
         && (!this.clusterManager || this.clusterManager.isAccountOwnedBySelf(a)),
@@ -863,6 +893,7 @@ class AccountStore {
       sessionRemainingDays: remainingMs === null ? null : Math.max(0, Math.round((remainingMs / DAY_MS) * 10) / 10),
       sessionValid: remainingMs === null ? !acc.invalid : remainingMs > 0,
       invalid: Boolean(acc.invalid),
+      disabled: Boolean(acc.disabled),
       lastError: acc.lastError || '',
       accountType: accountKind,
       accountKind,
@@ -1186,7 +1217,7 @@ class AccountStore {
           if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) {
             continue;
           }
-          if (acc.invalid || !acc.cookies || !acc.cookies.sessionid) continue;
+          if (acc.invalid || acc.disabled || !acc.cookies || !acc.cookies.sessionid) continue;
 
           const guard = parseSidGuard(acc.cookies && acc.cookies.sid_guard);
           if (!isSmsKeepaliveAccount(acc)) {

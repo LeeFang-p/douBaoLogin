@@ -301,6 +301,9 @@ class AccountInspector {
     if (!acc || !acc.cookies || !Object.keys(acc.cookies).length) {
       throw new Error('账号缺少 Cookie，无法检测');
     }
+    if (acc.disabled) {
+      throw new Error(`账号「${acc.name || acc.id}」已手动停用，禁止检测`);
+    }
     if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) {
       throw new Error(`账号「${acc.name || acc.id}」已绑定至节点「${acc.boundNodeName || acc.boundNodeId}」，禁止本机直连检测`);
     }
@@ -437,7 +440,7 @@ class AccountInspector {
    * 已到期的 2.5 号自动落回 2.0 Fast 池。
    */
   async syncMembershipOne(acc) {
-    if (!acc || !acc.cookies || !acc.cookies.sessionid) return null;
+    if (!acc || acc.disabled || !acc.cookies || !acc.cookies.sessionid) return null;
     if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) return null;
     const prev = this.getProfile(acc.id);
     if (!prev) return this.inspectAccount(acc);
@@ -501,7 +504,7 @@ class AccountInspector {
       if (clusterManager && !clusterManager.isEnabled()) return;
       const now = Date.now();
       const list = (accountStore.accounts || []).filter((a) => {
-        if (!a || a.invalid || !a.cookies?.sessionid) return false;
+        if (!a || a.invalid || a.disabled || !a.cookies?.sessionid) return false;
         if (clusterManager && !clusterManager.isAccountOwnedBySelf(a)) return false;
         const prev = this.getProfile(a.id);
         if (prev && Number(prev.checkedAt || 0) > 0 && (now - Number(prev.checkedAt)) < FRESH_TTL_MS) {
@@ -540,7 +543,7 @@ class AccountInspector {
   async inspectBatch(accounts, { onlyUnchecked = false, minAgeMs = 0, minDelayMs = 2500, maxDelayMs = 6000, maxConsecutiveFails = 3 } = {}) {
     const now = Date.now();
     const valid = (Array.isArray(accounts) ? accounts : []).filter((a) => {
-      if (!a || a.invalid || !a.cookies || !a.cookies.sessionid) return false;
+      if (!a || a.invalid || a.disabled || !a.cookies || !a.cookies.sessionid) return false;
       const prev = this.profiles[String(a.id)];
       if (onlyUnchecked && prev) return false;
       if (minAgeMs > 0 && prev && Number(prev.checkedAt || 0) > 0 && (now - Number(prev.checkedAt)) < minAgeMs) return false;
@@ -581,7 +584,7 @@ class AccountInspector {
   getDiscountAccounts(accounts = []) {
     const out = [];
     for (const acc of accounts) {
-      if (!acc || acc.invalid) continue;
+      if (!acc || acc.invalid || acc.disabled) continue;
       const p = this.getProfile(acc.id);
       if (p && p.hasDiscount && !p.isVip) {
         out.push({
@@ -605,7 +608,7 @@ class AccountInspector {
   getExpiringVipAccounts(accounts = [], days = 3) {
     const out = [];
     for (const acc of accounts) {
-      if (!acc || acc.invalid) continue;
+      if (!acc || acc.invalid || acc.disabled) continue;
       const p = this.getProfile(acc.id);
       if (p && p.isVip && p.vipDaysLeft !== null && p.vipDaysLeft <= days) {
         out.push({
@@ -631,7 +634,8 @@ class AccountInspector {
       if (clusterManager && !clusterManager.isEnabled()) return;
       const nowTs = Date.now();
       const list = (accountStore.accounts || []).filter(
-        (a) => (!clusterManager || clusterManager.isAccountOwnedBySelf(a))
+        (a) => !a.disabled
+          && (!clusterManager || clusterManager.isAccountOwnedBySelf(a))
           && (!onlyUnchecked || !a.createdAt || (nowTs - Number(a.createdAt)) >= 120_000),
       );
       if (!list.length) return;

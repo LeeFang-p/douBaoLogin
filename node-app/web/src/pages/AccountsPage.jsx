@@ -14,8 +14,10 @@ import {
   Tooltip,
 } from 'antd';
 import {
+  CheckCircleOutlined,
   ClusterOutlined,
   ImportOutlined,
+  PauseCircleOutlined,
   ReloadOutlined,
   SearchOutlined,
   TeamOutlined,
@@ -37,6 +39,7 @@ export default function AccountsPage({ onOpenImport }) {
   const [inspectAllBusy, setInspectAllBusy] = useState(false);
   const [nurtureBatchBusy, setNurtureBatchBusy] = useState(false);
   const [nurtureDrawerId, setNurtureDrawerId] = useState('');
+  const [disableBatchBusy, setDisableBatchBusy] = useState(false);
   const [selectedRowKeys, setSelectedRowKeys] = useState([]);
   const [rebindOpen, setRebindOpen] = useState(false);
   const [targetNodeId, setTargetNodeId] = useState('');
@@ -119,6 +122,35 @@ export default function AccountsPage({ onOpenImport }) {
     }
   };
 
+  const onToggleDisableOne = async (r) => {
+    const nextDisabled = !r.disabled;
+    setBusyId(`dis-${r.id}`);
+    try {
+      await apiPost('/api/accounts/set-disabled', { id: r.id, disabled: nextDisabled });
+      message.success(nextDisabled ? `已停用「${r.name}」` : `已启用「${r.name}」`);
+      qc.invalidateQueries({ queryKey: ['accounts-list'] });
+    } catch (e) {
+      message.error(e.message);
+    } finally {
+      setBusyId('');
+    }
+  };
+
+  const onSetDisabledBatch = async ({ disabled, all = false }) => {
+    setDisableBatchBusy(true);
+    try {
+      const payload = all ? { all: true, disabled } : { ids: selectedRowKeys, disabled };
+      const r = await apiPost('/api/accounts/set-disabled', payload);
+      message.success(`${disabled ? '停用' : '启用'}完成：共 ${r.affected || 0} 个账号`);
+      if (!all) setSelectedRowKeys([]);
+      qc.invalidateQueries({ queryKey: ['accounts-list'] });
+    } catch (e) {
+      message.error(e.message);
+    } finally {
+      setDisableBatchBusy(false);
+    }
+  };
+
   const onInspectOne = async (id) => {
     setBusyId(`insp-${id}`);
     try {
@@ -169,10 +201,11 @@ export default function AccountsPage({ onOpenImport }) {
       render: (_, r) => (
         <div>
           <Space size={4}>
-            <strong style={{ fontSize: 13 }}>{r.name}</strong>
+            <strong style={{ fontSize: 13, opacity: r.disabled ? 0.55 : 1 }}>{r.name}</strong>
             <Tag color={r.accountKind === 'lark' ? 'purple' : 'blue'} style={{ margin: 0, fontSize: 11 }}>
               {r.accountKind === 'lark' ? '飞书' : '原生'}
             </Tag>
+            {r.disabled && <Tag color="default" style={{ margin: 0, fontSize: 11 }}>已停用</Tag>}
           </Space>
           <div className="mono" style={{ fontSize: 11, color: '#64748b' }}>
             {r.phone || r.doubaoMobile || '—'}
@@ -321,11 +354,22 @@ export default function AccountsPage({ onOpenImport }) {
     {
       title: '操作',
       key: 'act',
-      width: 120,
+      width: 175,
       render: (_, r) => (
         <Space size={4}>
-          <Button size="small" loading={busyId === `insp-${r.id}`} onClick={() => onInspectOne(r.id)}>重测</Button>
-          <Button size="small" icon={<ThunderboltOutlined />} loading={busyId === `nur-${r.id}`} onClick={() => onNurtureOne(r.id)}>养号</Button>
+          <Button size="small" disabled={Boolean(r.disabled)} loading={busyId === `insp-${r.id}`} onClick={() => onInspectOne(r.id)}>重测</Button>
+          <Button size="small" icon={<ThunderboltOutlined />} disabled={Boolean(r.disabled)} loading={busyId === `nur-${r.id}`} onClick={() => onNurtureOne(r.id)}>养号</Button>
+          <Button
+            size="small"
+            type={r.disabled ? 'primary' : 'default'}
+            ghost={Boolean(r.disabled)}
+            danger={!r.disabled}
+            icon={r.disabled ? <CheckCircleOutlined /> : <PauseCircleOutlined />}
+            loading={busyId === `dis-${r.id}`}
+            onClick={() => onToggleDisableOne(r)}
+          >
+            {r.disabled ? '启用' : '停用'}
+          </Button>
         </Space>
       ),
     },
@@ -336,7 +380,8 @@ export default function AccountsPage({ onOpenImport }) {
       <StatsRow
         items={[
           { value: summary.total || 0, label: '账号总数', tone: 'accent' },
-          { value: summary.valid || 0, label: '会话有效', tone: 'ok' },
+          { value: summary.valid || 0, label: '启用有效', tone: 'ok' },
+          { value: summary.disabled || 0, label: '已停用', warn: (summary.disabled || 0) > 0 },
           { value: summary.vip || 0, label: '2.5 付费会员', tone: 'info' },
           { value: summary.discount || 0, label: '特惠降价号', warn: (summary.discount || 0) > 0 },
         ]}
@@ -350,10 +395,29 @@ export default function AccountsPage({ onOpenImport }) {
           action={
             <Space size={6} wrap>
               {selectedRowKeys.length > 0 && (
-                <Button type="primary" icon={<ClusterOutlined />} onClick={() => setRebindOpen(true)}>
-                  批量换绑服务器 ({selectedRowKeys.length})
-                </Button>
+                <>
+                  <Button type="primary" icon={<ClusterOutlined />} onClick={() => setRebindOpen(true)}>
+                    批量换绑服务器 ({selectedRowKeys.length})
+                  </Button>
+                  <Button danger icon={<PauseCircleOutlined />} loading={disableBatchBusy} onClick={() => onSetDisabledBatch({ disabled: true })}>
+                    停用选中 ({selectedRowKeys.length})
+                  </Button>
+                  <Button icon={<CheckCircleOutlined />} loading={disableBatchBusy} onClick={() => onSetDisabledBatch({ disabled: false })}>
+                    启用选中 ({selectedRowKeys.length})
+                  </Button>
+                </>
               )}
+              <Popconfirm
+                title="确认停用当前所有账号？"
+                description="停用后保留所有数据与 Cookie，但暂停调度、养号、保活与巡检；新入池账号默认启用"
+                okText="全部停用"
+                cancelText="取消"
+                onConfirm={() => onSetDisabledBatch({ disabled: true, all: true })}
+              >
+                <Button danger ghost icon={<PauseCircleOutlined />} loading={disableBatchBusy}>
+                  全部停用
+                </Button>
+              </Popconfirm>
               <Popconfirm
                 title={selectedRowKeys.length > 0 ? `确认对已选的 ${selectedRowKeys.length} 个账号执行养号？` : '确认一键养号（自动抽选最多 5 个待养账号）？'}
                 description="将通过各账号绑定节点发送自然对话请求"
@@ -408,8 +472,10 @@ export default function AccountsPage({ onOpenImport }) {
             onChange={(v) => { setSession(v); setPage(1); }}
             style={{ width: 120 }}
             options={[
-              { value: '', label: '全部会话' },
-              { value: 'valid', label: '仅有效' },
+              { value: '', label: '全部状态' },
+              { value: 'enabled', label: '仅启用' },
+              { value: 'disabled', label: '仅已停用' },
+              { value: 'valid', label: '仅有效(启用)' },
               { value: 'invalid', label: '仅失效' },
             ]}
           />
