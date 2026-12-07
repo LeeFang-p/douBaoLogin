@@ -271,8 +271,7 @@ class _XSigner:
         p = await self._playwright.__aenter__()
         self._browser = await p.chromium.launch(headless=True)
         ctx = await self._browser.new_context(
-            user_agent=("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36"))
+            user_agent=_BP_WEB_UA)
         # 逐条添加：__Secure- / __Host- 前缀的 cookie 被 Chrome 强制要求
         # Secure 属性，整批添加会因为一条不合规而全部失败。
         for k, v in cookies.items():
@@ -860,9 +859,11 @@ class DoubaoChatClient:
                 )
 
     def _security_params(self) -> Dict[str, str]:
+        is_web = os.environ.get("DOUBAO_FP_MODE") == "web"
+        aid = "497858" if is_web else "582478"
         params = {
-            "aid": "582478",
-            "real_aid": "582478",
+            "aid": aid,
+            "real_aid": aid,
             "device_id": self.device_id,
             "tea_uuid": self.device_id,
             "web_id": self.web_id,
@@ -872,7 +873,7 @@ class DoubaoChatClient:
             "sys_region": "CN",
             "pkg_type": "release_version",
             "version_code": "20800",
-            "pc_version": "2.1.7",
+            "pc_version": _BP_PC_VERSION if is_web else PC_VERSION,
             "chromium_version": CHROMIUM_BUILD,
             "client_platform": "pc_client",
             "runtime": "web",

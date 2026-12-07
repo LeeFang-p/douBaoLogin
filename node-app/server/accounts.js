@@ -502,6 +502,7 @@ class AccountStore {
     if (!acc) throw new LoginError('账号不存在', 'NOT_FOUND');
     this.#assertOwnedBySelf(acc, '视频生成前置检查');
     const now = Date.now();
+    const cookiesSnap = JSON.stringify(acc.cookies || {});
     const persist = async () => {
       if (!this.db) return;
       if (acc.watermarkStatus) {
@@ -509,6 +510,9 @@ class AccountStore {
       }
       if (acc.genConfirmStatus) {
         await this.db.setGenConfirmStatus(acc.id, acc.genConfirmStatus, acc.genConfirmAt || now).catch(() => {});
+      }
+      if (JSON.stringify(acc.cookies || {}) !== cookiesSnap) {
+        await this.db.saveDoubaoAccount(this.#toDbRow(acc)).catch(() => {});
       }
     };
     if (!acc.cookies || !acc.cookies.sessionid) {
