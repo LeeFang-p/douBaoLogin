@@ -199,6 +199,7 @@ class SmsBatchEngine {
 
     const count = Math.max(1, Math.min(100, Math.round(Number(targetCount) || 1)));
     const conc = 1;
+    const reqNode = String(targetNodeId || 'auto').trim() || 'auto';
     this.concurrency = conc;
     this.stopping = false;
     this.lastConfig = { channelId, targetCount: count, concurrency: conc, targetNodeId: reqNode, useProxy: Boolean(useProxy) };
@@ -276,7 +277,8 @@ class SmsBatchEngine {
   async #acquireOptionalProxy(useProxy) {
     if (!useProxy || !this.proxyPool) return '';
     try {
-      const got = await this.proxyPool.acquire?.();
+      // 批量接码显式勾选 useProxy=true 时，即使全局代理开关（保活/养号/生视频直连）关闭，也强制从代理池取动态代理
+      const got = await this.proxyPool.acquire?.({ ignoreDisabled: true });
       if (typeof got === 'string') return got;
       if (got && got.url) return String(got.url);
     } catch { /* ignore */ }
