@@ -11,10 +11,7 @@
   - 默认读取 `runtime/internal-token.txt`（内部令牌）；
   - 也可通过环境变量 `NEWAPI_KEY` 自定义覆盖。
 - **支持模型（`/v1/models`）**：
-  - `seedance_v2.0`（别名 `seedance-2.0-fast`，Seedance 2.0 Fast，默认）
-  - `seedance_v2.0_mini`（别名 `seedance-2.0-mini`）
-  - `seedance_v2.0_std`（别名 `seedance-2.0`）
-  - `seedance_v2.5`（别名 `seedance-2.5`，需 2.5 会员号）
+  - `seedance_v2.0`（别名 `seedance-2.0-fast`，Seedance 2.0 Fast，当前唯一开放模型）
 
 ---
 
@@ -93,29 +90,3 @@ Authorization: Bearer <API_KEY>
 }
 ```
 `status` 状态枚举：`queued`（排队中） / `in_progress`（生成中） / `completed`（已完成） / `failed`（失败）。
-
-### 4. 对话格式直出视频（兼容 New API Chat 渠道）
-```http
-POST /v1/chat/completions
-Authorization: Bearer <API_KEY>
-Content-Type: application/json
-```
-
-**请求示例（支持 `stream: true` SSE 保活与多模态参考）：**
-```json
-{
-  "model": "seedance_v2.0",
-  "stream": true,
-  "ratio": "16:9",
-  "duration": 15,
-  "messages": [
-    {
-      "role": "user",
-      "content": [
-        { "type": "text", "text": "参考图风格生成15秒电影感视频" },
-        { "type": "image_url", "image_url": { "url": "https://cn-nb2.rains3.com/qora1/materials/demo.jpg" } }
-      ]
-    }
-  ]
-}
-```

@@ -1810,7 +1810,7 @@ app.post(
     }
     const key = `materials/${sha}_${safeName}`;
     const putUrl = presignS3Url('PUT', cfg, key, 900);
-    const getUrl = presignS3Url('GET', cfg, key, 604800);
+    const getUrl = `${cfg.endpoint}/${cfg.bucket}/${key.split('/').map(encodeURIComponent).join('/')}`;
     res.json({ ok: true, directUpload: true, type, name: safeName, key, sha256: sha, putUrl, getUrl });
   }),
 );
@@ -1875,7 +1875,7 @@ app.post(
           + '    if st < 300: break\n'
           + '  except Exception as ex: err = str(ex)\n'
           + 'assert 0 < st < 300, err; '
-          + 'print(presigned_get(c["endpoint"], c["bucket"], sys.argv[2], c["access_key"], c["secret_key"], region=c.get("region","cn-nb2")))',
+          + 'print(f"{c[\'endpoint\'].rstrip(\'/\')}/{c[\'bucket\']}/{sys.argv[2]}")',
           storedPath,
           key,
         ];

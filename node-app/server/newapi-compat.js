@@ -5,28 +5,23 @@
  *   - GET  /v1/models
  *   - POST /v1/videos
  *   - GET  /v1/videos/:id
- *   - POST /v1/chat/completions
  */
 
 const express = require('express');
 
 const MODEL_LIST = [
   { id: 'seedance_v2.0', object: 'model', owned_by: 'doubao', description: 'Seedance 2.0 Fast' },
-  { id: 'seedance_v2.0_mini', object: 'model', owned_by: 'doubao', description: 'Seedance 2.0 Mini' },
-  { id: 'seedance_v2.0_std', object: 'model', owned_by: 'doubao', description: 'Seedance 2.0' },
-  { id: 'seedance_v2.5', object: 'model', owned_by: 'doubao', description: 'Seedance 2.5 (VIP)' },
 ];
 
 const MODEL_ALIASES = {
+  'seedance_v2.0': 'seedance_v2.0',
   'seedance-2.0-fast': 'seedance_v2.0',
-  'seedance-2.0': 'seedance_v2.0_std',
-  'seedance-2.0-mini': 'seedance_v2.0_mini',
-  'seedance-2.5': 'seedance_v2.5',
+  'seedance 2.0 fast': 'seedance_v2.0',
 };
 
 function normalizeModel(raw) {
-  const s = String(raw || 'seedance_v2.0').trim();
-  return MODEL_ALIASES[s.toLowerCase()] || s;
+  const s = String(raw || 'seedance_v2.0').trim().toLowerCase();
+  return MODEL_ALIASES[s] || null;
 }
 
 function mapStatus(viewStatus) {
@@ -97,31 +92,6 @@ function extractMaterialsFromBody(body) {
   return materials;
 }
 
-function parseChatMessages(messages) {
-  const texts = [];
-  const materials = [];
-  for (const msg of Array.isArray(messages) ? messages : []) {
-    if (!msg || msg.role === 'system') continue;
-    const c = msg.content;
-    if (typeof c === 'string') {
-      if (msg.role === 'user' && c.trim()) texts.push(c.trim());
-    } else if (Array.isArray(c)) {
-      for (const part of c) {
-        if (!part || typeof part !== 'object') continue;
-        if (part.type === 'text' && part.text) texts.push(String(part.text).trim());
-        else if (part.type === 'image_url' && part.image_url?.url) {
-          materials.push({ type: 'image', name: 'image', url: String(part.image_url.url) });
-        } else if (part.type === 'video_url' && part.video_url?.url) {
-          materials.push({ type: 'video', name: 'video', url: String(part.video_url.url) });
-        } else if (part.type === 'audio_url' && part.audio_url?.url) {
-          materials.push({ type: 'audio', name: 'audio', url: String(part.audio_url.url) });
-        }
-      }
-    }
-  }
-  return { prompt: texts.join('\n').trim(), materials };
-}
-
 function createNewApiRouter({ videoTasks, videoGenerator, getApiKey }) {
   const router = express.Router();
 
@@ -153,6 +123,9 @@ function createNewApiRouter({ videoTasks, videoGenerator, getApiKey }) {
         return res.status(400).json({ error: { message: 'prompt is required', type: 'invalid_request_error' } });
       }
       const model = normalizeModel(body.model);
+      if (!model) {
+        return res.status(400).json({ error: { message: 'Only seedance_v2.0 (seedance-2.0-fast) is supported', type: 'invalid_request_error' } });
+      }
       const ratio = String(body.ratio || body.aspect_ratio || body.size || '16:9');
       const duration = Number(body.duration || body.seconds) || 15;
       const materials = extractMaterialsFromBody(body);
@@ -188,103 +161,6 @@ function createNewApiRouter({ videoTasks, videoGenerator, getApiKey }) {
       res.json(formatVideoTask(req, task));
     } catch (err) {
       res.status(500).json({ error: { message: err.message || 'Query failed', type: 'api_error' } });
-    }
-  });
-
-  router.post('/chat/completions', async (req, res) => {
-    try {
-      const body = req.body || {};
-      const { prompt, materials } = parseChatMessages(body.messages);
-      if (!prompt) {
-        return res.status(400).json({ error: { message: 'messages prompt is empty', type: 'invalid_request_error' } });
-      }
-      const model = normalizeModel(body.model);
-      const ratio = String(body.ratio || body.aspect_ratio || '16:9');
-      const duration = Number(body.duration || body.seconds) || 15;
-      const stream = Boolean(body.stream);
-      const waitSec = Math.min(900, Math.max(30, Number(body.wait_seconds) || 600));
-
-      const created = await videoTasks.create({
-        title: prompt.slice(0, 80),
-        prompt,
-        model,
-        params: { ratio, duration },
-        materials,
-        submitter: 'newapi-chat',
-      });
-      videoGenerator.maybeDrive(videoTasks, created);
-
-      const chatId = `chatcmpl-${created.id}`;
-      const nowSec = () => Math.floor(Date.now() / 1000);
-
-      if (stream) {
-        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-        res.setHeader('Cache-Control', 'no-cache');
-        res.setHeader('Connection', 'keep-alive');
-        const sendChunk = (delta, finishReason = null) => {
-          res.write(`data: ${JSON.stringify({
-            id: chatId,
-            object: 'chat.completion.chunk',
-            created: nowSec(),
-            model,
-            choices: [{ index: 0, delta, finish_reason: finishReason }],
-          })}\n\n`);
-        };
-        sendChunk({ role: 'assistant', content: `已提交视频任务 \`${created.taskKey}\`，正在渲染中...\n` });
-        const deadline = Date.now() + waitSec * 1000;
-        while (Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 8000));
-          const cur = await videoTasks.get(created.id);
-          if (!cur) break;
-          const st = mapStatus(cur.viewStatus || cur.status);
-          if (st === 'completed') {
-            const url = toAbsoluteUrl(req, cur.outputUrl);
-            sendChunk({ content: `\n生成完成：[点击查看/下载视频](${url})\n` }, 'stop');
-            res.write('data: [DONE]\n\n');
-            return res.end();
-          }
-          if (st === 'failed') {
-            sendChunk({ content: `\n生成失败：${cur.error?.message || '未知错误'}\n` }, 'stop');
-            res.write('data: [DONE]\n\n');
-            return res.end();
-          }
-          sendChunk({ content: '' });
-        }
-        sendChunk({ content: `\n任务仍在后台渲染中，请稍后查询 \`/v1/videos/task_${created.id}\`\n` }, 'stop');
-        res.write('data: [DONE]\n\n');
-        return res.end();
-      }
-
-      const deadline = Date.now() + waitSec * 1000;
-      while (Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 6000));
-        const cur = await videoTasks.get(created.id);
-        if (!cur) break;
-        const st = mapStatus(cur.viewStatus || cur.status);
-        if (st === 'completed') {
-          const url = toAbsoluteUrl(req, cur.outputUrl);
-          return res.json({
-            id: chatId,
-            object: 'chat.completion',
-            created: nowSec(),
-            model,
-            choices: [{ index: 0, message: { role: 'assistant', content: url }, finish_reason: 'stop' }],
-            usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
-          });
-        }
-        if (st === 'failed') {
-          return res.status(500).json({ error: { message: cur.error?.message || 'Video generation failed', type: 'api_error' } });
-        }
-      }
-      return res.status(202).json({
-        id: chatId,
-        object: 'chat.completion',
-        created: nowSec(),
-        model,
-        choices: [{ index: 0, message: { role: 'assistant', content: `task_${created.id}` }, finish_reason: 'length' }],
-      });
-    } catch (err) {
-      res.status(500).json({ error: { message: err.message || 'Chat completion failed', type: 'api_error' } });
     }
   });
 
