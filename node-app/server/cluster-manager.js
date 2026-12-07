@@ -21,7 +21,7 @@ const NODE_CIRCUIT_KEY = 'cluster_node_circuits';
 const DEFAULT_CLUSTER_CONFIG = {
   enabled: true, // 是否启用集群统一调度
   autoEnableNewNode: false, // 新机自动入库默认「待启用」，由管理员手动打开
-  defaultMaxConcurrency: 1, // 单机默认视频并发（拟人化低并发）
+  defaultMaxConcurrency: 8, // 单机默认视频并发（2C2G 全场景统一 8 路稳跑）
   defaultMaxAccounts: 10, // 单机默认最大绑定有效账号数
   perAccountConcurrency: 1, // 单账号最大并发
   dispatchIntervalSec: 2, // Leader 扫描待分配任务间隔（秒，2s 快速响应）

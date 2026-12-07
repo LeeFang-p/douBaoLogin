@@ -20,7 +20,7 @@ const DONE_DIR = path.join(QUEUE, '_done');
 const DEAD_DIR = path.join(QUEUE, '_dead');
 const STALE_DIR = path.join(QUEUE, '_stale');
 
-const DEFAULT_MAX_CONCURRENT = Math.max(1, Math.min(20, Number(process.env.VIDEO_EXEC_MAX_CONCURRENT || 5) || 5));
+const DEFAULT_MAX_CONCURRENT = Math.max(1, Math.min(20, Number(process.env.VIDEO_EXEC_MAX_CONCURRENT || 8) || 8));
 const EXEC_CONFIG_FILE = path.join(GEN_TMP, 'exec-pool-config.json');
 const TICK_MS = 2000;
 const MAX_RUNS_PER_TAG = 2; // 同一任务单最多允许执行 2 次（正常 1 次 + 最多 1 次 stale 恢复）
