@@ -29,8 +29,10 @@
 
 import argparse
 import base64
+import hashlib
 import json
 import os
+import random
 import shutil
 import struct
 import subprocess
@@ -58,8 +60,22 @@ UA = (
 CANVAS_TYPE_VIDEO = 50          # 画布类型：视频生成
 ITEM_TYPE_VIDEO = 102           # 节点类型：视频/视频生成器
 TRIGGER_SCENE = "infinite_canvas_video_generator"
-DEFAULT_DEVICE_ID = "7715323918311425555"
-DEFAULT_WEB_ID = "7715835148335679012"
+
+
+def _derive_device_ids(ck: dict, arg_device_id: str = "", arg_web_id: str = ""):
+    """为缺失指纹的账号生成独立 19 位设备三元组，禁止多账号共用硬编码默认 ID。"""
+    device_id = str(arg_device_id or ck.get("device_id") or ck.get("_device_id") or "").strip()
+    web_id = str(arg_web_id or ck.get("web_id") or ck.get("_web_id") or "").strip()
+    if not device_id:
+        sid = str(ck.get("sessionid") or "").strip()
+        if sid:
+            digest = int(hashlib.sha256(f"doubao_dev:{sid}".encode("utf-8")).hexdigest()[:16], 16)
+            device_id = str(10**18 + (digest % (9 * 10**18)))
+        else:
+            device_id = str(random.randint(10**18, 10**19 - 1))
+    if not web_id:
+        web_id = device_id
+    return device_id, web_id
 
 
 def log(msg):
@@ -664,8 +680,7 @@ def main():
         result.write({"ok": False, "code": "error", "error": f"cookies 读取失败：{e}"})
         return 2
 
-    device_id = args.device_id or ck.get("_device_id") or DEFAULT_DEVICE_ID
-    web_id = args.web_id or ck.get("_web_id") or DEFAULT_WEB_ID
+    device_id, web_id = _derive_device_ids(ck, args.device_id, args.web_id)
 
     # 代理处理：与 video_generate_cli.py 的约定一致 —— "--proxy direct" 表示强制直连，
     # 需要清掉本机系统级 HTTPS_PROXY（Clash 会劫持），否则 httpx trust_env 会走本地代理卡住。

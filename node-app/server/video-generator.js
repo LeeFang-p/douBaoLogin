@@ -67,7 +67,7 @@ const CANVAS_FALLBACK_SKIP_CODES = [
 const DEFAULT_CFG = {
   maxSwitchAttempts: 3,
   resourceWaitMinutes: 20,
-  accountCooldownMinutes: 60,
+  accountCooldownMinutes: 30,
   quotaCooldownMinutes: 15,
   chain: 'canvas-first',
   canvasModel: 'seedance_v2.0',
@@ -110,6 +110,22 @@ class VideoGenerator {
     this.running = new Map(); // taskId → { child, canceled, metaDriving }
     this.waitTimers = new Map(); // taskId → setTimeout（待调度到点自动重试）
     this.recoveryTimer = null; // 兜底回收扫描定时器（确认超时后持续回查原会话成品）
+    this._syncedExecMaxConc = 0;
+  }
+
+  /** 将节点 maxConcurrency 同步给独立执行器进程（video-exec-pool.js 动态读取 exec-pool-config.json）。 */
+  #syncExecPoolConfig() {
+    if (!this.clusterManager) return;
+    const cap = Math.max(
+      1,
+      Math.min(20, Number(this.clusterManager.selfNode?.maxConcurrency || this.clusterManager.config?.defaultMaxConcurrency || 5)),
+    );
+    if (cap === this._syncedExecMaxConc) return;
+    this._syncedExecMaxConc = cap;
+    const cfgFile = path.join(GEN_TMP, 'exec-pool-config.json');
+    fsp.mkdir(GEN_TMP, { recursive: true })
+      .then(() => fsp.writeFile(cfgFile, JSON.stringify({ maxConcurrency: cap, updatedAt: Date.now() }), 'utf8'))
+      .catch(() => { this._syncedExecMaxConc = 0; });
   }
 
   /** 当前生效的系统设置（缺字段回落默认值）。 */
@@ -125,6 +141,7 @@ class VideoGenerator {
 
   /** 任意阶段流转/建单后调用：按当前阶段决定下一步（非阻塞）。 */
   maybeDrive(store, task) {
+    this.#syncExecPoolConfig();
     if (!task || !task.id) return;
     const id = String(task.id);
     if (['done', 'failed', 'canceled', 'success'].includes(task.status)) return;
@@ -284,6 +301,8 @@ class VideoGenerator {
 
   /** 候选账号：task.accountId 优先；有 s_v_web_id 的排前（能过 /chat/completion 风控）。 */
   #filterCandidates(task, all, options = {}) {
+    const cfg = this.#cfg();
+    const chainMode = String(cfg.chain || 'canvas-first');
     const valid = (all || []).filter((a) => {
       if (!a || !a.cookies || !a.cookies.sessionid || a.invalid) return false;
       if (this.clusterManager && !options.forceAccountId && !this.clusterManager.isAccountOwnedBySelf(a)) {
@@ -298,6 +317,9 @@ class VideoGenerator {
       if (this.healthTracker && !options.forceAccountId) {
         const now = Date.now();
         if (this.healthTracker.getRebindProtectUntil(a.id) > now) return false;
+        if (chainMode === 'canvas' && this.healthTracker.isCanvasQuotaExhausted && this.healthTracker.isCanvasQuotaExhausted(a.id, now)) {
+          return false;
+        }
         const minGapMs = Math.max(0, Number(this.clusterManager?.config?.perAccountMinGapSec) || 0) * 1000;
         if (minGapMs > 0) {
           const lastV = this.healthTracker.getLastVideoAt(a.id);
@@ -318,7 +340,10 @@ class VideoGenerator {
       ? valid.filter((a) => String(a.id) === String(task.accountId) || a.name === task.accountId)
       : [];
     const rest = valid.filter((a) => !byId.includes(a));
-    const score = (a) => (a.cookies.s_v_web_id ? 2 : 0) + (a.watermarkStatus === 'done' ? 1 : 0);
+    const score = (a) => {
+      const canvasFresh = (chainMode === 'canvas-first' && this.healthTracker?.isCanvasQuotaExhausted?.(a.id)) ? 0 : 4;
+      return canvasFresh + (a.cookies.s_v_web_id ? 2 : 0) + (a.watermarkStatus === 'done' ? 1 : 0);
+    };
     rest.sort((a, b) => score(b) - score(a));
     return [...byId, ...rest];
   }
@@ -453,8 +478,11 @@ class VideoGenerator {
     // 记录每次失败/跳过的原因码：若全部都是「资源暂缺」类（额度用完/服务端繁忙），
     // 说明不是任务本身的问题，耗尽换号次数后应进入待调度等待，而不是判失败。
     const failureCodes = [];
-    // 换号上限来自系统设置（默认 3 次）：生成失败换号，最多失败 N 次后判失败。
-    const maxAttempts = Math.max(1, Math.min(Number(cfg.maxSwitchAttempts) || 3, candidates.length));
+    // 换号上限统一：集群开启时与 cluster_config.maxAccountSwitches 对齐，避免两套配置打架
+    const configuredSwitches = this.clusterManager?.config?.enabled
+      ? Math.max(Number(cfg.maxSwitchAttempts) || 3, Number(this.clusterManager.config.maxAccountSwitches) || 5)
+      : (Number(cfg.maxSwitchAttempts) || 3);
+    const maxAttempts = Math.max(1, Math.min(configuredSwitches, candidates.length));
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       const acc = candidates[attempt];
       // 生成中先确保任务在 generating 阶段（从 review 驳回重生成等场景）
@@ -534,15 +562,28 @@ class VideoGenerator {
         if (this.clusterManager && this.clusterManager.paceOutboundRequest) {
           await this.clusterManager.paceOutboundRequest(1200);
         }
-        // 链路顺序（2026-12-06 用户要求）：画布优先，失败再用对话兜底。
-        // 画布额度按账号极小（实测 1 条/天量级），对话链路额度独立，
-        // 所以画布失败不应直接放弃 —— 同一账号立刻换对话链路再试一次。
+        // 链路顺序：画布优先，失败再用对话兜底；若当日已标记该账号画布额度耗尽则直接走对话通道，省去白撞 code=3
         const chainMode = String(cfg.chain || 'canvas-first');
-        const firstChain = chainMode === 'canvas-first' ? 'canvas' : chainMode;
+        const canvasAlreadySpent = chainMode === 'canvas-first'
+          && Boolean(this.healthTracker?.isCanvasQuotaExhausted?.(acc.id));
+        const firstChain = chainMode === 'canvas-first'
+          ? (canvasAlreadySpent ? 'conversation' : 'canvas')
+          : chainMode;
+        if (canvasAlreadySpent) {
+          this.log(`[video-gen] ${task.taskKey} 账号 ${acc.name || acc.id} 今日画布额度已标记耗尽，直走对话通道`);
+        }
         let result = await this.#runCli(store, task, acc, attempt, '', firstChain);
-        let resultFromCanvas = true;
+        let resultFromCanvas = firstChain === 'canvas';
 
-        if (!result.ok && chainMode === 'canvas-first' && CANVAS_FALLBACK_SKIP_CODES.indexOf(String(result.code)) < 0) {
+        // 若画布链路报 code=3 / daily_quota，记录当日画布耗尽标记（不封锁对话通道）
+        if (!result.ok && resultFromCanvas && (
+          result.code === 'daily_quota'
+          || (result.code === 'render_failed' && /code=3|code = ?3/.test(String(result.error || '') + String(result.reply || '')))
+        )) {
+          await this.healthTracker?.recordCanvasQuotaExhausted?.(acc.id).catch(() => {});
+        }
+
+        if (!result.ok && chainMode === 'canvas-first' && resultFromCanvas && CANVAS_FALLBACK_SKIP_CODES.indexOf(String(result.code)) < 0) {
           const canvasCode = String(result.code || 'error');
           await this.#logFailure(store, task, acc, { ...result, channel: 'canvas' }, attempt);
           const rawSnip = result.rawError ? `｜原始报错=${String(result.rawError).slice(0, 1500)}` : '';
@@ -619,12 +660,13 @@ class VideoGenerator {
         // 按用户口径（每天 2 条免费额度）归入额度类失败 → 15 分钟短冷却 + 换号。
         if (resultFromCanvas && result.code === 'render_failed'
             && /code=3|code = ?3/.test(String(result.error || '') + String(result.reply || ''))) {
+          await this.healthTracker?.recordCanvasQuotaExhausted?.(acc.id).catch(() => {});
           result = {
             ...result,
             code: 'daily_quota',
             error: `画布额度已用完（gen_task_info.code=3）：${String(result.error || '').slice(0, 150)}`,
           };
-          this.log(`[video-gen] 画布 code=3 判定为画布额度墙（${acc.name || acc.id}），按额度类失败处理（15 分钟冷却）`);
+          this.log(`[video-gen] 画布 code=3 判定为画布额度墙（${acc.name || acc.id}），已标记今日画布耗尽并按额度类换号`);
         }
 
         lastError = result.error || '未知错误';
@@ -654,16 +696,21 @@ class VideoGenerator {
         // 的说法，按它们封锁会让账号白躺一周甚至一个月。所以一律冷却
         // quotaCooldownMinutes（默认 15 分钟）后重新试，失败再冷却。
         if (result.code === 'daily_quota' && this.quota && this.quota.blockDoubaoQuota) {
-          const replyText = String(result.reply || result.error || '');
-          const until = Date.now() + Math.max(1, Number(cfg.quotaCooldownMinutes) || 15) * 60 * 1000;
-          await this.quota.blockDoubaoQuota(acc, {
-            resetAt: until,
-            reason: `[quota-cooldown] ${replyText.slice(0, 140) || '豆包侧额度已用完'}`,
-            reply: replyText.slice(0, 500),
-          }, Date.now()).catch((e) => this.log(`[video-quota] 记录豆包侧封锁失败：${e.message}`));
-          this.log(
-            `[video-gen] 账号 ${acc.name || acc.id} 豆包侧额度耗尽，冷却至 ${new Date(until).toLocaleString('zh-CN')}（按每天 2 条免费额度口径，不采信原文恢复时间）`,
-          );
+          // 仅纯画布/对话通道本身耗尽时才做账号级短冷却；若是画布耗尽且已有隔离标记，不再误伤对话通道
+          if (resultFromCanvas && chainMode === 'canvas') {
+            this.log(`[video-gen] 账号 ${acc.name || acc.id} 今日画布额度已标记耗尽（保留对话通道可用，不写全局封锁）`);
+          } else {
+            const replyText = String(result.reply || result.error || '');
+            const until = Date.now() + Math.max(1, Number(cfg.quotaCooldownMinutes) || 15) * 60 * 1000;
+            await this.quota.blockDoubaoQuota(acc, {
+              resetAt: until,
+              reason: `[quota-cooldown] ${replyText.slice(0, 140) || '豆包侧额度已用完'}`,
+              reply: replyText.slice(0, 500),
+            }, Date.now()).catch((e) => this.log(`[video-quota] 记录豆包侧封锁失败：${e.message}`));
+            this.log(
+              `[video-gen] 账号 ${acc.name || acc.id} 豆包侧额度耗尽，冷却至 ${new Date(until).toLocaleString('zh-CN')}（按每天 2 条免费额度口径，不采信原文恢复时间）`,
+            );
+          }
         }
 
         // 账号冷却：限流/风控类错误说明该账号当前被豆包临时拒绝，冷却时长取系统设置，
@@ -1048,6 +1095,7 @@ class VideoGenerator {
         '--progress', progressFile,
         '--result', resultFile,
         '--proxy', 'direct',
+        '--no-precheck',
       );
       // 参考素材：按 task.materials 的上传先后顺序提取 image/video/audio，再合并 params.ref*，去重保序传入 --ref-media
       const p = task.params || {};
@@ -1096,6 +1144,12 @@ class VideoGenerator {
         '--proxy', proxy || 'direct',
       );
       if (resumeConv) args.push('--resume-conv', String(resumeConv));
+      // 健康账号跳过同步前置闲聊预检（节省 5~25s/单），仅风控刚恢复账号保留一次前置复检
+      const riskStreak = this.healthTracker ? this.healthTracker.getRiskStreak(acc.id) : 0;
+      const recheckPending = Boolean(this.nurture?.getAccountState?.(acc.id)?.riskRecheckPending);
+      if (riskStreak === 0 && !recheckPending) {
+        args.push('--no-precheck');
+      }
     }
 
     // 🛡️ 队列文件 + 服务外常驻执行器（gen-queue-watcher.js）：本机安全软件会终止

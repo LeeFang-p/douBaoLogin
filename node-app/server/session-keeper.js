@@ -52,9 +52,11 @@ class SessionKeeper {
    * @param {string} opts.profileDir 浏览器 profile 目录（与登录共用同一设备信任）
    * @param {(line:string)=>void} [opts.logger]
    */
-  constructor({ cookieFile, profileDir, logger = () => {} } = {}) {
+  constructor({ cookieFile, profileDir, deviceFile = '', onRefreshed = null, logger = () => {} } = {}) {
     this.cookieFile = cookieFile;
     this.profileDir = profileDir;
+    this.deviceFile = deviceFile;
+    this.onRefreshed = typeof onRefreshed === 'function' ? onRefreshed : null;
     this.log = logger;
     this.timer = null;
     this.refreshing = null;
@@ -118,7 +120,11 @@ class SessionKeeper {
     const oldSid = String(oldCookies.sessionid);
 
     log('[续期] 直连 Passport 探活（纯 API，不起浏览器）');
-    const client = new PassportClient({ transport: 'direct', cookies: oldCookies });
+    const client = new PassportClient({
+      transport: 'direct',
+      cookies: oldCookies,
+      deviceFile: this.deviceFile || undefined,
+    });
     client.setLogger(log);
     let payload;
     try {
@@ -151,6 +157,17 @@ class SessionKeeper {
     await fs.mkdir(path.dirname(target), { recursive: true });
     await fs.writeFile(target, `${JSON.stringify(merged, null, 2)}\n`, 'utf8');
     await client.close().catch(() => {});
+
+    if (typeof this.onRefreshed === 'function') {
+      await this.onRefreshed({
+        cookies: merged,
+        rotated,
+        user: {
+          userId: info.user_id_str || info.user_id || '',
+          name: info.name || info.screen_name || '',
+        },
+      }).catch(() => {});
+    }
 
     if (rotated) {
       log(`[成功] sessionid 已轮换（尾号 ${oldSid.slice(-8)} → ${newSid.slice(-8)}），新 Cookie 已落盘`);

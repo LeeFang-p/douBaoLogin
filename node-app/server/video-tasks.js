@@ -461,6 +461,16 @@ class VideoTaskStore {
     };
   }
 
+  /** 自动编排轮询专用轻量列表：仅查在途/待重试任务，避免每 10s 拉取已完成历史行。 */
+  async listDrivable({ nodeId = '', isLeader = false, limit = 100 } = {}) {
+    if (typeof this.db.listDrivableVideoTasks === 'function') {
+      const rows = await this.db.listDrivableVideoTasks({ nodeId, isLeader, limit });
+      return rows.map((t) => this.#decorate(t));
+    }
+    const { tasks } = await this.list({ limit });
+    return tasks;
+  }
+
   /**
    * 批量补全执行账号的昵称 / 手机号（按当前页的 accountId 一次性查，避免 N+1）。
    * 任务未分配账号（排队中 / 自动分配）时字段留空，前端据此显示「自动分配」。

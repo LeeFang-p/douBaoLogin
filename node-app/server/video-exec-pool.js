@@ -20,11 +20,30 @@ const DONE_DIR = path.join(QUEUE, '_done');
 const DEAD_DIR = path.join(QUEUE, '_dead');
 const STALE_DIR = path.join(QUEUE, '_stale');
 
-const MAX_CONCURRENT = 5;
+const DEFAULT_MAX_CONCURRENT = Math.max(1, Math.min(20, Number(process.env.VIDEO_EXEC_MAX_CONCURRENT || 5) || 5));
+const EXEC_CONFIG_FILE = path.join(GEN_TMP, 'exec-pool-config.json');
 const TICK_MS = 2000;
 const MAX_RUNS_PER_TAG = 2; // 同一任务单最多允许执行 2 次（正常 1 次 + 最多 1 次 stale 恢复）
 const JOB_TTL_MS = 30 * 60 * 1000; // 任务单超过 30 分钟未领取视为过期，直接进死信
 const HISTORY_KEEP_MS = 24 * 60 * 60 * 1000;
+
+let _cachedMaxConcurrent = DEFAULT_MAX_CONCURRENT;
+let _lastConfigCheckAt = 0;
+function getMaxConcurrent() {
+  const now = Date.now();
+  if (now - _lastConfigCheckAt < 2000) return _cachedMaxConcurrent;
+  _lastConfigCheckAt = now;
+  try {
+    const raw = JSON.parse(fs.readFileSync(EXEC_CONFIG_FILE, 'utf8'));
+    const val = Number(raw?.maxConcurrency);
+    if (Number.isFinite(val) && val >= 1) {
+      _cachedMaxConcurrent = Math.max(1, Math.min(20, Math.round(val)));
+      return _cachedMaxConcurrent;
+    }
+  } catch { /* ignore */ }
+  _cachedMaxConcurrent = DEFAULT_MAX_CONCURRENT;
+  return _cachedMaxConcurrent;
+}
 
 const LOG_FILE = path.join(__dirname, '..', 'exec-pool-out.log');
 const LOCK_FILE = path.join(GEN_TMP, 'exec-pool.lock');
@@ -200,10 +219,11 @@ const tick = () => {
   }
 
   // 2) 扫描并原子认领新任务单
+  const maxConc = getMaxConcurrent();
   let files = [];
   try { files = fs.readdirSync(QUEUE).filter((f) => f.endsWith('_job.json')).sort(); } catch { /* ignore */ }
   for (const f of files) {
-    if (running.size >= MAX_CONCURRENT) break;
+    if (running.size >= maxConc) break;
     const pendingFile = path.join(QUEUE, f);
     const fallbackTag = f.replace(/_job\.json$/, '');
 
@@ -296,13 +316,25 @@ const tick = () => {
     writeHeartbeat();
 
     let errTail = '';
-    child.stdout && child.stdout.on('data', (d) => { try { fs.appendFileSync(job.logFile, String(d)); } catch { /* ignore */ } });
+    let logStream = null;
+    try {
+      logStream = fs.createWriteStream(job.logFile, { flags: 'a' });
+      logStream.on('error', () => {});
+    } catch { /* ignore */ }
+    const appendLog = (chunk) => {
+      if (logStream) {
+        try { logStream.write(chunk); } catch { /* ignore */ }
+      }
+    };
+    child.stdout && child.stdout.on('data', (d) => { appendLog(String(d)); });
     child.stderr && child.stderr.on('data', (d) => {
-      errTail = (errTail + String(d)).slice(-4000);
-      try { fs.appendFileSync(job.logFile, String(d)); } catch { /* ignore */ }
+      const s = String(d);
+      errTail = (errTail + s).slice(-4000);
+      appendLog(s);
     });
 
     child.on('close', (code, signal) => {
+      if (logStream) { try { logStream.end(); } catch { /* ignore */ } }
       running.delete(tag);
       const elapsed = Date.now() - spawnAt;
       const resultPath = (() => {
@@ -349,6 +381,7 @@ const tick = () => {
     });
 
     child.on('error', (e) => {
+      if (logStream) { try { logStream.end(); } catch { /* ignore */ } }
       running.delete(tag);
       try { fs.writeFileSync(job.exitFile, JSON.stringify({ code: null, signal: null, error: e.message, at: Date.now() })); } catch { /* ignore */ }
       safeMove(runningFile, DEAD_DIR, `${Date.now()}_err_${f}`);

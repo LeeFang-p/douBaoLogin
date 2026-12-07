@@ -18,6 +18,7 @@ class ClusterScheduler {
     inspector,
     healthTracker,
     nurtureService = null,
+    settings = null,
     logger = () => {},
   } = {}) {
     this.db = db;
@@ -28,6 +29,7 @@ class ClusterScheduler {
     this.inspector = inspector;
     this.health = healthTracker;
     this.nurture = nurtureService;
+    this.settings = settings;
     this.log = typeof logger === 'function' ? logger : () => {};
     this.timer = null;
     this.ticking = false;
@@ -167,8 +169,8 @@ class ClusterScheduler {
       const leaseMs = Math.max(5, Number(this.cluster.config.leaseTimeoutMin) || 20) * 60_000;
       const maxSwitches = Math.max(1, Number(this.cluster.config.maxAccountSwitches) || 5);
       const perAccCap = Math.max(1, Number(this.cluster.config.perAccountConcurrency) || 1);
-      const jitterMin = Math.max(0, Number(this.cluster.config.dispatchJitterMinSec ?? 3));
-      const jitterMax = Math.max(jitterMin, Number(this.cluster.config.dispatchJitterMaxSec ?? 12));
+      const pipelineCfg = typeof this.settings?.get === 'function' ? (this.settings.get() || {}) : (this.settings || {});
+      const chainMode = String(pipelineCfg.chain || 'canvas-first');
 
       let assignedCount = 0;
       const activeUnassignedIds = new Set(unassigned.map((t) => String(t.id)));
@@ -189,7 +191,7 @@ class ClusterScheduler {
         const minGapMs = Math.max(0, Number(this.cluster.config.perAccountMinGapSec) || 0) * 1000;
         let reasonCounts = { model: 0, warm: 0, cool: 0, gap: 0, slot: 0, quota: 0, busy: 0 };
 
-        // 筛选绑定在「在线+已启用+未熔断+有空闲并发槽位+未处抖动冷却」节点上的健康账号
+        // 筛选绑定在「在线+已启用+未熔断+有空闲并发槽位」节点上的健康账号（允许同节点同轮按空闲槽位并发分配不同账号）
         let pool = allAccounts.filter((acc) => {
           if (tried.has(String(acc.id))) return false;
           const prof = this.inspector ? this.inspector.getProfile(acc.id) : null;
@@ -200,6 +202,10 @@ class ClusterScheduler {
           if (this.nurture && this.nurture.isRiskCooldownPending && this.nurture.isRiskCooldownPending(acc.id, now)) { reasonCounts.cool += 1; return false; }
           if (this.health) {
             if (this.health.getRebindProtectUntil(acc.id) > now) { reasonCounts.warm += 1; return false; }
+            if (chainMode === 'canvas' && this.health.isCanvasQuotaExhausted && this.health.isCanvasQuotaExhausted(acc.id, now)) {
+              reasonCounts.quota += 1;
+              return false;
+            }
             if (minGapMs > 0) {
               const lastV = this.health.getLastVideoAt(acc.id);
               if (lastV > 0 && (now - lastV) < minGapMs) { reasonCounts.gap += 1; return false; }
@@ -209,8 +215,7 @@ class ClusterScheduler {
           if (blk && Number(blk.blockedUntil || 0) > now) { reasonCounts.cool += 1; return false; }
           const bNodeId = String(acc.boundNodeId || '');
           const slot = slotMap.get(bNodeId);
-          const nextDue = this.nodeNextDispatchAt.get(bNodeId) || 0;
-          if (!slot || slot.free <= 0 || nextDue > now) { reasonCounts.slot += 1; return false; }
+          if (!slot || slot.free <= 0) { reasonCounts.slot += 1; return false; }
           return true;
         });
 
@@ -237,7 +242,7 @@ class ClusterScheduler {
           continue; // 跳过当前卡住的任务，继续分配队列后面的其他可执行任务！
         }
 
-        // 按策略排序：无风控记录的账号严格优先接单，其次按节点空闲度 + 账号健康度
+        // 按策略排序：无风控记录优先 →（canvas-first 下当日画布未耗尽优先）→ 节点空闲度 + 账号健康度
         const strategy = this.cluster.config.loadBalanceStrategy || 'least_loaded';
         const scored = pool.map((acc) => {
           const slot = slotMap.get(String(acc.boundNodeId));
@@ -246,20 +251,23 @@ class ClusterScheduler {
             ? this.health.compute({ acc, doubaoBlock: blocks[String(acc.accId || acc.userId || acc.id)] })
             : { score: 80, riskCount7d: 0 };
           const hasRiskHistory = Number(h.riskCount7d || 0) > 0;
-          return { acc, slot, loadRatio, healthScore: h.score, hasRiskHistory };
+          const canvasExhausted = chainMode === 'canvas-first'
+            && Boolean(this.health?.isCanvasQuotaExhausted?.(acc.id, now));
+          return { acc, slot, loadRatio, healthScore: h.score, hasRiskHistory, canvasExhausted };
         });
 
         const riskCmp = (a, b) => (a.hasRiskHistory ? 1 : 0) - (b.hasRiskHistory ? 1 : 0);
+        const canvasCmp = (a, b) => (a.canvasExhausted ? 1 : 0) - (b.canvasExhausted ? 1 : 0);
         if (strategy === 'health_first') {
-          scored.sort((a, b) => riskCmp(a, b) || (b.healthScore - a.healthScore) || (a.loadRatio - b.loadRatio));
+          scored.sort((a, b) => riskCmp(a, b) || canvasCmp(a, b) || (b.healthScore - a.healthScore) || (a.loadRatio - b.loadRatio));
         } else if (strategy === 'round_robin') {
           this.rrCursor = (this.rrCursor + 1) % scored.length;
           const rotated = [...scored.slice(this.rrCursor), ...scored.slice(0, this.rrCursor)];
-          rotated.sort(riskCmp);
+          rotated.sort((a, b) => riskCmp(a, b) || canvasCmp(a, b));
           scored.splice(0, scored.length, ...rotated);
         } else {
-          // least_loaded（默认）：无风控记录优先 → 节点负载率最低 → 账号健康分最高
-          scored.sort((a, b) => riskCmp(a, b) || (a.loadRatio - b.loadRatio) || (b.healthScore - a.healthScore));
+          // least_loaded（默认）：无风控记录优先 → 画布未耗尽优先 → 节点负载率最低 → 账号健康分最高
+          scored.sort((a, b) => riskCmp(a, b) || canvasCmp(a, b) || (a.loadRatio - b.loadRatio) || (b.healthScore - a.healthScore));
         }
 
         const pick = scored[0];
@@ -274,10 +282,6 @@ class ClusterScheduler {
           pick.slot.free -= 1;
           pick.slot.used += 1;
           accActiveCount.set(String(pick.acc.id), (accActiveCount.get(String(pick.acc.id)) || 0) + 1);
-          if (jitterMax > 0) {
-            const jitterSec = jitterMin + Math.random() * (jitterMax - jitterMin);
-            this.nodeNextDispatchAt.set(String(pick.acc.boundNodeId), now + Math.round(jitterSec * 1000));
-          }
           await this.videoTasks.addLog(task.id, {
             level: 'info',
             stage: 'queued',

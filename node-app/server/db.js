@@ -1900,6 +1900,30 @@ class Db {
     }));
   }
 
+  /** 自动编排轮询专用轻量查询：只查 queued/running/waiting 且归属本机（或 Leader 兜底未指派）的任务。 */
+  async listDrivableVideoTasks({ nodeId = '', isLeader = false, limit = 100 } = {}) {
+    await this.ready;
+    const lim = Math.max(1, Math.min(500, Number(limit) || 100));
+    const nid = String(nodeId || '');
+    const listColumns = 'id, task_key, title, status, stage, progress, submitter, account_id, '
+      + 'assigned_node_id, assigned_at, lease_until, tried_accounts, '
+      + 'model, params, estimated_seconds, actual_seconds, output_url, thumbnail_url, resolution, '
+      + 'duration_seconds, retry_count, max_retries, started_at, finished_at, created_at, updated_at';
+    const { rows } = await this.#query(
+      `SELECT ${listColumns}
+       FROM dl_video_tasks
+       WHERE status IN ('queued', 'running', 'waiting')
+         AND (
+           ($1 <> '' AND assigned_node_id = $1)
+           OR ($2::boolean AND (assigned_node_id IS NULL OR assigned_node_id = ''))
+         )
+       ORDER BY created_at ASC, id ASC
+       LIMIT $3`,
+      [nid, Boolean(isLeader), lim],
+    );
+    return rows.map((r) => rowToVideoTask(r, { summary: true }));
+  }
+
   async upsertClusterNode(node) {
     await this.ready;
     const now = Date.now();

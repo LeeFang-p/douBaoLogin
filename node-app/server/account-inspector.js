@@ -306,12 +306,14 @@ class AccountInspector {
     let sessionOk = false;
     let infoError = '';
     let doubaoRegisteredAt = 0;
+    let fatalHttpStatus = 0;
     try {
       const { status, json: j1 } = await fetchJsonWithRetry(
         'https://www.doubao.com/passport/account/info/v2/?aid=497858&account_sdk_source=web&language=zh',
         { headers: baseHeaders },
         2,
       );
+      if (status === 429 || status === 403 || status >= 500) fatalHttpStatus = status;
       const d1 = j1.data || {};
       const uid = String(d1.user_id_str || d1.user_id || '');
       if (j1.message === 'success' && uid) {
@@ -322,9 +324,15 @@ class AccountInspector {
         if (ct > 0) doubaoRegisteredAt = ct < 1e12 ? ct * 1000 : ct;
       } else {
         infoError = j1.data?.description || j1.message || `HTTP ${status}`;
+        if (fatalHttpStatus || /2156|710022004|710022002|频繁|限流|风控/.test(String(infoError))) {
+          throw new Error(`风控或限流拦截（${infoError || `HTTP ${status}`}）`);
+        }
       }
     } catch (e) {
       infoError = e.message;
+      if (fatalHttpStatus || /风控|限流|429|403|timeout|abort|ECONN|ENOTFOUND|ETIMEDOUT/i.test(String(e.message))) {
+        throw e;
+      }
     }
 
     // 2) 当前会员状态（是否已开通付费套餐，能否跑 Seedance 2.5；排除免费体验套餐）
@@ -428,11 +436,18 @@ class AccountInspector {
       Cookie: ck,
       'Content-Type': 'application/json',
     };
-    const { json: j2 } = await fetchJsonWithRetry(
+    const { status, json: j2 } = await fetchJsonWithRetry(
       `https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/?${COMMERCE_QS}`,
       { method: 'POST', headers: baseHeaders, body: JSON.stringify({ product_line: 'membership' }) },
       1,
     );
+    if (status === 429 || status === 403 || status >= 500) {
+      throw new Error(`会员状态接口受限 HTTP ${status}`);
+    }
+    const errText = String(j2?.message || j2?.msg || j2?.data?.description || '');
+    if (j2 && !j2.data && /2156|710022004|710022002|频繁|限流|风控/.test(errText)) {
+      throw new Error(`会员状态接口触发限流：${errText}`);
+    }
     const d2 = j2.data || {};
     const cur = d2.current_subscription || {};
     const mem = d2.member_info || {};
@@ -467,45 +482,76 @@ class AccountInspector {
   }
 
   /** 启动 30 分钟周期的会员状态轻量同步（拟人化严格串行 + 随机 2~5s 错峰，仅扫描本机绑定号）。 */
-  startMembershipSync({ accountStore, clusterManager = null, intervalMs = 30 * 60 * 1000 } = {}) {
+  /** 启动 60 分钟周期的会员状态轻量同步（拟人化严格串行 + TTL 跳扫 + 连续限流熔断）。 */
+  startMembershipSync({ accountStore, clusterManager = null, intervalMs = 60 * 60 * 1000 } = {}) {
     if (this.memberSyncTimer) clearInterval(this.memberSyncTimer);
+    const FRESH_TTL_MS = 45 * 60 * 1000; // 45 分钟内刚同步过则跳过，避免高频直连刷接口
+    const MAX_CONSECUTIVE_FAILS = 3;
     const runSync = async () => {
       if (this.sweeping || !accountStore) return;
       if (clusterManager && !clusterManager.isEnabled()) return;
-      const list = (accountStore.accounts || []).filter(
-        (a) => a && !a.invalid && a.cookies?.sessionid && (!clusterManager || clusterManager.isAccountOwnedBySelf(a)),
-      );
+      const now = Date.now();
+      const list = (accountStore.accounts || []).filter((a) => {
+        if (!a || a.invalid || !a.cookies?.sessionid) return false;
+        if (clusterManager && !clusterManager.isAccountOwnedBySelf(a)) return false;
+        const prev = this.getProfile(a.id);
+        if (prev && Number(prev.checkedAt || 0) > 0 && (now - Number(prev.checkedAt)) < FRESH_TTL_MS) {
+          return false;
+        }
+        return true;
+      });
       if (!list.length) return;
-      const minMs = Math.max(1, Number(clusterManager?.config?.inspectDelayMinSec) || 2) * 1000;
-      const maxMs = Math.max(minMs, Number(clusterManager?.config?.inspectDelayMaxSec || 6) * 1000);
+      const minMs = Math.max(2, Number(clusterManager?.config?.inspectDelayMinSec) || 3) * 1000;
+      const maxMs = Math.max(minMs, Number(clusterManager?.config?.inspectDelayMaxSec || 7) * 1000);
+      let consecutiveFails = 0;
       for (let i = 0; i < list.length; i += 1) {
         if (clusterManager && clusterManager.paceOutboundRequest) {
           await clusterManager.paceOutboundRequest(1500);
         }
-        await this.syncMembershipOne(list[i]).catch(() => null);
+        try {
+          await this.syncMembershipOne(list[i]);
+          consecutiveFails = 0;
+        } catch (err) {
+          consecutiveFails += 1;
+          if (consecutiveFails >= MAX_CONSECUTIVE_FAILS) {
+            this.log(`[会员同步] 连续失败 ${consecutiveFails} 次（${err?.message || '限流/异常'}），触发本轮熔断保护`);
+            break;
+          }
+        }
         if (i < list.length - 1) {
           await new Promise((r) => setTimeout(r, minMs + Math.floor(Math.random() * (maxMs - minMs + 1))));
         }
       }
     };
-    this.memberSyncTimer = setInterval(runSync, Math.max(5 * 60 * 1000, intervalMs));
+    this.memberSyncTimer = setInterval(runSync, Math.max(15 * 60 * 1000, intervalMs));
     if (typeof this.memberSyncTimer.unref === 'function') this.memberSyncTimer.unref();
   }
 
-  /** 批量检测（拟人化严格串行并发=1 + 随机错峰，避免同一 IP 突发请求）。 */
-  async inspectBatch(accounts, { onlyUnchecked = false, minDelayMs = 2000, maxDelayMs = 5000 } = {}) {
-    const valid = (Array.isArray(accounts) ? accounts : []).filter(
-      (a) => a && !a.invalid && a.cookies && a.cookies.sessionid
-        && (!onlyUnchecked || !this.profiles[String(a.id)]),
-    );
+  /** 批量检测（拟人化严格串行并发=1 + TTL 跳扫 + 连续限流熔断，避免同一 IP 突发请求）。 */
+  async inspectBatch(accounts, { onlyUnchecked = false, minAgeMs = 0, minDelayMs = 2500, maxDelayMs = 6000, maxConsecutiveFails = 3 } = {}) {
+    const now = Date.now();
+    const valid = (Array.isArray(accounts) ? accounts : []).filter((a) => {
+      if (!a || a.invalid || !a.cookies || !a.cookies.sessionid) return false;
+      const prev = this.profiles[String(a.id)];
+      if (onlyUnchecked && prev) return false;
+      if (minAgeMs > 0 && prev && Number(prev.checkedAt || 0) > 0 && (now - Number(prev.checkedAt)) < minAgeMs) return false;
+      return true;
+    });
     const results = [];
+    let consecutiveFails = 0;
     for (let i = 0; i < valid.length; i += 1) {
       const acc = valid[i];
       try {
         const profile = await this.inspectAccount(acc);
         results.push({ id: acc.id, name: acc.name || acc.id, ok: true, profile });
+        consecutiveFails = 0;
       } catch (e) {
+        consecutiveFails += 1;
         results.push({ id: acc.id, name: acc.name || acc.id, ok: false, error: e.message });
+        if (maxConsecutiveFails > 0 && consecutiveFails >= maxConsecutiveFails) {
+          this.log(`[账号巡检] 连续失败 ${consecutiveFails} 次（${e.message}），触发本轮熔断止损`);
+          break;
+        }
       }
       if (i < valid.length - 1 && maxDelayMs > 0) {
         await new Promise((r) => setTimeout(r, minDelayMs + Math.floor(Math.random() * (maxDelayMs - minDelayMs + 1))));
@@ -582,9 +628,10 @@ class AccountInspector {
         if (clusterManager && clusterManager.paceOutboundRequest) {
           await clusterManager.paceOutboundRequest(2000);
         }
-        const minDelayMs = Math.max(1, Number(clusterManager?.config?.inspectDelayMinSec) || 3) * 1000;
+        const minDelayMs = Math.max(2, Number(clusterManager?.config?.inspectDelayMinSec) || 3) * 1000;
         const maxDelayMs = Math.max(minDelayMs, Number(clusterManager?.config?.inspectDelayMaxSec || 6) * 1000);
-        const { summary } = await this.inspectBatch(list, { onlyUnchecked, minDelayMs, maxDelayMs });
+        const minAgeMs = onlyUnchecked ? 0 : 10 * 3600 * 1000;
+        const { summary } = await this.inspectBatch(list, { onlyUnchecked, minAgeMs, minDelayMs, maxDelayMs, maxConsecutiveFails: 3 });
         if (summary.total > 0) {
           this.lastSweepAt = Date.now();
           this.lastSweepSummary = summary;

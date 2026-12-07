@@ -105,10 +105,18 @@ class AccountNurtureService {
     this.config = { ...DEFAULT_CONFIG };
     this.state = {}; // accountId -> { lastNurtureAt, lastNurtureOk, lastQuestion, lastReply, lastError, dayKey, dayCount, ... }
     this.riskWatch = new Map(); // accountId -> blockedUntil (用于检测冷却刚到期时自动复检)
-    this.running = false;
+    // 分通道独立互斥锁 + 单账号并发保护：避免冷启动大批量闲聊阻塞风控到期自动复检（risk-recheck）
+    this.dailyRunning = false;
+    this.warmupRunning = false;
+    this.recheckRunning = false;
+    this.busyAccounts = new Set();
     this.nurtureTimer = null;
     this.warmupTimer = null;
     this.recheckTimer = null;
+  }
+
+  get running() {
+    return Boolean(this.dailyRunning || this.warmupRunning || this.recheckRunning);
   }
 
   async init() {
@@ -279,102 +287,111 @@ class AccountNurtureService {
     if (!acc || !acc.cookies || !acc.cookies.sessionid) {
       return { id: acc?.id || '', ok: false, risk: false, error: '账号缺少 sessionid' };
     }
-    if (this.clusterManager && this.clusterManager.paceOutboundRequest) {
-      await this.clusterManager.paceOutboundRequest(1500);
+    const aid = String(acc.id);
+    if (this.busyAccounts.has(aid)) {
+      return { id: acc.id, name: acc.name || acc.id, ok: false, risk: false, skipped: true, error: '该账号正在执行养号/复检' };
     }
-    const ckPath = await this.#ensureCookieFile(acc);
-    const prev = this.state[acc.id] || {};
-    const prevRecent = Array.isArray(prev.recentQuestions) ? prev.recentQuestions : [];
-    const res = await runPythonNurture({
-      pythonBin: this.pythonBin,
-      cliPath: this.cliPath,
-      cookiesPath: ckPath,
-      prompt,
-      exclude: prevRecent,
-    });
-
-    const now = Date.now();
-    const today = todayKey(now);
-    const prevCount = prev.dayKey === today ? Number(prev.dayCount || 0) : 0;
-    const recentQuestions = res.question
-      ? [...prevRecent.filter((q) => q !== res.question), res.question].slice(-30)
-      : prevRecent;
-
-    const prevLogs = Array.isArray(prev.recentLogs) ? prev.recentLogs : [];
-    const compactLog = {
-      at: now,
-      ok: Boolean(res.ok),
-      risk: Boolean(res.risk),
-      reason,
-      q: String(res.question || '').slice(0, 30),
-      err: String(res.error || '').slice(0, 40),
-    };
-    const recentLogs = [...prevLogs, compactLog].slice(-5); // 定长环形缓冲：单号最多 5 条（<1KB）
-
-    const next = {
-      ...prev,
-      lastNurtureAt: now,
-      lastNurtureOk: Boolean(res.ok),
-      lastReason: reason,
-      lastQuestion: String(res.question || '').slice(0, 40),
-      lastReply: String(res.reply || '').slice(0, 50),
-      lastError: String(res.error || '').slice(0, 60),
-      recentQuestions,
-      recentLogs,
-      dayKey: today,
-      dayCount: res.ok ? prevCount + 1 : prevCount,
-    };
-    if (reason === 'warmup' || (prev.warmupUntil && !prev.warmedUp)) {
-      const doneCount = Number(prev.warmupChatsDone || 0) + (res.ok ? 1 : 0);
-      next.warmupChatsDone = doneCount;
-      if (now >= Number(prev.warmupUntil || 0) && doneCount >= Number(prev.warmupTarget || 0)) {
-        next.warmedUp = true;
-        this.log(`[新号冷启动] ${acc.name || acc.id} 已完成 ${doneCount} 次闲聊且满 2 小时冷却，正式开放接单`);
+    this.busyAccounts.add(aid);
+    try {
+      if (this.clusterManager && this.clusterManager.paceOutboundRequest) {
+        await this.clusterManager.paceOutboundRequest(1500);
       }
-    }
-    if (reason === 'risk-recheck') {
-      next.lastRiskRecheckAt = now;
-      next.lastRiskRecheckOk = Boolean(res.ok && !res.risk);
-      if (res.ok && !res.risk) {
-        next.riskRecheckPending = false;
-        next.riskCooldownUntil = 0;
-      }
-    }
-    this.state[acc.id] = next;
-    await this.#saveAccountState(acc.id, next);
+      const ckPath = await this.#ensureCookieFile(acc);
+      const prev = this.state[acc.id] || {};
+      const prevRecent = Array.isArray(prev.recentQuestions) ? prev.recentQuestions : [];
+      const res = await runPythonNurture({
+        pythonBin: this.pythonBin,
+        cliPath: this.cliPath,
+        cookiesPath: ckPath,
+        prompt,
+        exclude: prevRecent,
+      });
 
-    // 若闲聊触发风控（710022004/710022002），自动续冷随机 28~35 分钟并计入健康度
-    if (res.risk && this.healthTracker) {
-      await this.healthTracker.recordRisk(acc.id, now).catch(() => {});
-    }
-    if (res.risk) {
-      const coolMs = this.randomRiskCooldownMs();
-      const coolMin = Math.round(coolMs / 60000);
-      const until = now + coolMs;
-      next.riskRecheckPending = true;
-      next.riskCooldownUntil = until;
+      const now = Date.now();
+      const today = todayKey(now);
+      const prevCount = prev.dayKey === today ? Number(prev.dayCount || 0) : 0;
+      const recentQuestions = res.question
+        ? [...prevRecent.filter((q) => q !== res.question), res.question].slice(-30)
+        : prevRecent;
+
+      const prevLogs = Array.isArray(prev.recentLogs) ? prev.recentLogs : [];
+      const compactLog = {
+        at: now,
+        ok: Boolean(res.ok),
+        risk: Boolean(res.risk),
+        reason,
+        q: String(res.question || '').slice(0, 30),
+        err: String(res.error || '').slice(0, 40),
+      };
+      const recentLogs = [...prevLogs, compactLog].slice(-5); // 定长环形缓冲：单号最多 5 条（<1KB）
+
+      const next = {
+        ...prev,
+        lastNurtureAt: now,
+        lastNurtureOk: Boolean(res.ok),
+        lastReason: reason,
+        lastQuestion: String(res.question || '').slice(0, 40),
+        lastReply: String(res.reply || '').slice(0, 50),
+        lastError: String(res.error || '').slice(0, 60),
+        recentQuestions,
+        recentLogs,
+        dayKey: today,
+        dayCount: res.ok ? prevCount + 1 : prevCount,
+      };
+      if (reason === 'warmup' || (prev.warmupUntil && !prev.warmedUp)) {
+        const doneCount = Number(prev.warmupChatsDone || 0) + (res.ok ? 1 : 0);
+        next.warmupChatsDone = doneCount;
+        if (now >= Number(prev.warmupUntil || 0) && doneCount >= Number(prev.warmupTarget || 0)) {
+          next.warmedUp = true;
+          this.log(`[新号冷启动] ${acc.name || acc.id} 已完成 ${doneCount} 次闲聊且满 2 小时冷却，正式开放接单`);
+        }
+      }
+      if (reason === 'risk-recheck') {
+        next.lastRiskRecheckAt = now;
+        next.lastRiskRecheckOk = Boolean(res.ok && !res.risk);
+        if (res.ok && !res.risk) {
+          next.riskRecheckPending = false;
+          next.riskCooldownUntil = 0;
+        }
+      }
       this.state[acc.id] = next;
       await this.#saveAccountState(acc.id, next);
-      if (this.videoQuota && typeof this.videoQuota.blockDoubaoQuota === 'function') {
-        await this.videoQuota.blockDoubaoQuota(acc, {
-          reason: `${reason === 'risk-recheck' ? '风控冷却复检仍受限' : '日常养号触发风控'}，静默冷却 ${coolMin} 分钟`,
-          resetAt: until,
-        }, now).catch(() => {});
-      }
-      this.riskWatch.set(String(acc.id), until);
-      this.log(`[养号] ${acc.name || acc.id}（${reason}）命中风控，已静默冷却 ${coolMin} 分钟（至 ${new Date(until).toLocaleString('zh-CN')}）`);
-    } else if (res.ok) {
-      this.log(`[养号] ${acc.name || acc.id}（${reason}）成功${reason === 'risk-recheck' ? '（风控解除，恢复接单）' : ''}：问「${res.question}」→ 复「${(res.reply || '').slice(0, 30)}」`);
-    } else {
-      this.log(`[养号] ${acc.name || acc.id}（${reason}）失败：${res.error}`);
-    }
 
-    return { id: acc.id, name: acc.name || acc.id, ...res, state: next };
+      // 若闲聊触发风控（710022004/710022002），自动续冷随机 28~35 分钟并计入健康度
+      if (res.risk && this.healthTracker) {
+        await this.healthTracker.recordRisk(acc.id, now).catch(() => {});
+      }
+      if (res.risk) {
+        const coolMs = this.randomRiskCooldownMs();
+        const coolMin = Math.round(coolMs / 60000);
+        const until = now + coolMs;
+        next.riskRecheckPending = true;
+        next.riskCooldownUntil = until;
+        this.state[acc.id] = next;
+        await this.#saveAccountState(acc.id, next);
+        if (this.videoQuota && typeof this.videoQuota.blockDoubaoQuota === 'function') {
+          await this.videoQuota.blockDoubaoQuota(acc, {
+            reason: `${reason === 'risk-recheck' ? '风控冷却复检仍受限' : '日常养号触发风控'}，静默冷却 ${coolMin} 分钟`,
+            resetAt: until,
+          }, now).catch(() => {});
+        }
+        this.riskWatch.set(String(acc.id), until);
+        this.log(`[养号] ${acc.name || acc.id}（${reason}）命中风控，已静默冷却 ${coolMin} 分钟（至 ${new Date(until).toLocaleString('zh-CN')}）`);
+      } else if (res.ok) {
+        this.log(`[养号] ${acc.name || acc.id}（${reason}）成功${reason === 'risk-recheck' ? '（风控解除，恢复接单）' : ''}：问「${res.question}」→ 复「${(res.reply || '').slice(0, 30)}」`);
+      } else {
+        this.log(`[养号] ${acc.name || acc.id}（${reason}）失败：${res.error}`);
+      }
+
+      return { id: acc.id, name: acc.name || acc.id, ...res, state: next };
+    } finally {
+      this.busyAccounts.delete(aid);
+    }
   }
 
   /** 手动或定时批量养号。 */
   async runDailyRound({ force = false, limit = 0 } = {}) {
-    if (this.running || !this.accountStore) return { skipped: true, reason: 'busy', results: [] };
+    if (this.dailyRunning || !this.accountStore) return { skipped: true, reason: 'busy', results: [] };
     if (!force && this.clusterManager && !this.clusterManager.isEnabled()) {
       return { skipped: true, reason: 'node_disabled', results: [] };
     }
@@ -390,7 +407,7 @@ class AccountNurtureService {
       }
     }
 
-    this.running = true;
+    this.dailyRunning = true;
     try {
       const today = todayKey(now);
       const minGapMs = Math.max(1, Number(this.config.minIntervalHours) || 10) * 3600 * 1000;
@@ -453,7 +470,7 @@ class AccountNurtureService {
         results,
       };
     } finally {
-      this.running = false;
+      this.dailyRunning = false;
     }
   }
 
@@ -487,11 +504,12 @@ class AccountNurtureService {
     return Number(st.riskCooldownUntil || 0) > now;
   }
 
-  /** 风控冷却到期自动复检：记录被风控封锁的账号，一旦到点立刻发一条闲聊确认是否解封。 */
+  /** 风控冷却到期自动复检（独立通道锁，不被冷启动大批量闲聊阻塞）：到点即发一条闲聊确认是否解封。 */
   async checkExpiredRiskBlocks() {
-    if (this.running || !this.accountStore || !this.videoQuota) return;
+    if (this.recheckRunning || !this.accountStore || !this.videoQuota) return;
     if (this.clusterManager && !this.clusterManager.isEnabled()) return;
     const now = Date.now();
+    this.recheckRunning = true;
     try {
       const blocks = await this.videoQuota.doubaoBlocks(now).catch(() => ({}));
       // 1) 同步正在风控冷却（含服务重启后持久化的 riskRecheckPending）的本机账号
@@ -516,25 +534,26 @@ class AccountNurtureService {
       for (const [accId, until] of this.riskWatch.entries()) {
         if (until <= now) dueIds.push(accId);
       }
-      for (const accId of dueIds) {
+      for (let i = 0; i < dueIds.length; i += 1) {
+        const accId = dueIds[i];
         this.riskWatch.delete(accId);
         const acc = (this.accountStore.accounts || []).find((a) => String(a.id) === accId);
         if (!acc || acc.invalid || !acc.cookies?.sessionid) continue;
-        this.running = true;
-        try {
-          await this.nurtureAccount(acc, { reason: 'risk-recheck' });
-        } finally {
-          this.running = false;
+        await this.nurtureAccount(acc, { reason: 'risk-recheck' });
+        if (i < dueIds.length - 1) {
+          await new Promise((r) => setTimeout(r, 2000 + Math.floor(Math.random() * 2000)));
         }
       }
     } catch (e) {
       this.log(`[养号复检] 巡检异常：${e.message}`);
+    } finally {
+      this.recheckRunning = false;
     }
   }
 
-  /** 新号冷启动定时轮询：按随机时间表对冷启动中的本机账号串行发送 2~4 次闲聊。 */
+  /** 新号冷启动定时轮询：按随机时间表对冷启动中的本机账号串行发送 2~4 次闲聊（独立通道锁）。 */
   async runWarmupRound() {
-    if (this.running || !this.accountStore) return;
+    if (this.warmupRunning || !this.accountStore) return;
     if (this.clusterManager && !this.clusterManager.isEnabled()) return;
     const now = Date.now();
     const candidates = [];
@@ -552,7 +571,7 @@ class AccountNurtureService {
       }
     }
     if (!candidates.length) return;
-    this.running = true;
+    this.warmupRunning = true;
     try {
       for (let i = 0; i < candidates.length; i += 1) {
         await this.nurtureAccount(candidates[i], { reason: 'warmup' });
@@ -561,7 +580,7 @@ class AccountNurtureService {
         }
       }
     } finally {
-      this.running = false;
+      this.warmupRunning = false;
     }
   }
 

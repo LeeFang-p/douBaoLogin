@@ -150,6 +150,25 @@ class AccountHealthTracker {
     return Number(this.stats[String(accId || '')]?.rebindProtectUntil || 0);
   }
 
+  #cnTodayKey(now = Date.now()) {
+    return new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10);
+  }
+
+  /** 记录某账号当日画布额度已耗尽（与对话通道日额度隔离，次日 0 点自动失效）。 */
+  async recordCanvasQuotaExhausted(accId, now = Date.now()) {
+    const st = this.#ensure(accId);
+    if (!st) return;
+    const day = this.#cnTodayKey(now);
+    if (st.canvasExhaustedDay === day) return;
+    st.canvasExhaustedDay = day;
+    await this.#saveAccount(accId);
+  }
+
+  isCanvasQuotaExhausted(accId, now = Date.now()) {
+    const st = this.stats[String(accId || '')];
+    return Boolean(st && st.canvasExhaustedDay === this.#cnTodayKey(now));
+  }
+
   /**
    * 实时计算单号健康度（0-100）：
    *   - healthy (>=80) | subhealthy (50-79) | restricted (<50)
