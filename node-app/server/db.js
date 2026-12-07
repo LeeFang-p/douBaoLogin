@@ -4,8 +4,8 @@
  * PostgreSQL 存储层：飞书 CK / 豆包 CK / 批量任务 / 视频生成任务。
  *
  * 设计要点（2026-12-03 起）：
- *   - DB 是唯一持久化事实源；实例复用 doubaoFast 的远程 PG
- *     （152.175.227.134:5432/qoraFast），所有表带 dl_ 前缀与 doubaoFast 隔离
+ *   - DB 是唯一持久化事实源；连接 Qora 远程 PG 独立新库
+ *     （47.116.169.131:35432/qoraDoubaoLogin），所有表带 dl_ 前缀
  *   - 账号/会话读写一律走这里；原 JSON 文件（doubao_accounts.json /
  *     feishu_sessions.json）仅作为「导出兼容快照」写穿一份，不再作为数据源
  *   - 内存临时登录会话（10 分钟 TTL Map）不落库，保持瞬态
@@ -57,9 +57,9 @@ END`;
 
 /** 默认连接参数：可用环境变量 DB_URL / DB_* 覆盖。 */
 const DEFAULT_PG = {
-  host: '152.175.227.134',
-  port: 5432,
-  database: 'qoraFast',
+  host: '47.116.169.131',
+  port: 35432,
+  database: 'qoraDoubaoLogin',
   user: 'postgres',
   password: 'PhZ7mNWmwW4SiB3b',
   max: 20,
