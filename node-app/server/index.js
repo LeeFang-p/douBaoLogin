@@ -300,7 +300,7 @@ const keeper = new SessionKeeper({
 let keepalivePaused = process.env.DOUBAO_KEEPALIVE_PAUSED === '1';
 if (keepalivePaused) console.log('[保活] DOUBAO_KEEPALIVE_PAUSED=1，本次启动不自动巡检');
 
-// 旧版单账号续期也遵守白名单：只有默认 CK 属于豆包验证码直登时才启动。
+// 旧版单账号续期也遵守白名单：只有默认 CK 属于豆包验证码直登时才启动，并同步绑定 deviceFile 与 PG 回写。
 function startDefaultKeeperIfEligible() {
   if (keepalivePaused) return false;
   const defaultAcc = accountStore.list().find((acc) => acc.cookieFile === DEFAULT_COOKIE_FILE);
@@ -309,6 +309,20 @@ function startDefaultKeeperIfEligible() {
     console.log('[保活] 默认账号不是豆包验证码登录，跳过单账号会话续期');
     return false;
   }
+  if (defaultAcc.phone) {
+    keeper.deviceFile = deviceFileForPhone(defaultAcc.phone) || '';
+  }
+  keeper.onRefreshed = async ({ cookies, user }) => {
+    const rawAcc = (accountStore.accounts || []).find((a) => a && a.id === defaultAcc.id);
+    if (!rawAcc) return;
+    rawAcc.cookies = { ...(rawAcc.cookies || {}), ...(cookies || {}) };
+    rawAcc.lastKeepAliveAt = Date.now();
+    rawAcc.invalid = false;
+    rawAcc.lastError = '';
+    if (user?.name) rawAcc.name = user.name;
+    if (user?.userId) rawAcc.userId = String(user.userId);
+    await accountStore.saveOne(rawAcc);
+  };
   keeper.start();
   return true;
 }
@@ -666,14 +680,15 @@ const clusterScheduler = new ClusterScheduler({
   inspector: accountInspector,
   healthTracker,
   nurtureService: accountNurture,
+  settings: videoSettings,
   logger: (line) => console.log(line),
 });
 
-// 真实渲染管线桥：任务进入「生成中」自动提交 Seedance，成功后自动流转到完成
+// 真实渲染管线桥：任务进入「生成中」自动提交 Seedance，成功后自动流转到完成（不走代理池，仅接码走动态代理）
 const videoGenerator = new VideoGenerator({
   accounts: accountStore,
   quota: videoQuota,
-  proxyProvider: () => proxyPool.acquire(),
+  proxyProvider: null,
   settings: videoSettings,
   inspector: accountInspector,
   clusterManager,
@@ -689,6 +704,15 @@ app.use('/v1', createNewApiRouter({
   videoGenerator,
   getApiKey: () => INTERNAL_API_TOKEN,
 }));
+
+app.get('/api/newapi/info', (_req, res) => {
+  const apiKey = String(process.env.NEWAPI_KEY || INTERNAL_API_TOKEN || '').trim();
+  res.json({
+    ok: true,
+    apiKey,
+    models: ['seedance_v2.0'],
+  });
+});
 
 // 跨机定向指令处理器：收到来自其他节点控制台的操作指令时，在本机用本机 IP 安全执行
 clusterManager.setCommandHandler(async (cmd) => {
@@ -756,7 +780,11 @@ clusterManager.init()
 const AUTO_DRIVE_TICK_MS = 10000;
 async function drivePendingVideoTasks() {
   try {
-    const { tasks } = await videoTasks.list({ limit: 100 });
+    const tasks = await videoTasks.listDrivable({
+      nodeId: clusterManager.nodeId,
+      isLeader: clusterManager.isLeader,
+      limit: 100,
+    });
     let n = 0;
     const now = Date.now();
     for (const t of tasks) {

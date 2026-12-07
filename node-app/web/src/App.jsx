@@ -6,6 +6,7 @@ import DashboardPage from './pages/DashboardPage.jsx';
 import AccountsPage from './pages/AccountsPage.jsx';
 import SubscriptionsPage from './pages/SubscriptionsPage.jsx';
 import NurturePage from './pages/NurturePage.jsx';
+import ApiDocsPage from './pages/ApiDocsPage.jsx';
 import ClusterCommandsPage from './pages/ClusterCommandsPage.jsx';
 import { StatsRow, SectionHeader, MetricGrid, EmptyHint } from './ui.jsx';
 import {
@@ -149,6 +150,7 @@ const VIEW_TITLE = {
   'settings-cluster': '集群与调度',
   settings: '视频管线',
   proxy: '代理设置',
+  'api-docs': 'API 对接',
 };
 
 /* ---------------- 批量接码：阶段定义与子组件 ---------------- */
@@ -2000,6 +2002,7 @@ function MainWorkspace({ authUser, onLogout }) {
                 { key: 'settings-cluster', label: '集群与调度' },
                 { key: 'settings', label: '视频管线' },
                 { key: 'proxy', label: '代理设置' },
+                { key: 'api-docs', label: 'API 对接' },
               ],
             },
           ]}
@@ -3001,6 +3004,8 @@ function MainWorkspace({ authUser, onLogout }) {
             <SubscriptionsPage />
           ) : view === 'nurture' ? (
             <NurturePage />
+          ) : view === 'api-docs' ? (
+            <ApiDocsPage />
           ) : view === 'cluster-nodes' ? (
             <ClusterSettings mode="nodes" />
           ) : view === 'cluster-commands' ? (
