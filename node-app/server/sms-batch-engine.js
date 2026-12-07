@@ -375,8 +375,8 @@ class SmsBatchEngine {
         const nav = client.browser || client.transport;
         if (nav && typeof nav.navigateAny === 'function') {
           await nav.navigateAny('https://www.doubao.com/chat/', 8000);
-          // 轮询等待 sec-sdk 签发 s_v_web_id（最多 5 次 × 1.5s = 7.5s），尽量在注册落库阶段即拿齐人机指纹
-          for (let waitIdx = 0; waitIdx < 5; waitIdx += 1) {
+          // 轮询等待 sec-sdk 签发 s_v_web_id（最多 8 次 × 1.5s = 12s），尽量在注册落库阶段即拿齐人机指纹
+          for (let waitIdx = 0; waitIdx < 8; waitIdx += 1) {
             await sleep(1500);
             const curCk = typeof nav.cookies === 'function' ? await nav.cookies().catch(() => ({})) : {};
             if (curCk && curCk.s_v_web_id) break;
@@ -404,7 +404,7 @@ class SmsBatchEngine {
       await fsp.mkdir(this.cookieDir, { recursive: true });
       await client.saveCookies(cookieFullPath);
       const cookiesFinal = JSON.parse(await fsp.readFile(cookieFullPath, 'utf8'));
-      if (cookiesFinal.s_v_web_id && !cookiesFinal.fp) cookiesFinal.fp = String(cookiesFinal.s_v_web_id);
+      if (cookiesFinal.s_v_web_id) cookiesFinal.fp = String(cookiesFinal.s_v_web_id);
       if (webTriplet.web_id) cookiesFinal.web_id = String(webTriplet.web_id);
       if (webTriplet.device_id) cookiesFinal.device_id = String(webTriplet.device_id);
       else if (webTriplet.web_id && !cookiesFinal.device_id) cookiesFinal.device_id = String(webTriplet.web_id);

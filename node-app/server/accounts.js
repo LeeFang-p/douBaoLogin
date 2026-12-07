@@ -21,6 +21,7 @@ const { getSharedTransport, closeSharedTransport } = require('./browser-transpor
 const { deviceFileForPhone, fingerprintFileFor } = require('./device');
 const { parseSidGuard } = require('./session-keeper');
 const { applySetup, checkStatus } = require('./watermark-setup');
+const { makeValidVerifyFp } = require('./http-persona');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 // 保活周期：随机 3~5 天一次（错峰）
@@ -73,7 +74,7 @@ function genAccountNumericId(seed = '') {
   return out;
 }
 
-/** 补齐单账号独立的 device_id / web_id / fp 三元组。 */
+/** 补齐单账号独立的 device_id / web_id / fp 三元组（禁止 verify_<纯数字> 假格式）。 */
 function ensureAccountDeviceTriplet(rawCookies, fallbackSeed = '') {
   if (!rawCookies || typeof rawCookies !== 'object') return { cookies: {}, changed: false };
   const cookies = { ...rawCookies };
@@ -92,8 +93,15 @@ function ensureAccountDeviceTriplet(rawCookies, fallbackSeed = '') {
   } else {
     cookies.web_id = String(cookies.web_id);
   }
-  if (!cookies.fp) {
-    cookies.fp = cookies.s_v_web_id ? String(cookies.s_v_web_id) : `verify_${cookies.device_id}`;
+  const svid = String(cookies.s_v_web_id || '').trim();
+  const curFp = String(cookies.fp || '').trim();
+  if (svid) {
+    if (curFp !== svid) {
+      cookies.fp = svid;
+      changed = true;
+    }
+  } else if (!curFp || /^verify_\d+$/.test(curFp)) {
+    cookies.fp = makeValidVerifyFp(cookies.device_id || cookies.sessionid || fallbackSeed);
     changed = true;
   }
   return { cookies, changed };
@@ -428,7 +436,11 @@ class AccountStore {
     }
     acc.watermarkStatus = result.status;
     acc.watermarkAt = Date.now();
-    if (this.db) await this.db.setWatermarkStatus(acc.id, result.status, acc.watermarkAt);
+    if (this.db) {
+      await this.db.setWatermarkStatus(acc.id, result.status, acc.watermarkAt);
+      // 同步可能被 Set-Cookie 刷新的 msToken / ttwid
+      await this.db.saveDoubaoAccount(this.#toDbRow(acc)).catch(() => {});
+    }
     // 会话过期就顺带标记失效（与预检 / 生成鉴权失败同一口径）：
     // 去水印接口返回过期说明号已经不能用了，继续留在候选池只会白耗换号次数。
     if (result.status === 'expired') {
@@ -605,6 +617,8 @@ class AccountStore {
         // 因此把浏览器刷新后的整套 cookie 合并写回（浏览器值优先，原账号独有字段保留）。
         const merged = { ...(acc.cookies || {}), ...freshCookies };
         merged.s_v_web_id = svid;
+        // 真实 s_v_web_id 必须同步覆盖掉历史占位 fp（如 verify_<纯数字>）
+        merged.fp = svid;
         // sessionid 是登录凭据，绝不能被浏览器空值覆盖
         if (!merged.sessionid && acc.cookies && acc.cookies.sessionid) {
           merged.sessionid = acc.cookies.sessionid;

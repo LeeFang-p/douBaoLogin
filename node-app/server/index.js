@@ -771,6 +771,25 @@ clusterManager.init()
       accountStore.setupWatermarkAll({ onlyPending: true, minAgeMs: 30_000 }).catch(() => {});
     }, 10 * 60 * 1000);
     if (typeof wmPickupTimer.unref === 'function') wmPickupTimer.unref();
+
+    // 低频串行补采缺失真实 s_v_web_id 的本机绑定号（每 15 分钟至多 1 个号，纯本机 IP 错峰运行）
+    let svidBackfillBusy = false;
+    const svidBackfillTimer = setInterval(async () => {
+      if (svidBackfillBusy || !clusterManager.isEnabled()) return;
+      const missing = (accountStore.accounts || []).find(
+        (a) => !a.invalid && a.cookies?.sessionid && !a.cookies?.s_v_web_id
+          && clusterManager.isAccountOwnedBySelf(a)
+          && (!a.createdAt || (Date.now() - Number(a.createdAt)) >= 120_000),
+      );
+      if (!missing) return;
+      svidBackfillBusy = true;
+      try {
+        await accountStore.harvestDeviceVerify(missing.id).catch(() => {});
+      } finally {
+        svidBackfillBusy = false;
+      }
+    }, 15 * 60 * 1000);
+    if (typeof svidBackfillTimer.unref === 'function') svidBackfillTimer.unref();
     await accountNurture.init().catch(() => {});
     accountNurture.start();
     clusterScheduler.start();

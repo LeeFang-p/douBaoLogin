@@ -17,6 +17,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { loadDevice, deviceParams, deviceFileFor, fingerprintFileFor } = require('./device');
 const { getSharedTransport, shutdownBrowsers } = require('./browser-transport');
+const { WEB_UA, WEB_SEC_CH_UA } = require('./http-persona');
 
 let undici = null;
 try {
@@ -30,9 +31,7 @@ const APP_KEY = '2094abfcccefaeaffd24c622475fba10';
 const AID = '582478';
 const API_HOST = process.env.DOUBAO_API_HOST || 'https://accounts.doubao.com';
 const HOME_URL = process.env.DOUBAO_HOME_URL || 'https://www.doubao.com/';
-const USER_AGENT =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
-  '(KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36';
+const USER_AGENT = WEB_UA;
 
 /**
  * 把登录接口响应压成可安全写入日志的摘要。
@@ -276,7 +275,18 @@ class PassportClient {
 
   async rawFetch(url, options = {}) {
     const impl = this.proxy ? undici.fetch : fetch;
-    const headers = { 'User-Agent': USER_AGENT, ...(options.headers || {}) };
+    const isDoubaoWeb = String(url).startsWith('https://www.doubao.com');
+    const headers = {
+      'User-Agent': USER_AGENT,
+      'Accept-Language': 'zh-CN,zh;q=0.9',
+      'sec-ch-ua': WEB_SEC_CH_UA,
+      'sec-ch-ua-mobile': '?0',
+      'sec-ch-ua-platform': '"Windows"',
+      'sec-fetch-site': isDoubaoWeb ? 'same-origin' : 'same-site',
+      'sec-fetch-mode': 'cors',
+      'sec-fetch-dest': 'empty',
+      ...(options.headers || {}),
+    };
     const cookie = this.cookies.header();
     if (cookie) headers.Cookie = cookie;
     const res = await impl(url, {

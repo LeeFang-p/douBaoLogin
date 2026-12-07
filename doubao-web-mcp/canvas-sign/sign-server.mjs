@@ -33,13 +33,15 @@ const server = http.createServer((req, res) => {
     req.on('end', () => {
       let url = '';
       let ua = DEFAULT_UA;
+      let profile = null;
       try {
         const body = JSON.parse(Buffer.concat(chunks).toString('utf-8') || '{}');
         if (body && typeof body.url === 'string') url = body.url;
         if (body && typeof body.ua === 'string' && body.ua) ua = body.ua;
+        if (body && body.profile && typeof body.profile === 'object') profile = body.profile;
       } catch { /* 空/坏 body 按无参签名处理（服务端不绑定参数） */ }
       try {
-        const sig = sign({ url, ua });
+        const sig = sign({ url, ua, profile });
         done(200, { 'X-Bogus': sig });
       } catch (e) {
         done(500, { error: String((e && e.message) || e) });

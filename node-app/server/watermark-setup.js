@@ -15,10 +15,12 @@
  * 用 Node 全局 fetch 直连即可，无需浏览器通道。
  */
 
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-  + '(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 SamanthaDoubao/2.38.20';
+const { buildDoubaoHeaders, absorbSetCookies } = require('./http-persona');
+
 const BASE = 'https://www.doubao.com';
 const TIMEOUT_MS = 15000;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const jitter = (minMs, maxMs) => sleep(minMs + Math.floor(Math.random() * Math.max(1, maxMs - minMs + 1)));
 
 function cookiesToHeader(cookies) {
   if (!cookies || typeof cookies !== 'object') return '';
@@ -29,15 +31,14 @@ function cookiesToHeader(cookies) {
 }
 
 function makeHeaders(cookies) {
-  return {
-    'content-type': 'application/json',
-    'user-agent': UA,
+  return buildDoubaoHeaders({
     cookie: cookiesToHeader(cookies),
-    referer: 'https://www.doubao.com/',
-    'agw-js-conv': 'str',
-    accept: 'application/json, text/plain, */*',
-    'accept-language': 'zh-CN,zh;q=0.9',
-  };
+    origin: BASE,
+    referer: `${BASE}/`,
+    secFetchSite: 'same-origin',
+    contentType: 'application/json',
+    extra: { 'agw-js-conv': 'str' },
+  });
 }
 
 async function call(cookies, path, body, { log, retries = 2 } = {}) {
@@ -52,6 +53,7 @@ async function call(cookies, path, body, { log, retries = 2 } = {}) {
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
+      absorbSetCookies(resp, cookies);
       lastErr = null;
       break;
     } catch (err) {
@@ -88,7 +90,9 @@ async function applySetup(cookies, { log } = {}) {
     ['合规承诺', '/creativity/user_config/set', { config_type: 2, config_value: { portrait_auth: { status: 1, source: 1 } } }],
   ];
   const results = [];
-  for (const [name, path, body] of steps) {
+  for (let i = 0; i < steps.length; i += 1) {
+    if (i > 0) await jitter(1500, 4000); // 消除“毫秒级三连写”机器特征
+    const [name, path, body] = steps[i];
     const r = await call(cookies, path, body, { log });
     results.push({ name, ...r });
     if (!r.ok) break; // 任一步失败（如登录过期）后续大概率也失败，提前中止
@@ -106,6 +110,7 @@ async function applySetup(cookies, { log } = {}) {
 /** 检测单个账号当前设置状态（2 个读接口）。 */
 async function checkStatus(cookies, { log } = {}) {
   const wm = await call(cookies, '/privacy/watermark_config/get', { objects: [150] }, { log });
+  await jitter(500, 1200);
   const uc = await call(cookies, '/creativity/user_config/get', {}, { log });
   const expired = wm.code === 710012001 || wm.code === 710012000
     || uc.code === 710012001 || uc.code === 710012000;

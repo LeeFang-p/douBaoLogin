@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from browser_persona import resolve_web_fp, absorb_cookie_updates  # noqa: E402
 from doubao_client import DoubaoChatClient  # noqa: E402
 from nurture_questions import pick_question  # noqa: E402
 
@@ -63,26 +64,27 @@ def _extract_reply_preview(raw: str) -> str:
 
 
 async def run(cookies_path: str, prompt: str, timeout: int) -> dict:
+    # 养号与网页端/视频生成对齐同一种 Chrome Web 人格，避免账号切回 PC 客户端旧版本号
+    os.environ.setdefault("DOUBAO_FP_MODE", "web")
     with open(cookies_path, "r", encoding="utf-8") as f:
-        cookies = json.load(f)
+        raw_obj = json.load(f)
+    cookies = raw_obj.get("cookies") if isinstance(raw_obj, dict) and isinstance(raw_obj.get("cookies"), dict) else raw_obj
     if not isinstance(cookies, dict) or not cookies.get("sessionid"):
         return {"ok": False, "risk": False, "question": prompt, "reply": "", "error": "缺少 sessionid"}
 
+    # 保存一份原始快照用于比较是否有 Set-Cookie 刷新（msToken/ttwid/sid_guard）
+    before_cookies = dict(cookies)
     client_kwargs = {
         "cookies": cookies,
         "ms_token": cookies.get("msToken", ""),
     }
     device_id = cookies.get("device_id", "")
     web_id = cookies.get("web_id", "")
-    fp = cookies.get("fp", "")
+    fp = resolve_web_fp(cookies, str(device_id or cookies.get("sessionid") or ""))
     if device_id:
         client_kwargs["device_id"] = str(device_id)
-        if not fp:
-            fp = f"verify_{device_id}"
     if web_id:
         client_kwargs["web_id"] = str(web_id)
-    if not fp and cookies.get("s_v_web_id"):
-        fp = cookies["s_v_web_id"]
     if fp:
         client_kwargs["fp"] = fp
 
@@ -90,6 +92,8 @@ async def run(cookies_path: str, prompt: str, timeout: int) -> dict:
         async with DoubaoChatClient(**client_kwargs) as c:
             payload = c._build_ability_payload(prompt, 0, {}, "%s")
             raw = await c._post_ability(payload, timeout)
+            if c.cookies != before_cookies:
+                absorb_cookie_updates(c.cookies, before_cookies, cookie_file=cookies_path)
     except Exception as e:
         return {"ok": False, "risk": False, "question": prompt, "reply": "", "error": str(e)}
 

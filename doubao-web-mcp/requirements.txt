@@ -5,6 +5,9 @@ mcp[cli]>=1.9,<2
 # HTTP 直连层（对话 / 生图 / 图生视频 / 上传）
 httpx>=0.27
 
+# Chrome TLS / HTTP2 指纹模拟（消除 Python 原生 TLS 握手与 HTTP/1.1 特征）
+curl_cffi>=0.10
+
 # doubao_client 的异步下载与流式上传
 aiohttp>=3.9
 

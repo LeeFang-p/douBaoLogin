@@ -16,9 +16,13 @@
  * 持久化：以 JSON 映射存入 PostgreSQL dl_settings（key = 'account_profiles'），重启不丢失。
  */
 
+const { buildDoubaoHeaders, absorbSetCookies } = require('./http-persona');
+
 const SETTINGS_KEY = 'account_profiles';
 const STD_MONTHLY_NORMAL_FEN = 6800; // 标准版连续包月正常原价 ¥68.00
 const COMMERCE_QS = 'version_code=20800&language=zh&device_platform=web&doubao_device_platform=web&aid=497858&os=windows&real_aid=497858';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const jitter = (minMs, maxMs) => sleep(minMs + Math.floor(Math.random() * Math.max(1, maxMs - minMs + 1)));
 
 function cookieHeader(cookies) {
   const obj = cookies && typeof cookies === 'object' ? cookies : {};
@@ -136,7 +140,7 @@ function isPaidSubscription(cur = {}, mem = {}) {
   return activeByFlag || activeByTime || activeByPrice;
 }
 
-async function fetchJsonWithRetry(url, options = {}, retries = 2) {
+async function fetchJsonWithRetry(url, options = {}, retries = 2, cookieMap = null) {
   let lastErr = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
@@ -144,6 +148,7 @@ async function fetchJsonWithRetry(url, options = {}, retries = 2) {
         ...options,
         signal: AbortSignal.timeout(15_000),
       });
+      if (cookieMap) absorbSetCookies(res, cookieMap);
       const json = await res.json().catch(() => ({}));
       return { status: res.status, json };
     } catch (e) {
@@ -300,12 +305,7 @@ class AccountInspector {
       throw new Error(`账号「${acc.name || acc.id}」已绑定至节点「${acc.boundNodeName || acc.boundNodeId}」，禁止本机直连检测`);
     }
     const ck = cookieHeader(acc.cookies);
-    const baseHeaders = {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
-      Origin: 'https://www.doubao.com',
-      Referer: 'https://www.doubao.com/',
-      Cookie: ck,
-    };
+    const baseHeaders = buildDoubaoHeaders({ cookie: ck });
 
     // 1) 账号信息：看 data.mobile 区分原生豆包号 vs 飞书号 + data.user_create_time 获取豆包真实注册时间
     let doubaoMobile = '';
@@ -319,6 +319,7 @@ class AccountInspector {
         'https://www.doubao.com/passport/account/info/v2/?aid=497858&account_sdk_source=web&language=zh',
         { headers: baseHeaders },
         2,
+        acc.cookies,
       );
       if (status === 429 || status === 403 || status >= 500) fatalHttpStatus = status;
       const d1 = j1.data || {};
@@ -349,6 +350,7 @@ class AccountInspector {
     let expiresAt = 0;
     let agreementPriceYuan = 0;
     try {
+      await jitter(400, 900);
       const { json: j2 } = await fetchJsonWithRetry(
         `https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/?${COMMERCE_QS}`,
         {
@@ -357,6 +359,7 @@ class AccountInspector {
           body: JSON.stringify({ product_line: 'membership' }),
         },
         2,
+        acc.cookies,
       );
       const d2 = j2.data || {};
       const cur = d2.current_subscription || {};
@@ -378,6 +381,7 @@ class AccountInspector {
       plans: [],
     };
     try {
+      await jitter(400, 900);
       const { json: j3 } = await fetchJsonWithRetry(
         `https://www.doubao.com/alice/commerce/sale/trade/website_plans/?${COMMERCE_QS}`,
         {
@@ -386,6 +390,7 @@ class AccountInspector {
           body: JSON.stringify({}),
         },
         2,
+        acc.cookies,
       );
       if (j3.data && Array.isArray(j3.data.sku_list)) {
         planInfo = parseWebsitePlans(j3.data);
@@ -437,17 +442,12 @@ class AccountInspector {
     const prev = this.getProfile(acc.id);
     if (!prev) return this.inspectAccount(acc);
     const ck = cookieHeader(acc.cookies);
-    const baseHeaders = {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
-      Origin: 'https://www.doubao.com',
-      Referer: 'https://www.doubao.com/',
-      Cookie: ck,
-      'Content-Type': 'application/json',
-    };
+    const baseHeaders = buildDoubaoHeaders({ cookie: ck, contentType: 'application/json' });
     const { status, json: j2 } = await fetchJsonWithRetry(
       `https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/?${COMMERCE_QS}`,
       { method: 'POST', headers: baseHeaders, body: JSON.stringify({ product_line: 'membership' }) },
       1,
+      acc.cookies,
     );
     if (status === 429 || status === 403 || status >= 500) {
       throw new Error(`会员状态接口受限 HTTP ${status}`);

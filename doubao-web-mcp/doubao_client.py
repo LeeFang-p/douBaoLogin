@@ -25,6 +25,13 @@ from urllib.parse import parse_qs, quote, urlencode, urlparse
 import aiohttp
 
 try:  # 包内导入 / 脚本直跑（CLI 把本目录插到 sys.path）两种都支持
+    from .browser_persona import (
+        CHROME_MAJOR as _BP_CHROME_MAJOR,
+        WEB_UA as _BP_WEB_UA,
+        WEB_SEC_CH_UA as _BP_SEC_CH_UA,
+        WEB_PC_VERSION as _BP_PC_VERSION,
+        CurlAsyncSessionCompat as _CurlAsyncSessionCompat,
+    )
     from .video_intent import (
         FOLLOWUP_PROMPT_ONLY,
         extract_confirm_reply,
@@ -37,6 +44,13 @@ try:  # 包内导入 / 脚本直跑（CLI 把本目录插到 sys.path）两种�
         is_server_busy,
     )
 except ImportError:  # pragma: no cover
+    from browser_persona import (
+        CHROME_MAJOR as _BP_CHROME_MAJOR,
+        WEB_UA as _BP_WEB_UA,
+        WEB_SEC_CH_UA as _BP_SEC_CH_UA,
+        WEB_PC_VERSION as _BP_PC_VERSION,
+        CurlAsyncSessionCompat as _CurlAsyncSessionCompat,
+    )
     from video_intent import (
         FOLLOWUP_PROMPT_ONLY,
         extract_confirm_reply,
@@ -63,8 +77,8 @@ RISK_ERROR_CODES = {710022002, 710022004}
 # 的脚本伪装特征，是 710022004 的诱因之一。现在全部对齐抓包真值：
 #   pc_version=2.36.14 / runtime_version=3.46.9 / chromium=147.0.7727.149
 #   UA 需带 SamanthaDoubao/2.36.14（见 __aenter__ headers）
-CHROME_VERSION = os.environ.get("DOUBAO_CHROME_VERSION", "147.0.0.0")
-CHROMIUM_BUILD = os.environ.get("DOUBAO_CHROMIUM_BUILD", "147.0.7727.149")
+CHROME_VERSION = os.environ.get("DOUBAO_CHROME_VERSION", f"{_BP_CHROME_MAJOR}.0.0.0")
+CHROMIUM_BUILD = os.environ.get("DOUBAO_CHROMIUM_BUILD", f"{_BP_CHROME_MAJOR}.0.7680.119")
 PC_VERSION = os.environ.get("DOUBAO_PC_VERSION", "2.36.14")
 RUNTIME_VERSION = os.environ.get("DOUBAO_RUNTIME_VERSION", "3.46.9")
 
@@ -748,58 +762,64 @@ class DoubaoChatClient:
             self._captcha_handler = captcha_handler  # type: ignore[assignment]
 
     async def __aenter__(self) -> "DoubaoChatClient":
-        self._session = aiohttp.ClientSession(
-            cookies=self.cookies,
-            timeout=self.timeout,
-            read_bufsize=2**20,  # 1MB; default 64KB causes "Chunk too big" for long SSE lines
-            # 代理支持：trust_env=True 时 aiohttp 读 HTTP(S)_PROXY 环境变量。
-            # 物理出口 IP 被豆包网关风控（710022004）时，由调用方注入代理换出口。
-            trust_env=True,
-            headers=(
-                {
-                    # web 模式对齐真实浏览器（用户 Edge 158 抓包真值），不带客户端后缀
-                    "User-Agent": (
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) "
-                        "Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
-                    ),
-                    "Content-Type": "application/json",
-                    "Origin": "https://www.doubao.com",
-                    "Referer": "https://www.doubao.com/",
-                    "Accept-Language": "zh-CN,zh;q=0.9",
-                    "sec-ch-ua": '"Microsoft Edge";v="158", "Chromium";v="158", "Not.A/Brand";v="8"',
-                    "sec-ch-ua-mobile": "?0",
-                    "sec-ch-ua-platform": '"Windows"',
-                    "sec-fetch-site": "same-origin",
-                    "sec-fetch-mode": "cors",
-                    "sec-fetch-dest": "empty",
-                    "priority": "u=1, i",
-                }
-                if os.environ.get("DOUBAO_FP_MODE") == "web"
-                else {
-                    # 桌面模式带 SamanthaDoubao/<pc_version>
-                    "User-Agent": (
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) "
-                        f"Chrome/{CHROME_VERSION} Safari/537.36 "
-                        f"SamanthaDoubao/{PC_VERSION}"
-                    ),
-                    "Content-Type": "application/json",
-                    "Origin": "https://www.doubao.com",
-                    "Referer": "https://www.doubao.com/",
-                    "Accept-Language": "zh-CN,zh;q=0.9",
-                    # 浏览器 Client Hints / Fetch Metadata 指纹头（抓包全字段）：
-                    # 缺这些是 HTTP 客户端与真实浏览器最明显的区分点。
-                    "sec-ch-ua": '"Chromium";v="147", "Not.A/Brand";v="8"',
-                    "sec-ch-ua-mobile": "?0",
-                    "sec-ch-ua-platform": '"Windows"',
-                    "sec-fetch-site": "cross-site",
-                    "sec-fetch-mode": "cors",
-                    "sec-fetch-dest": "empty",
-                    "priority": "u=1, i",
-                }
-            ),
+        hdrs = (
+            {
+                # web 模式统一对齐 Chrome 146 Web 人格（与 curl_cffi TLS/HTTP2 指纹一致）
+                "User-Agent": _BP_WEB_UA,
+                "Content-Type": "application/json",
+                "Origin": "https://www.doubao.com",
+                "Referer": "https://www.doubao.com/",
+                "Accept-Language": "zh-CN,zh;q=0.9",
+                "sec-ch-ua": _BP_SEC_CH_UA,
+                "sec-ch-ua-mobile": "?0",
+                "sec-ch-ua-platform": '"Windows"',
+                "sec-fetch-site": "same-origin",
+                "sec-fetch-mode": "cors",
+                "sec-fetch-dest": "empty",
+                "priority": "u=1, i",
+            }
+            if os.environ.get("DOUBAO_FP_MODE") == "web"
+            else {
+                # 桌面模式带 SamanthaDoubao/<pc_version>
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    f"Chrome/{CHROME_VERSION} Safari/537.36 "
+                    f"SamanthaDoubao/{PC_VERSION}"
+                ),
+                "Content-Type": "application/json",
+                "Origin": "https://www.doubao.com",
+                "Referer": "https://www.doubao.com/",
+                "Accept-Language": "zh-CN,zh;q=0.9",
+                "sec-ch-ua": _BP_SEC_CH_UA,
+                "sec-ch-ua-mobile": "?0",
+                "sec-ch-ua-platform": '"Windows"',
+                "sec-fetch-site": "cross-site",
+                "sec-fetch-mode": "cors",
+                "sec-fetch-dest": "empty",
+                "priority": "u=1, i",
+            }
         )
+        def _absorb(inc):
+            if isinstance(inc, dict):
+                for k, v in inc.items():
+                    if k and v:
+                        self.cookies[k] = str(v)
+        try:
+            self._session = _CurlAsyncSessionCompat(
+                cookies=self.cookies,
+                headers=hdrs,
+                trust_env=True,
+                on_cookies=_absorb,
+            )
+        except Exception:
+            self._session = aiohttp.ClientSession(
+                cookies=self.cookies,
+                timeout=self.timeout,
+                read_bufsize=2**20,
+                trust_env=True,
+                headers=hdrs,
+            )
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
@@ -1838,8 +1858,8 @@ class DoubaoChatClient:
                 "web_id": self.web_id,
                 "device_platform": "web",
                 "doubao_device_platform": "web",
-                "doubao_pc_version": "3.48.2",
-                "pc_version": "3.48.2",
+                "doubao_pc_version": _BP_PC_VERSION,
+                "pc_version": _BP_PC_VERSION,
                 "os": "windows",
                 "language": "zh", "region": "CN", "sys_region": "CN",
                 "pkg_type": "release_version", "version_code": "20800",
@@ -4194,13 +4214,15 @@ class DoubaoChatClient:
 
         # 独立 session: 避免 self.session 默认 Content-Type: application/json 覆盖 multipart
         upload_headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/135.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": _BP_WEB_UA,
             "Origin": "https://www.doubao.com",
-            "Referer": "https://www.doubao.com/chat",
+            "Referer": "https://www.doubao.com/chat/",
+            "sec-ch-ua": _BP_SEC_CH_UA,
+            "sec-ch-ua-mobile": "?0",
+            "sec-ch-ua-platform": '"Windows"',
+            "sec-fetch-site": "same-origin",
+            "sec-fetch-mode": "cors",
+            "sec-fetch-dest": "empty",
             "x-tt-passport-csrf-token": (
                 self.cookies.get("passport_csrf_token")
                 or self.cookies.get("passport_csrf_token_default")

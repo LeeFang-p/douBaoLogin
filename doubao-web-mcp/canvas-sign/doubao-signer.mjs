@@ -36,12 +36,45 @@ const RAW_BUNDLE = fs.readFileSync(BUNDLE_PATH, 'utf-8');
 export const DEFAULT_UA =
   process.env.DOUBAO_SIGN_UA ||
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
-  '(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36';
+  '(KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36';
 
-const POOL_MAX = Math.max(1, Number(process.env.DOUBAO_SIGN_POOL) || 4);
+const POOL_MAX = Math.max(1, Number(process.env.DOUBAO_SIGN_POOL) || 16);
 
-// ---- jsdom 沙箱（与 sign_xbogus.js 的 buildWindow 逐项一致）----
-function makeSandbox(ua) {
+const DEFAULT_PROFILE = {
+  screenWidth: 1920,
+  screenHeight: 1080,
+  availHeight: 1040,
+  innerWidth: 1920,
+  innerHeight: 950,
+  outerWidth: 1920,
+  outerHeight: 1040,
+  dpr: 1,
+  hw: 8,
+  mem: 8,
+};
+
+function normalizeProfile(raw = {}) {
+  const p = raw && typeof raw === 'object' ? raw : {};
+  const sw = Number(p.screenWidth) || DEFAULT_PROFILE.screenWidth;
+  const sh = Number(p.screenHeight) || DEFAULT_PROFILE.screenHeight;
+  const ah = Number(p.availHeight) || Math.max(600, sh - 40);
+  return {
+    screenWidth: sw,
+    screenHeight: sh,
+    availHeight: ah,
+    innerWidth: Number(p.innerWidth) || sw,
+    innerHeight: Number(p.innerHeight) || Math.max(500, ah - 90),
+    outerWidth: Number(p.outerWidth) || sw,
+    outerHeight: Number(p.outerHeight) || ah,
+    dpr: Number(p.dpr) || 1,
+    hw: Number(p.hw) || 8,
+    mem: Number(p.mem) || 8,
+  };
+}
+
+// ---- jsdom 沙箱（支持按账号 UA + 硬件画像隔离池化，不再全号池共享死板 1920x1080/8核/8G）----
+function makeSandbox(ua, rawProfile = {}) {
+  const prof = normalizeProfile(rawProfile);
   const dom = new JSDOM('<!doctype html><html><head></head><body></body></html>', {
     url: 'https://www.doubao.com/chat/',
     referrer: 'https://www.doubao.com/',
@@ -53,22 +86,26 @@ function makeSandbox(ua) {
   // 注意：sign_xbogus.js（CJS 宽松模式）里直接赋值 getter-only 属性会静默失败，
   // ESM 严格模式会抛错 —— 这里统一用 defineProperty 保证真正生效。
   const def = (obj, key, value) => Object.defineProperty(obj, key, { configurable: true, value });
-  def(w.navigator, 'hardwareConcurrency', 8);
-  def(w.navigator, 'deviceMemory', 8);
+  def(w.navigator, 'hardwareConcurrency', prof.hw);
+  def(w.navigator, 'deviceMemory', prof.mem);
   def(w.navigator, 'languages', ['zh-CN', 'zh', 'en']);
   def(w.navigator, 'platform', 'Win32');
   def(w.navigator, 'vendor', 'Google Inc.');
   def(w.navigator, 'maxTouchPoints', 0);
   def(w.navigator, 'webdriver', false);
   def(w, 'screen', {
-    width: 1920, height: 1080, availWidth: 1920, availHeight: 1040,
-    colorDepth: 24, pixelDepth: 24,
+    width: prof.screenWidth,
+    height: prof.screenHeight,
+    availWidth: prof.screenWidth,
+    availHeight: prof.availHeight,
+    colorDepth: 24,
+    pixelDepth: 24,
   });
-  def(w, 'innerWidth', 1920);
-  def(w, 'innerHeight', 937);
-  def(w, 'devicePixelRatio', 1);
-  def(w, 'outerWidth', 1920);
-  def(w, 'outerHeight', 1040);
+  def(w, 'innerWidth', prof.innerWidth);
+  def(w, 'innerHeight', prof.innerHeight);
+  def(w, 'devicePixelRatio', prof.dpr);
+  def(w, 'outerWidth', prof.outerWidth);
+  def(w, 'outerHeight', prof.outerHeight);
   w.eval(RAW_BUNDLE);
   const ac = w.byted_acrawler;
   if (!ac || typeof ac.frontierSign !== 'function') {
@@ -77,13 +114,15 @@ function makeSandbox(ua) {
   return { window: w, ac, lastUsed: Date.now() };
 }
 
-// ---- 沙箱池（按 UA 键控，LRU 淘汰）----
-const pool = new Map(); // ua -> sandbox
-function getSandbox(ua) {
-  const hit = pool.get(ua);
+// ---- 沙箱池（按 UA + 硬件画像键控，LRU 淘汰）----
+const pool = new Map(); // cacheKey -> sandbox
+function getSandbox(ua, profile) {
+  const p = normalizeProfile(profile);
+  const cacheKey = `${ua}|${p.screenWidth}x${p.screenHeight}|${p.dpr}|${p.hw}|${p.mem}`;
+  const hit = pool.get(cacheKey);
   if (hit) { hit.lastUsed = Date.now(); return hit; }
-  const sb = makeSandbox(ua);
-  pool.set(ua, sb);
+  const sb = makeSandbox(ua, p);
+  pool.set(cacheKey, sb);
   // LRU：超限淘汰最久未用
   if (pool.size > POOL_MAX) {
     const sorted = [...pool.entries()].sort((a, b) => a[1].lastUsed - b[1].lastUsed);
@@ -97,12 +136,12 @@ function getSandbox(ua) {
 
 /**
  * 生成豆包 X-Bogus 签名。
- * @param {{url?: string, ua?: string}} [o] url 参与签名输入（实测服务端不绑定，可不传）
+ * @param {{url?: string, ua?: string, profile?: object}} [o]
  * @returns {string} X-Bogus
  */
 export function sign(o = {}) {
   const ua = o.ua || DEFAULT_UA;
-  const sb = getSandbox(ua);
+  const sb = getSandbox(ua, o.profile);
   let res;
   if (o.url) res = sb.ac.frontierSign({ url: String(o.url) });
   else res = sb.ac.frontierSign({});

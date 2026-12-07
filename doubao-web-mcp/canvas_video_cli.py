@@ -42,7 +42,17 @@ import uuid
 import zlib
 from pathlib import Path
 
+from urllib.parse import urlencode
+
 import httpx
+
+from browser_persona import (
+    WEB_UA,
+    build_web_headers,
+    derive_sign_profile,
+    absorb_cookie_updates,
+    CurlSyncCompatClient,
+)
 
 HERE = Path(__file__).resolve().parent
 SIGN_SCRIPT = HERE / "canvas-sign" / "sign_xbogus.js"
@@ -52,10 +62,7 @@ SIGNER_URL = _SIGNER_URL_ENV if _SIGNER_URL_ENV.lower() != "off" else ""
 _SIGNER_DISABLED = not SIGNER_URL
 
 BASE = "https://www.doubao.com"
-UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
-)
+UA = WEB_UA
 
 CANVAS_TYPE_VIDEO = 50          # 画布类型：视频生成
 ITEM_TYPE_VIDEO = 102           # 节点类型：视频/视频生成器
@@ -144,17 +151,28 @@ def image_size(path):
 
 
 class CanvasClient:
-    def __init__(self, cookies, device_id, web_id, proxy=None):
+    def __init__(self, cookies, device_id, web_id, proxy=None, cookie_file=None):
         self.cookies = cookies
         self.device_id = device_id
         self.web_id = web_id
-        self.http = httpx.Client(
-            timeout=httpx.Timeout(120.0, connect=30.0),
-            follow_redirects=True,
-            proxy=proxy or None,
-            # 直连时不要读系统代理（本机 Clash 设了 HTTPS_PROXY，会劫持请求卡在 submitting）
-            trust_env=bool(proxy),
-        )
+        self.cookie_file = cookie_file
+        self.sign_profile = derive_sign_profile(str(device_id or cookies.get("sessionid") or ""))
+        on_ck = lambda inc: absorb_cookie_updates(inc, self.cookies, cookie_file=self.cookie_file)
+        try:
+            self.http = CurlSyncCompatClient(
+                proxy=proxy or None,
+                # 直连时不要读系统代理（本机 Clash 设了 HTTPS_PROXY，会劫持请求卡在 submitting）
+                trust_env=bool(proxy),
+                on_cookies=on_ck,
+                timeout=120.0,
+            )
+        except Exception:
+            self.http = httpx.Client(
+                timeout=httpx.Timeout(120.0, connect=30.0),
+                follow_redirects=True,
+                proxy=proxy or None,
+                trust_env=bool(proxy),
+            )
         self._sign_cache = None
         self.raw_events = []
 
@@ -183,24 +201,26 @@ class CanvasClient:
         }
 
     def _headers(self, cws=None):
-        return {
-            "User-Agent": UA,
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/plain, */*",
-            "Origin": BASE,
-            "Referer": f"{BASE}/canvas/{cws}" if cws else f"{BASE}/chat/",
-            "Cookie": "; ".join(f"{k}={v}" for k, v in self.cookies.items()),
-            "x-tt-passport-csrf-token": (
-                self.cookies.get("passport_csrf_token")
-                or self.cookies.get("passport_csrf_token_default")
-                or ""
-            ),
-        }
+        return build_web_headers(
+            referer=f"{BASE}/canvas/{cws}" if cws else f"{BASE}/chat/",
+            origin=BASE,
+            sec_fetch_site="same-origin",
+            content_type="application/json",
+            cookie_header="; ".join(f"{k}={v}" for k, v in self.cookies.items() if v is not None and str(v) != ""),
+            extra={
+                "x-tt-passport-csrf-token": (
+                    self.cookies.get("passport_csrf_token")
+                    or self.cookies.get("passport_csrf_token_default")
+                    or ""
+                ),
+            },
+        )
 
     def post(self, path, payload, cws=None, signed=False, timeout=120.0):
         params = self._params()
         if signed:
-            params["X-Bogus"] = self.signature()
+            sign_url = f"{BASE}{path}?{urlencode(params)}"
+            params["X-Bogus"] = self.signature(full_url=sign_url)
         r = self.http.post(
             BASE + path,
             params=params,
@@ -223,18 +243,21 @@ class CanvasClient:
             raise CanvasError("error", f"{path} 返回非 JSON（HTTP {r.status_code}）：{body[:300]}",
                               raw=json.dumps(raw_info, ensure_ascii=False))
 
-    def signature(self):
-        """本地用 webmssdk 算 X-Bogus（服务端与 a_bogus 等价）。
+    def signature(self, full_url: str = ""):
+        """本地用 webmssdk 算 X-Bogus：传入完整请求 URL + 账号独立硬件画像。
 
-        两级策略（2026-12-06 按 website 项目架构升级）：
-          ① 优先调常驻签名服务 sign-server.mjs（http://127.0.0.1:3009/sign，
-             env DOUBAO_SIGNER_URL 可覆盖），毫秒级；
+        两级策略：
+          ① 优先调常驻签名服务 sign-server.mjs（http://127.0.0.1:3009/sign），毫秒级；
           ② 服务未启动/超时则回退一次性子进程 sign_xbogus.js（原路径，1~2s）。
         """
         # ① 常驻服务
         if not _SIGNER_DISABLED:
             try:
-                r = httpx.post(SIGNER_URL, json={}, timeout=3.0)
+                r = httpx.post(
+                    SIGNER_URL,
+                    json={"url": full_url, "ua": UA, "profile": self.sign_profile},
+                    timeout=3.0,
+                )
                 if r.status_code == 200:
                     sig = str(r.json().get("X-Bogus", "")).strip()
                     if sig:
@@ -246,8 +269,11 @@ class CanvasClient:
         if not SIGN_SCRIPT.exists():
             raise CanvasError("risk", f"签名脚本缺失：{SIGN_SCRIPT}")
         try:
+            cmd = ["node", str(SIGN_SCRIPT)]
+            if full_url:
+                cmd.append(full_url)
             p = subprocess.run(
-                ["node", str(SIGN_SCRIPT)],
+                cmd,
                 capture_output=True, text=True, timeout=60,
             )
         except Exception as e:
@@ -694,7 +720,7 @@ def main():
     elif args.proxy:
         proxy_val = args.proxy.strip()
 
-    cli = CanvasClient(ck, device_id, web_id, proxy=proxy_val)
+    cli = CanvasClient(ck, device_id, web_id, proxy=proxy_val, cookie_file=args.cookies)
 
     # 做视频前先发 1 句日常闲聊复检（既养号又测风控，命中 710022004 立刻退出进 30 分钟冷却换号）
     if not args.no_precheck:
