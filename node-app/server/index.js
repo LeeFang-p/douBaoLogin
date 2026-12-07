@@ -1717,7 +1717,9 @@ app.post(
 
 // 参考素材管理（图≤2MB / 音视频≤5MB + 浏览器直传 OSS/COS 预签名 + 兜底服务端压缩落盘）
 const MATERIALS_DIR = path.resolve(__dirname, '..', '..', 'doubao_output', '.materials');
-const MCP_PY = process.env.DOUBAO_PYTHON || path.resolve(__dirname, '..', '..', 'doubao-web-mcp', '.venv', 'Scripts', 'python.exe');
+const MCP_PY = process.env.DOUBAO_PYTHON || (process.platform === 'win32'
+  ? path.resolve(__dirname, '..', '..', 'doubao-web-mcp', '.venv', 'Scripts', 'python.exe')
+  : 'python3');
 const MEDIA_COMPRESS_PY = path.resolve(__dirname, '..', '..', 'doubao-web-mcp', 'media_compress.py');
 const OSS_CONFIG_JSON = path.resolve(__dirname, '..', '..', 'doubao-web-mcp', 'oss-config.json');
 

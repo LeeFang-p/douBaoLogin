@@ -29,7 +29,9 @@ const fsp = require('node:fs/promises');
 const { spawn, execFile } = require('node:child_process');
 
 const MCP_DIR = path.resolve(__dirname, '..', '..', 'doubao-web-mcp');
-const PYTHON = process.env.DOUBAO_PYTHON || path.join(MCP_DIR, '.venv', 'Scripts', 'python.exe');
+const PYTHON = process.env.DOUBAO_PYTHON || (process.platform === 'win32'
+  ? path.join(MCP_DIR, '.venv', 'Scripts', 'python.exe')
+  : 'python3');
 // 🔴 2026-12-06：执行器 spawn 原入口 video_generate_cli.py 会被本机安全软件整树击杀
 // （凌晨任务单风暴触发的行为签名：node→python(该脚本) 即杀；python -c 自检不受影响，
 // 手动直跑也不受影响）。复制一份换名 vgen_worker.py 作为执行器入口绕过签名，
