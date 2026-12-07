@@ -5567,12 +5567,12 @@ body {
 .app-layout .app-sider .ant-layout-sider-children {
   position: relative;
   z-index: 1;
-  gap: 10px;
-  padding: 20px 12px 16px;
+  gap: 8px;
+  padding: 18px 12px 14px;
 }
 
 .app-layout .app-sider .sider-brand {
-  padding: 2px 8px 16px;
+  padding: 2px 8px 14px;
   border-bottom: none;
   position: relative;
 }
@@ -5598,7 +5598,7 @@ body {
 }
 
 .app-layout .app-sider .sider-menu.ant-menu {
-  padding: 10px 4px 12px !important;
+  padding: 8px 4px !important;
   scrollbar-color: rgba(148, 163, 184, 0.18) transparent;
 }
 
@@ -5607,13 +5607,13 @@ body {
 }
 
 .app-sider .sider-menu.ant-menu-dark .ant-menu-submenu {
-  margin-bottom: 10px;
+  margin-bottom: 6px;
 }
 
 .app-sider .sider-menu.ant-menu-dark .ant-menu-submenu-title {
-  height: 42px;
-  line-height: 42px;
-  margin: 3px 6px;
+  height: 38px;
+  line-height: 38px;
+  margin: 2px 6px;
   width: calc(100% - 12px);
   padding-inline: 12px !important;
   border-radius: 11px;
@@ -5634,15 +5634,15 @@ body {
 /* 子菜单左侧精致引导线与舒展行距 */
 .app-sider .sider-menu.ant-menu-dark .ant-menu-sub.ant-menu-inline {
   position: relative;
-  padding: 4px 0 8px !important;
+  padding: 2px 0 6px !important;
 }
 
 .app-sider .sider-menu.ant-menu-dark .ant-menu-sub.ant-menu-inline::before {
   content: '';
   position: absolute;
   left: 24px;
-  top: 8px;
-  bottom: 12px;
+  top: 6px;
+  bottom: 10px;
   width: 1px;
   background: linear-gradient(180deg, rgba(148, 163, 184, 0.24), rgba(148, 163, 184, 0.05));
   pointer-events: none;
@@ -5650,9 +5650,9 @@ body {
 
 .app-sider .sider-menu.ant-menu-dark .ant-menu-sub.ant-menu-inline .ant-menu-item {
   position: relative;
-  height: 36px;
-  line-height: 36px;
-  margin: 4px 6px !important;
+  height: 34px;
+  line-height: 34px;
+  margin: 3px 6px !important;
   width: calc(100% - 12px);
   padding-left: 38px !important;
   border-radius: 10px;
