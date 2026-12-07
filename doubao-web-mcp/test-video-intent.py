@@ -171,5 +171,13 @@ fh2 = feature_hits("方案已就绪，预计消耗 1270 免费额度，回复确
 check("feature-confirm", "confirm_ready" in fh2, True)
 check("feature-not-busy", "server_busy" not in fh2, True)
 
+print("\n== 无执行入口/没办法渲染 拒答识别 ==")
+from video_intent import is_ask_why_not, is_prompt_only_reply, FOLLOWUP_PROMPT_ONLY
+no_entry_reply = "我这边**没有可以直接运行 Seedance 2.0 fast 生成视频的执行入口**，没办法直接帮你渲染出这条15秒视频。 ✅ 保留你原版提示词原样，可直接粘贴使用："
+check("no-entry-ask-why-not", is_ask_why_not(no_entry_reply), True)
+check("no-entry-prompt-only", is_prompt_only_reply(no_entry_reply), True)
+check("no-entry-classify", classify_error(no_entry_reply)[0], "server_busy")
+check("followup-text-nonempty", bool(FOLLOWUP_PROMPT_ONLY), True)
+
 print(f"\n总计: {passed} PASS / {failed} FAIL")
 sys.exit(1 if failed else 0)

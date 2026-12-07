@@ -2436,21 +2436,23 @@ class DoubaoChatClient:
         if is_quota_exhausted(agent_text) and not self._is_video_confirm_card(agent_text):
             return result
 
-        # 第二步：确认卡 → 回复选项原文 → 服务端才真正提交渲染任务。
-        # 🔴 2026-12-04 用户网页实测：确认词不固定（「按照生成」/「确认生成」，
-        #    以卡面选项一或「回复「X」即可」为准），且**有时需要连续确认 2 次**
-        #    （额度卡之后还可能再弹一张卡），这里做成循环，最多推 3 轮。
+        # 第二步：确认卡 / 软拒绝追问（最多各推进 3 轮）。
+        # 2026-12-07：若豆包回「没有可以直接运行…的执行入口，没办法直接帮你渲染出」，
+        # 连续自动确认/追问最多 3 次，要求它直接按原提示词生成视频。
         confirm_rounds = 0
-        while (conv_id and self._is_video_confirm_card(agent_text)
-               and confirm_rounds < 3):
-            confirm_rounds += 1
-            reply_text = self._confirm_card_reply(agent_text, confirm_rounds)
+        followup_rounds = 0
+        while conv_id and (confirm_rounds + followup_rounds) < 6:
+            is_card = self._is_video_confirm_card(agent_text)
+            is_soft_refusal = (not is_card) and (is_prompt_only_reply(agent_text) or is_ask_why_not(agent_text))
+            if is_card and confirm_rounds < 3:
+                confirm_rounds += 1
+                reply_text = self._confirm_card_reply(agent_text, confirm_rounds)
+            elif is_soft_refusal and followup_rounds < 3:
+                followup_rounds += 1
+                reply_text = FOLLOWUP_PROMPT_ONLY
+            else:
+                break
             try:
-                # 🔴 2026-12-04 实锤（抓包 + 对等待中的会话实测）：
-                # 确认回复必须是【普通消息】（chat_ability={} + agent_mode=1），
-                # 用 _send_ability_followup 携带 ability 参数会被服务端当成
-                # 新的生成请求 → agent 重新规划、重新出卡，永远卡在确认。
-                # 普通消息实测秒回「开始按已确认方案制作…视频已开始制作」。
                 raw2 = await self._post_ability(
                     self._build_agent_payload(reply_text, conversation_id=conv_id),
                     timeout,
@@ -2471,14 +2473,12 @@ class DoubaoChatClient:
                     return result
                 if is_quota_exhausted(agent_text2) and not self._is_video_confirm_card(agent_text2):
                     return result
-                agent_text = agent_text2  # 若仍是确认卡则再推一轮
+                if not agent_text2:
+                    continue
+                agent_text = agent_text2  # 若仍是确认卡或软拒绝则再推一轮
             except Exception as e:  # noqa: BLE001
-                # 🔴 2026-12-05 修复：确认请求「客户端超时」时服务端往往已收到确认
-                # 并开始渲染（实证：SocketTimeout 后会话仍出片）。原样 return 会让
-                # CLI 判失败退出、把已出片会话丢在一边，watcher 重启又开新对话。
-                # 改为标记 confirm_timeout 并跳出确认循环，继续走下方 _poll_queue_video
-                # 回查原会话成品；只有确认卡反复超时且轮询也拿不到成品时才是真失败。
                 mark_confirm_timeout(result, e)
+                break
 
         # 🔴 快速失败（语义意图）：agent 在流内完成渲染重试后会把最终结论写进
         # 回复（「服务访问频繁」「服务限流堵塞」「平台侧限流阻塞」「本次视频
@@ -2486,6 +2486,8 @@ class DoubaoChatClient:
         # 任务，轮询 900s 纯属浪费时间，直接返回让 node 换账号重新调度。
         if is_server_busy(result.agent_reply):
             result.agent_reply += "\n[渲染限流] 服务端拒绝渲染，建议换账号重新调度。"
+            return result
+        if is_ask_why_not(result.agent_reply) and "[确认步骤超时]" not in (result.agent_reply or ""):
             return result
 
         if conv_id:
@@ -2608,12 +2610,15 @@ class DoubaoChatClient:
         # ability_type=17 通道。用 _build_agent_payload(conversation_id=..) 追问会
         # SSE 挂起/触发 710022004 语义风控；ability17 通道 4~9s 正常返回并弹卡。
         confirmed = False
+        followup_rounds = 0
+        confirm_rounds = 0
         if conv_id:
-            for _round in range(4):
+            for _round in range(6):
                 cur = agent_text
                 # —— 确认卡：点确认生成 ——
-                if self._is_video_confirm_card(cur):
-                    reply = self._confirm_card_reply(cur)
+                if self._is_video_confirm_card(cur) and confirm_rounds < 3:
+                    confirm_rounds += 1
+                    reply = self._confirm_card_reply(cur, confirm_rounds)
                     try:
                         raw_next = await self._send_ability_followup(
                             conv_id, local_id, reply, {}, timeout)
@@ -2642,8 +2647,9 @@ class DoubaoChatClient:
                     if not self._is_video_confirm_card(agent_text):
                         break
                     continue
-                # —— 软拒绝（只给提示词/去面板）/ 回避话术（不能直接调用）→ 追问 ——
-                if is_prompt_only_reply(cur) or is_ask_why_not(cur):
+                # —— 软拒绝（只给提示词/去面板）/ 回避话术（没有执行入口/不能直接调用）→ 最多确认 3 次 ——
+                if (is_prompt_only_reply(cur) or is_ask_why_not(cur)) and followup_rounds < 3:
+                    followup_rounds += 1
                     try:
                         raw_next = await self._send_ability_followup(
                             conv_id, local_id, FOLLOWUP_PROMPT_ONLY, {}, timeout)
@@ -2673,6 +2679,10 @@ class DoubaoChatClient:
                     return result
                 # 其它文本（已在生成/未知）→ 交给轮询
                 break
+
+        # 追问耗尽后若豆包仍明确文字拒单（无法直接触发生成），立即返回让上层换号，绝不干等 900s 轮询
+        if is_ask_why_not(result.agent_reply) and "[确认步骤超时]" not in (result.agent_reply or ""):
+            return result
 
         if conv_id:
             await self._poll_queue_video(result, poll_timeout)
