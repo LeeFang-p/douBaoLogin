@@ -1761,7 +1761,7 @@ function MainWorkspace({ authUser, onLogout }) {
 
       <Sider
         className="app-sider"
-        width={236}
+        width={244}
         collapsed={collapsed}
         collapsedWidth={76}
         breakpoint="lg"
