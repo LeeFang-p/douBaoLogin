@@ -2661,7 +2661,8 @@ app.get('/api/accounts/list', asyncRoute(async (req, res) => {
   else if (session === 'invalid') items = items.filter((x) => !x.sessionValid);
   else if (session === 'disabled') items = items.filter((x) => x.disabled);
   else if (session === 'enabled') items = items.filter((x) => !x.disabled);
-  if (nodeId) items = items.filter((x) => x.boundNodeId === nodeId);
+  if (nodeId === '__unbound__') items = items.filter((x) => !x.boundNodeId);
+  else if (nodeId) items = items.filter((x) => x.boundNodeId === nodeId);
 
   const total = items.length;
   const start = (page - 1) * pageSize;

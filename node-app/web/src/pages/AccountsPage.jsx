@@ -35,6 +35,7 @@ export default function AccountsPage({ onOpenImport }) {
   const [q, setQ] = useState('');
   const [kind, setKind] = useState('');
   const [session, setSession] = useState('');
+  const [nodeId, setNodeId] = useState('');
   const [busyId, setBusyId] = useState('');
   const [inspectAllBusy, setInspectAllBusy] = useState(false);
   const [nurtureBatchBusy, setNurtureBatchBusy] = useState(false);
@@ -46,9 +47,8 @@ export default function AccountsPage({ onOpenImport }) {
   const [rebindBusy, setRebindBusy] = useState(false);
 
   const nodesQ = useQuery({
-    queryKey: ['cluster-nodes-for-rebind'],
+    queryKey: ['cluster-nodes'],
     queryFn: () => apiGet('/api/cluster/nodes'),
-    enabled: rebindOpen,
   });
 
   const onConfirmBatchRebind = async () => {
@@ -72,12 +72,13 @@ export default function AccountsPage({ onOpenImport }) {
   };
 
   const listQ = useQuery({
-    queryKey: ['accounts-list', page, pageSize, q, kind, session],
+    queryKey: ['accounts-list', page, pageSize, q, kind, session, nodeId],
     queryFn: () => {
       const p = new URLSearchParams({ page: String(page), pageSize: String(pageSize) });
       if (q.trim()) p.set('q', q.trim());
       if (kind) p.set('kind', kind);
       if (session) p.set('session', session);
+      if (nodeId) p.set('nodeId', nodeId);
       return apiGet(`/api/accounts/list?${p.toString()}`);
     },
   });
@@ -477,6 +478,20 @@ export default function AccountsPage({ onOpenImport }) {
               { value: 'disabled', label: '仅已停用' },
               { value: 'valid', label: '仅有效(启用)' },
               { value: 'invalid', label: '仅失效' },
+            ]}
+          />
+          <Select
+            value={nodeId}
+            onChange={(v) => { setNodeId(v); setPage(1); }}
+            style={{ width: 220 }}
+            loading={nodesQ.isLoading}
+            options={[
+              { value: '', label: '全部服务器' },
+              ...(nodesQ.data?.nodes || []).map((n) => ({
+                value: n.nodeId,
+                label: `${n.remark || n.nodeName}${n.hostInfo?.publicIp ? ` (${n.hostInfo.publicIp})` : ''}`,
+              })),
+              { value: '__unbound__', label: '未绑定服务器' },
             ]}
           />
         </Space>
