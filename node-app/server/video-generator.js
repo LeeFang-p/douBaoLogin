@@ -98,6 +98,7 @@ class VideoGenerator {
     healthTracker = null,
     nurtureService = null,
     deviceProfileStore = null,
+    protocolMonitor = null,
     logger = () => {},
   } = {}) {
     this.accounts = accounts; // AccountsStore（用 .accounts 原始数组拿 cookies）
@@ -110,6 +111,7 @@ class VideoGenerator {
     this.healthTracker = healthTracker;
     this.nurture = nurtureService;
     this.deviceProfileStore = deviceProfileStore;
+    this.protocolMonitor = protocolMonitor;
     this.log = logger;
     this.running = new Map(); // taskId → { child, canceled, metaDriving }
     this.waitTimers = new Map(); // taskId → setTimeout（待调度到点自动重试）
@@ -601,6 +603,7 @@ class VideoGenerator {
             : '';
           const fullCanvasMsg = `${String(result.error || '')}${rawSnip}${evSnip}`;
           this.log(`[video-gen] ${task.taskKey} 画布链路失败（${canvasCode}）：${fullCanvasMsg}｜同一账号改用对话链路兜底`);
+          this.protocolMonitor?.recordCanvasAnomaly({ accountId: acc.id, code: canvasCode, detail: fullCanvasMsg });
           if (typeof store.addLog === 'function') {
             await store.addLog(id, {
               level: 'warn', stage: task.stage,
@@ -689,6 +692,7 @@ class VideoGenerator {
           await this.healthTracker.recordOutcome(acc.id, false).catch(() => {});
           if (result.code === 'risk' && !isPromptSuspectedRisk) {
             riskStreak = await this.healthTracker.recordRisk(acc.id).catch(() => 1);
+            this.protocolMonitor?.recordRiskEvent({ accountId: acc.id, code: result.code, detail: result.error || '' });
           }
         }
         // 同一任务已在 >=2 个不同号触发风控 → 高度疑似提示词自身问题，不计入节点 IP 熔断（防误伤正常节点）

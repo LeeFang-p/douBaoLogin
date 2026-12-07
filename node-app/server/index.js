@@ -36,6 +36,7 @@ const { SmsReceiver } = require('./sms-receiver');
 const { Db } = require('./db');
 const { ProxyPool } = require('./proxy-pool');
 const { DeviceProfileStore } = require('./device-profile-store');
+const { ProtocolMonitor } = require('./protocol-monitor');
 const { startLocalProxyRelay } = require('./local-proxy-relay');
 const { AccountInspector } = require('./account-inspector');
 const { AccountNurtureService } = require('./account-nurture');
@@ -197,6 +198,13 @@ const deviceProfileStore = new DeviceProfileStore({
 db.ready
   .then(() => deviceProfileStore.syncAll())
   .catch((err) => console.error('[device-profiles] 启动同步失败：', err.message));
+
+// 豆包协议 / 前端版本 / 风控签名异常监测（零账号风控增量，自动并入健康告警栏）
+const protocolMonitor = new ProtocolMonitor({
+  db,
+  logger: (line) => console.log(line),
+});
+protocolMonitor.start();
 
 // ---------------- 代理池（页面「代理设置」可配置，登录/保活等上游请求共用） ----------------
 
@@ -714,6 +722,7 @@ const videoGenerator = new VideoGenerator({
   healthTracker,
   nurtureService: accountNurture,
   deviceProfileStore,
+  protocolMonitor,
   logger: (line) => console.log(line),
 });
 const autoDrive = (task) => videoGenerator.maybeDrive(videoTasks, task);
@@ -2566,12 +2575,23 @@ app.get('/api/system/alerts', asyncRoute(async (_req, res) => {
       message: `节点 ${clusterManager.nodeName} 出口 IP 发生变化（${clusterManager.ipDriftAlert.oldIp} → ${clusterManager.ipDriftAlert.newIp}），已自动进入新 IP 静默保护`,
     });
   }
+  alerts.push(...protocolMonitor.getAlerts());
   res.json({ ok: true, alerts, deadCount, discountCount: discounts.length, expiringVipCount: expiringVips.length });
 }));
 
 app.post('/api/system/cleanup', asyncRoute(async (_req, res) => {
   const result = await healthTracker.runCleanupOnce();
   res.json(result);
+}));
+
+app.get('/api/system/protocol-check', asyncRoute(async (_req, res) => {
+  res.json(protocolMonitor.getStatus());
+}));
+
+app.post('/api/system/protocol-check', asyncRoute(async (req, res) => {
+  const resetBaseline = Boolean(req.body?.resetBaseline);
+  const probe = await protocolMonitor.probePublicVersion({ resetBaseline });
+  res.json({ ...protocolMonitor.getStatus(), probe });
 }));
 
 let _accountsQuotaCache = { at: 0, quotaById: new Map(), blocks: {} };
@@ -3093,6 +3113,7 @@ app.get('/api/system/health', asyncRoute(async (_req, res) => {
       message: `节点 ${clusterManager.nodeName} 出口 IP 发生变化（${clusterManager.ipDriftAlert.oldIp} → ${clusterManager.ipDriftAlert.newIp}），已自动进入新 IP 静默保护`,
     });
   }
+  alerts.push(...protocolMonitor.getAlerts());
 
   const overallOk = execPool.ok && signServer.ok;
   res.json({
@@ -3108,6 +3129,7 @@ app.get('/api/system/health', asyncRoute(async (_req, res) => {
     expiringVips,
     sweep: accountInspector.getSweepStatus(),
     nurture: nurtureStatus,
+    protocol: protocolMonitor.getStatus(),
     alerts,
   });
 }));
