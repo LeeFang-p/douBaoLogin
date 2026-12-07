@@ -385,6 +385,17 @@ class AccountStore {
     return path.join(this.cookieDir, path.basename(acc.cookieFile || 'doubao_cookies.json'));
   }
 
+  /** 硬拦截：严格绑定模式下，非本机绑定账号绝不允许从本机 IP 发起任何豆包请求。 */
+  #assertOwnedBySelf(acc, actionLabel = '操作') {
+    if (this.clusterManager && acc && !this.clusterManager.isAccountOwnedBySelf(acc)) {
+      const target = acc.boundNodeName || acc.boundNodeId || '其他节点';
+      throw new LoginError(
+        `账号「${acc.name || acc.id}」已绑定至节点「${target}」，禁止本机直连执行${actionLabel}（请由绑定节点发起）`,
+        'WRONG_NODE',
+      );
+    }
+  }
+
   /**
    * 对单个账号应用"源头去水印 + 合规承诺"设置（3 个写接口）。
    * 结果状态：done 成功 | failed 失败 | expired 登录过期；写回内存与 DB。
@@ -392,6 +403,7 @@ class AccountStore {
   async setupWatermark(id, { check = false } = {}) {
     const acc = this.accounts.find((a) => a.id === String(id));
     if (!acc) throw new LoginError('账号不存在', 'NOT_FOUND');
+    this.#assertOwnedBySelf(acc, '去水印设置');
     if (!acc.cookies || !acc.cookies.sessionid) {
       const status = 'failed';
       acc.watermarkStatus = status;
@@ -428,24 +440,41 @@ class AccountStore {
     return { id: acc.id, ...result };
   }
 
-  /** 登录后自动设置（非阻塞、吞异常，避免拖慢登录主流程）。 */
-  autoSetupWatermark(acc) {
-    Promise.resolve()
-      .then(() => this.setupWatermark(acc.id))
-      .catch((err) => this.log(`[去水印] 自动设置异常：${err.message}`));
+  /** 登录后自动设置（非阻塞、仅本机绑定号执行、新号带冷启动错峰延迟防同 IP 并发突发）。 */
+  autoSetupWatermark(acc, { delayMs = 0 } = {}) {
+    if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) {
+      this.log(`[去水印] 账号 ${acc.name || acc.id} 归属远端节点「${acc.boundNodeName || acc.boundNodeId}」，本机跳过直连设置`);
+      return;
+    }
+    const run = () => this.setupWatermark(acc.id).catch((err) => this.log(`[去水印] 自动设置异常：${err.message}`));
+    if (delayMs > 0) {
+      const t = setTimeout(run, delayMs);
+      if (typeof t.unref === 'function') t.unref();
+    } else {
+      Promise.resolve().then(run);
+    }
   }
 
-  /** 登录入池后自动检测号型（原生/飞书）、会员状态与特惠价（非阻塞）。 */
-  autoInspect(acc) {
+  /** 登录入池后自动检测号型（原生/飞书）、会员状态与特惠价（非阻塞、仅本机绑定号执行、新号错峰）。 */
+  autoInspect(acc, { delayMs = 0 } = {}) {
     if (!this.inspector || !acc || !acc.cookies?.sessionid) return;
-    Promise.resolve()
-      .then(() => this.inspector.inspectAccount(acc))
+    if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) {
+      this.log(`[账号画像] 账号 ${acc.name || acc.id} 归属远端节点「${acc.boundNodeName || acc.boundNodeId}」，本机跳过直连检测`);
+      return;
+    }
+    const run = () => this.inspector.inspectAccount(acc)
       .then((p) => {
         if (p) {
           this.log(`[账号画像] 入池自动检测 ${acc.name || acc.id}：${p.accountKind} | ${p.discountLabel}`);
         }
       })
       .catch((err) => this.log(`[账号画像] 入池自动检测异常：${err.message}`));
+    if (delayMs > 0) {
+      const t = setTimeout(run, delayMs);
+      if (typeof t.unref === 'function') t.unref();
+    } else {
+      Promise.resolve().then(run);
+    }
   }
 
   /**
@@ -459,6 +488,7 @@ class AccountStore {
   async preflightVideo(id) {
     const acc = this.accounts.find((a) => a.id === String(id));
     if (!acc) throw new LoginError('账号不存在', 'NOT_FOUND');
+    this.#assertOwnedBySelf(acc, '视频生成前置检查');
     const now = Date.now();
     const persist = async () => {
       if (!this.db) return;
@@ -538,6 +568,7 @@ class AccountStore {
   async harvestDeviceVerify(id) {
     const acc = this.accounts.find((a) => a.id === String(id));
     if (!acc) throw new LoginError('账号不存在', 'NOT_FOUND');
+    this.#assertOwnedBySelf(acc, '设备指纹(s_v_web_id)采集');
     if (acc.cookies && acc.cookies.s_v_web_id) {
       return { ok: true, svid: acc.cookies.s_v_web_id, skipped: true };
     }
@@ -594,10 +625,12 @@ class AccountStore {
     throw lastErr || new Error('s_v_web_id 采集失败');
   }
 
-  /** 批量采集缺失 s_v_web_id 的账号（逐个开浏览器，串行防挤占）。 */
+  /** 批量采集缺失 s_v_web_id 的账号（仅处理本机绑定号，逐个开浏览器串行防挤占）。 */
   async harvestDeviceVerifyAll({ limit = 10 } = {}) {
     const targets = this.accounts
-      .filter((a) => a.cookies && a.cookies.sessionid && !a.cookies.s_v_web_id)
+      .filter((a) => !a.invalid
+        && a.cookies && a.cookies.sessionid && !a.cookies.s_v_web_id
+        && (!this.clusterManager || this.clusterManager.isAccountOwnedBySelf(a)))
       .slice(0, limit);
     const results = [];
     for (const a of targets) {
@@ -614,12 +647,14 @@ class AccountStore {
     };
   }
 
-  /** 批量补设：对所有未完成的账号应用设置，小并发防风控。 */
-  async setupWatermarkAll({ onlyPending = true, concurrency = 3 } = {}) {
+  /** 批量补设：对所有未完成的账号应用设置，小并发防风控（仅处理本机绑定号，且跳过入池不足 30 秒的新号以保持冷启动错峰）。 */
+  async setupWatermarkAll({ onlyPending = true, concurrency = 3, minAgeMs = 0 } = {}) {
+    const now = Date.now();
     // 已失效的号与非本机绑定的号不再本地直接发包（保证单号单 IP）
     const targets = this.accounts.filter(
       (a) => !a.invalid
         && (!onlyPending || a.watermarkStatus !== 'done')
+        && (!minAgeMs || !a.createdAt || (now - Number(a.createdAt)) >= minAgeMs)
         && (!this.clusterManager || this.clusterManager.isAccountOwnedBySelf(a)),
     );
     const results = [];
@@ -706,11 +741,20 @@ class AccountStore {
       await this.db.setDoubaoAccountNode(acc.id, bindInfo.nodeId, bindInfo.nodeName, { isFailover: false }).catch(() => {});
     }
     this.log(`[账号] 已登记账号：${acc.name || acc.id}（${this.accounts.length} 个${bindInfo ? `，绑定节点 ${bindInfo.nodeName}` : ''}）`);
-    // 登录成功后自动设置"源头去水印 + 合规承诺"（非阻塞，避免拖慢登录）
-    if (!meta.skipWatermark) this.autoSetupWatermark(acc);
-    // 登录成功后自动检测号型（豆包原生/飞书）、会员与特惠价（非阻塞）
-    this.autoInspect(acc);
-    // 仅新注册/新入池账号：启动 2 小时冷启动冷却期（随机聊 2~4 次后再开放接单）
+    // 登录成功后自动设置"源头去水印 + 合规承诺"与号型巡检：
+    // 严格遵守“账号绑定到哪台机器，所有请求就由哪台机器发起”：
+    //   - 归属本机：新号加入随机冷启动错峰（去水印 15~60s、画像检测 60~180s），避免批量接码瞬间同 IP 齐射触发风控；
+    //   - 归属远端节点：本机绝不代发，交由目标绑定节点的定时任务/远程指令从目标机 IP 执行。
+    const ownedBySelf = !this.clusterManager || this.clusterManager.isAccountOwnedBySelf(acc);
+    if (ownedBySelf) {
+      const wmDelay = isBrandNew ? (15_000 + Math.floor(Math.random() * 45_000)) : 0;
+      const inspDelay = isBrandNew ? (60_000 + Math.floor(Math.random() * 120_000)) : 0;
+      if (!meta.skipWatermark) this.autoSetupWatermark(acc, { delayMs: wmDelay });
+      this.autoInspect(acc, { delayMs: inspDelay });
+    } else {
+      this.log(`[账号] ${acc.name || acc.id} 已绑定至远端节点「${acc.boundNodeName || acc.boundNodeId}」，本机跳过入池直连去水印/巡检（交由绑定节点 IP 执行）`);
+    }
+    // 仅新注册/新入池账号：启动 2 小时冷启动冷却期（仅写 PG 计划，实际养号对话由绑定节点自行执行）
     if (isBrandNew && this.nurtureService) {
       this.nurtureService.scheduleWarmupForNewAccount(acc).catch(() => {});
     }
@@ -934,6 +978,8 @@ class AccountStore {
   async keepalive(id, opts = {}) {
     const log = typeof opts === 'function' ? opts : opts.log || this.log;
     const key = String(id);
+    const accRef = this.accounts.find((a) => a.id === key);
+    if (accRef) this.#assertOwnedBySelf(accRef, '保活');
     if (this.busy.has(key)) return this.busy.get(key);
     // 单号硬超时：页面加载卡死时不要一直占着 Chrome 名额/进程
     let timer;

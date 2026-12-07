@@ -526,9 +526,14 @@ class VideoGenerator {
           continue;
         }
       }
-      // 🔑 风控前提：cookie 必须带 s_v_web_id（fp 一致性校验）。缺就先开浏览器采集一次。
-      if (!(acc.cookies && acc.cookies.s_v_web_id) && this.accounts && this.accounts.harvestDeviceVerify) {
-        this.log(`[video-gen] 账号 ${acc.name || acc.id} 缺 s_v_web_id，先用浏览器采集…`);
+      // 🔑 风控前提：仅对话链路（/chat/completion）需要 s_v_web_id；画布链路走 X-Bogus + device_id，
+      // 跳过浏览器采集，避免缺 s_v_web_id 的健康号在画布前卡死于 Chrome 启动。
+      const chainModePre = String(cfg.chain || 'canvas-first');
+      const canvasAlreadySpentPre = chainModePre === 'canvas-first'
+        && Boolean(this.healthTracker?.isCanvasQuotaExhausted?.(acc.id));
+      const needsConversationFirst = chainModePre === 'conversation' || canvasAlreadySpentPre;
+      if (needsConversationFirst && !(acc.cookies && acc.cookies.s_v_web_id) && this.accounts && this.accounts.harvestDeviceVerify) {
+        this.log(`[video-gen] 账号 ${acc.name || acc.id} 走对话链路且缺 s_v_web_id，先用浏览器采集…`);
         try {
           const h = await this.accounts.harvestDeviceVerify(acc.id);
           if (!h.ok) {

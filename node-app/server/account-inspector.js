@@ -282,6 +282,10 @@ class AccountInspector {
     return profile;
   }
 
+  setClusterManager(clusterManager) {
+    this.clusterManager = clusterManager || null;
+  }
+
   /**
    * 检测单个账号：
    *   1) /passport/account/info/v2/ → doubaoMobile & accountKind (doubao | lark)
@@ -291,6 +295,9 @@ class AccountInspector {
   async inspectAccount(acc) {
     if (!acc || !acc.cookies || !Object.keys(acc.cookies).length) {
       throw new Error('账号缺少 Cookie，无法检测');
+    }
+    if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) {
+      throw new Error(`账号「${acc.name || acc.id}」已绑定至节点「${acc.boundNodeName || acc.boundNodeId}」，禁止本机直连检测`);
     }
     const ck = cookieHeader(acc.cookies);
     const baseHeaders = {
@@ -426,6 +433,7 @@ class AccountInspector {
    */
   async syncMembershipOne(acc) {
     if (!acc || !acc.cookies || !acc.cookies.sessionid) return null;
+    if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) return null;
     const prev = this.getProfile(acc.id);
     if (!prev) return this.inspectAccount(acc);
     const ck = cookieHeader(acc.cookies);
@@ -484,6 +492,7 @@ class AccountInspector {
   /** 启动 30 分钟周期的会员状态轻量同步（拟人化严格串行 + 随机 2~5s 错峰，仅扫描本机绑定号）。 */
   /** 启动 60 分钟周期的会员状态轻量同步（拟人化严格串行 + TTL 跳扫 + 连续限流熔断）。 */
   startMembershipSync({ accountStore, clusterManager = null, intervalMs = 60 * 60 * 1000 } = {}) {
+    if (clusterManager) this.clusterManager = clusterManager;
     if (this.memberSyncTimer) clearInterval(this.memberSyncTimer);
     const FRESH_TTL_MS = 45 * 60 * 1000; // 45 分钟内刚同步过则跳过，避免高频直连刷接口
     const MAX_CONSECUTIVE_FAILS = 3;
@@ -614,13 +623,16 @@ class AccountInspector {
 
   /** 启动定时特惠巡检（严格串行 + 仅扫描本机绑定号 + 节点未启用时静默）。 */
   startDailySweep({ accountStore, clusterManager = null, intervalMs = 12 * 3600 * 1000 } = {}) {
+    if (clusterManager) this.clusterManager = clusterManager;
     if (this.sweepTimer) clearInterval(this.sweepTimer);
     if (this.initSweepTimer) clearTimeout(this.initSweepTimer);
     const runSweep = async (onlyUnchecked) => {
       if (this.sweeping || !accountStore) return;
       if (clusterManager && !clusterManager.isEnabled()) return;
+      const nowTs = Date.now();
       const list = (accountStore.accounts || []).filter(
-        (a) => !clusterManager || clusterManager.isAccountOwnedBySelf(a),
+        (a) => (!clusterManager || clusterManager.isAccountOwnedBySelf(a))
+          && (!onlyUnchecked || !a.createdAt || (nowTs - Number(a.createdAt)) >= 120_000),
       );
       if (!list.length) return;
       this.sweeping = true;

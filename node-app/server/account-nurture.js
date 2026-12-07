@@ -287,6 +287,16 @@ class AccountNurtureService {
     if (!acc || !acc.cookies || !acc.cookies.sessionid) {
       return { id: acc?.id || '', ok: false, risk: false, error: '账号缺少 sessionid' };
     }
+    if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) {
+      return {
+        id: acc.id,
+        name: acc.name || acc.id,
+        ok: false,
+        risk: false,
+        skipped: true,
+        error: `账号已绑定至节点「${acc.boundNodeName || acc.boundNodeId}」，禁止本机直连养号`,
+      };
+    }
     const aid = String(acc.id);
     if (this.busyAccounts.has(aid)) {
       return { id: acc.id, name: acc.name || acc.id, ok: false, risk: false, skipped: true, error: '该账号正在执行养号/复检' };

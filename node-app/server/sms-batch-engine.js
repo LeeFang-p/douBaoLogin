@@ -334,6 +334,8 @@ class SmsBatchEngine {
         await this.#updateTask(job.id, { proxyUsed: maskedProxy });
       }
       profileDir = path.join(this.projectRoot, 'runtime', 'sms-batch-profiles', `p_${job.id}_${phone}`);
+      // 强制清空同名残留目录，杜绝跨账号 Cookie/SSO（如 bd_sso_hi3jfd）污染
+      await fsp.rm(profileDir, { recursive: true, force: true }).catch(() => {});
       await fsp.mkdir(profileDir, { recursive: true });
 
       client = new PassportClient({
@@ -373,7 +375,12 @@ class SmsBatchEngine {
         const nav = client.browser || client.transport;
         if (nav && typeof nav.navigateAny === 'function') {
           await nav.navigateAny('https://www.doubao.com/chat/', 8000);
-          await sleep(2500);
+          // 轮询等待 sec-sdk 签发 s_v_web_id（最多 5 次 × 1.5s = 7.5s），尽量在注册落库阶段即拿齐人机指纹
+          for (let waitIdx = 0; waitIdx < 5; waitIdx += 1) {
+            await sleep(1500);
+            const curCk = typeof nav.cookies === 'function' ? await nav.cookies().catch(() => ({})) : {};
+            if (curCk && curCk.s_v_web_id) break;
+          }
           const extracted = await nav.evalJs(`(() => {
             const out = {};
             try {

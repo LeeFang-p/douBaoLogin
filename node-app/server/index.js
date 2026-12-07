@@ -734,6 +734,9 @@ clusterManager.setCommandHandler(async (cmd) => {
     const res = await accountStore.keepalive(acc.id, { log: (line) => logs.push(line) });
     return { ...res, logs };
   }
+  if (cmd.action === 'harvest_device') {
+    return accountStore.harvestDeviceVerify(acc.id);
+  }
   throw new Error(`不支持的跨机指令：${cmd.action}`);
 });
 
@@ -759,8 +762,15 @@ clusterManager.init()
       await accountStore.load().catch(() => {});
     }
     await accountInspector.init().catch(() => {});
+    accountInspector.setClusterManager(clusterManager);
     accountInspector.startDailySweep({ accountStore, clusterManager });
     accountInspector.startMembershipSync({ accountStore, clusterManager });
+    // 周期性由“绑定节点自身”认领新分配到本机但尚未去水印的账号（仅处理本机绑定号，且入池满 30 秒后错峰执行）
+    const wmPickupTimer = setInterval(() => {
+      if (!clusterManager.isEnabled()) return;
+      accountStore.setupWatermarkAll({ onlyPending: true, minAgeMs: 30_000 }).catch(() => {});
+    }, 10 * 60 * 1000);
+    if (typeof wmPickupTimer.unref === 'function') wmPickupTimer.unref();
     await accountNurture.init().catch(() => {});
     accountNurture.start();
     clusterScheduler.start();
@@ -941,16 +951,34 @@ app.post(
 );
 
 // 设备验证采集：豆包 /chat/completion 风控要求 cookie 带 s_v_web_id（与 fp 一致）
+// 严格遵守“账号绑定到哪台机器，采集请求就由哪台机器发起”
 app.post(
   '/api/accounts/harvest-device',
   asyncRoute(async (req, res) => {
     const { id, all = false, limit = 10 } = req.body || {};
     if (all) {
-      const result = await accountStore.harvestDeviceVerifyAll({ limit });
-      return res.json({ ok: true, ...result });
+      const targets = (accountStore.accounts || [])
+        .filter((a) => !a.invalid && a.cookies && a.cookies.sessionid && !a.cookies.s_v_web_id)
+        .slice(0, Number(limit) || 10);
+      const results = [];
+      for (const a of targets) {
+        try {
+          const r = await executeOnBoundNode(a, 'harvest_device', {}, () =>
+            accountStore.harvestDeviceVerify(a.id),
+          );
+          results.push({ id: a.id, name: a.name, ...r });
+        } catch (err) {
+          results.push({ id: a.id, name: a.name, ok: false, error: err.message });
+        }
+      }
+      return res.json({ ok: true, total: targets.length, okCount: results.filter((r) => r.ok).length, results });
     }
     if (!id) return res.status(400).json({ ok: false, error: '缺少 id 或 all=true' });
-    const result = await accountStore.harvestDeviceVerify(id);
+    const acc = (accountStore.accounts || []).find((a) => String(a.id) === String(id));
+    if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
+    const result = await executeOnBoundNode(acc, 'harvest_device', {}, () =>
+      accountStore.harvestDeviceVerify(acc.id),
+    );
     return res.json({ ok: Boolean(result.ok), ...result });
   }),
 );
