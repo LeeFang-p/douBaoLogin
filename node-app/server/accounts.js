@@ -650,7 +650,8 @@ class AccountStore {
     // 集群准入与单机账号上限硬拦截：未启用节点或已达上限一律拒绝新增/绑定账号
     let bindInfo = null;
     if (this.clusterManager) {
-      bindInfo = await this.clusterManager.assertCanBindAccount(this.clusterManager.nodeId, {
+      const targetNodeId = String(meta.targetNodeId || '').trim() || this.clusterManager.nodeId;
+      bindInfo = await this.clusterManager.assertCanBindAccount(targetNodeId, {
         existingAccId: acc?.id || '',
       });
     }

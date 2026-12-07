@@ -42,7 +42,8 @@ const { ClusterManager } = require('./cluster-manager');
 const { ClusterScheduler } = require('./cluster-scheduler');
 const { AccountHealthTracker } = require('./account-health');
 const { ReauthJob } = require('./reauth-job');
-const { BatchRunner, parseBatchText } = require('./batch-runner');
+const { SmsChannelRegistry } = require('./sms-channels/registry');
+const { SmsBatchEngine } = require('./sms-batch-engine');
 const { VideoTaskStore } = require('./video-tasks');
 const { VideoGenerator } = require('./video-generator');
 const { VideoQuotaService } = require('./video-quota');
@@ -813,15 +814,20 @@ async function drivePendingVideoTasks() {
   }
 }
 
-// ---------------- 批量接码执行器 ----------------
+// ---------------- 多渠道批量接码执行器 ----------------
 
-const batchRunner = new BatchRunner({
+const smsChannelRegistry = new SmsChannelRegistry({
+  db,
+  projectRoot: PROJECT_ROOT,
+});
+
+const smsBatchEngine = new SmsBatchEngine({
   db,
   projectRoot: PROJECT_ROOT,
   cookieDir: COOKIE_DIR,
-  feishuStore,
-  loginRecords,
+  channelRegistry: smsChannelRegistry,
   accountStore,
+  clusterManager,
   proxyPool,
   logger: (line) => console.log(line),
 });
@@ -1607,97 +1613,75 @@ app.post('/api/feishu-batch/stop', (_req, res) => {
   res.json({ ok: true, ...feishuDoubaoBatch.stop() });
 });
 
-// ---------------- 批量接码（输入解析 / 启动 / 状态 / 停止） ----------------
+// ---------------- 多渠道批量接码（渠道管理 / 节点容量 / 启动 / 状态 / 停止 / 清空） ----------------
+
+app.get(
+  '/api/sms-batch/channels',
+  asyncRoute(async (_req, res) => {
+    const channels = await smsChannelRegistry.listChannels();
+    res.json({ ok: true, channels });
+  }),
+);
+
+app.put(
+  '/api/sms-batch/channels/:id/config',
+  asyncRoute(async (req, res) => {
+    const result = await smsChannelRegistry.saveConfig(req.params.id, req.body || {});
+    res.json({ ok: true, ...result });
+  }),
+);
 
 app.post(
-  '/api/batch/parse',
+  '/api/sms-batch/channels/:id/test',
   asyncRoute(async (req, res) => {
-    const { raw } = req.body || {};
-    const parsed = parseBatchText(raw);
-    if (!parsed.phones.length) {
-      throw new LoginError('没有识别到号码行（支持 COM43,13026360356 或 COM43 13026360356）', 'NO_PHONES');
-    }
-    if (!parsed.links.length) {
-      throw new LoginError('没有识别到接码链接（每行一条 http://.../<token>）', 'NO_LINKS');
-    }
-    res.json({
-      ok: true,
-      phones: parsed.phones,
-      links: parsed.links,
-      pairing: parsed.links.length === 1 ? 'one-for-all' : 'by-index',
+    const result = await smsChannelRegistry.testChannel(req.params.id, req.body || null);
+    res.json({ ok: true, ...result });
+  }),
+);
+
+app.get(
+  '/api/sms-batch/nodes',
+  asyncRoute(async (_req, res) => {
+    const nodes = clusterManager ? await clusterManager.listNodesEnriched() : [];
+    res.json({ ok: true, nodes });
+  }),
+);
+
+app.post(
+  '/api/sms-batch/start',
+  asyncRoute(async (req, res) => {
+    const result = await smsBatchEngine.start(req.body || {});
+    const status = await smsBatchEngine.status();
+    res.json({ ok: true, ...result, ...status });
+  }),
+);
+
+app.post(
+  '/api/sms-batch/stop',
+  asyncRoute(async (_req, res) => {
+    const result = await smsBatchEngine.stop();
+    const status = await smsBatchEngine.status();
+    res.json({ ok: true, ...result, ...status });
+  }),
+);
+
+app.get(
+  '/api/sms-batch/status',
+  asyncRoute(async (req, res) => {
+    const status = await smsBatchEngine.status({
+      channelId: req.query.channelId || '',
+      boundNodeId: req.query.boundNodeId || '',
+      limit: req.query.limit || 100,
     });
+    res.json({ ok: true, ...status });
   }),
 );
 
 app.post(
-  '/api/batch/start',
-  asyncRoute(async (req, res) => {
-    const { raw, phones, links } = req.body || {};
-    let parsed = { phones: phones || [], links: links || [] };
-    if (raw) parsed = parseBatchText(raw);
-    if (!parsed.phones.length) {
-      throw new LoginError('没有识别到号码行（支持 COM43,13026360356 或 COM43 13026360356）', 'NO_PHONES');
-    }
-    if (!parsed.links.length) {
-      throw new LoginError('没有识别到接码链接', 'NO_LINKS');
-    }
-    const flow = await batchRunner.getFlowSettings();
-    if (flow.registerDoubao && clusterManager) {
-      await clusterManager.assertCanBindAccount(clusterManager.nodeId);
-    }
-    const tasks = await batchRunner.addTasks({ phones: parsed.phones, links: parsed.links });
-    batchRunner.start();
-    res.json({ ok: true, started: tasks.length, ...batchRunner.status() });
-  }),
-);
-
-app.get(
-  '/api/batch/status',
+  '/api/sms-batch/clear',
   asyncRoute(async (_req, res) => {
-    res.json({ ok: true, ...batchRunner.status(), db: await db.stats() });
-  }),
-);
-
-app.post('/api/batch/stop', (_req, res) => {
-  res.json({ ok: true, ...batchRunner.stop() });
-});
-
-app.post('/api/batch/concurrency', (req, res) => {
-  res.json({ ok: true, ...batchRunner.setConcurrency((req.body || {}).value) });
-});
-
-// 流程开关：是否注册豆包 / 先豆包后飞书 / 是否注册飞书
-app.get(
-  '/api/batch/flow-settings',
-  asyncRoute(async (_req, res) => {
-    res.json({ ok: true, ...(await batchRunner.getFlowSettings()) });
-  }),
-);
-
-app.post(
-  '/api/batch/flow-settings',
-  asyncRoute(async (req, res) => {
-    const next = await batchRunner.setFlowSettings(req.body || {});
-    res.json({ ok: true, ...next });
-  }),
-);
-
-app.post(
-  '/api/batch/clear',
-  asyncRoute(async (_req, res) => {
-    res.json({ ok: true, ...await batchRunner.clearHistory() });
-  }),
-);
-
-// 删除任务（支持批量）：{ ids: [1, 2, ...] }
-app.post(
-  '/api/batch/delete',
-  asyncRoute(async (req, res) => {
-    const ids = Array.isArray(req.body?.ids) ? req.body.ids : req.body?.id;
-    if (!ids || (Array.isArray(ids) && !ids.length)) {
-      return res.status(400).json({ ok: false, error: '缺少任务 id' });
-    }
-    res.json({ ok: true, ...await batchRunner.deleteTasks(ids) });
+    const result = await smsBatchEngine.clearHistory();
+    res.json({ ok: true, ...result });
   }),
 );
 
