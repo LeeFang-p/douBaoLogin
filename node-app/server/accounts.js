@@ -681,15 +681,17 @@ class AccountStore {
         acc.cookieCount = Object.keys(acc.cookies).length;
         await this.saveOne(acc);
         this.log(`[账号] ${acc.name || acc.id} 已采集设备验证并同步整套 cookie（svid 尾号 ${svid.slice(-8)}，共 ${acc.cookieCount} 项）`);
-        // 采齐 s_v_web_id 后立即释放浏览器并清理临时 Chrome Profile 缓存（防 251 号 17GB C 盘爆盘）
-        await closeSharedTransport(profileDir).catch(() => {});
-        if (profileDir && this.profilesRoot && profileDir.startsWith(this.profilesRoot) && profileDir !== this.defaultProfileDir) {
-          await fsp.rm(profileDir, { recursive: true, force: true }).catch(() => {});
-        }
         return { ok: true, svid, cookieCount: acc.cookieCount };
       } catch (err) {
         lastErr = err;
         this.log(`[账号] ${acc.name || acc.id} 第 ${attempt} 次采集失败：${err.message}`);
+      } finally {
+        // 无论采集成功或失败，均释放浏览器并延时重试清理临时 Chrome Profile，避免 Windows EBUSY 句柄泄漏导致 C 盘爆盘
+        await closeSharedTransport(profileDir).catch(() => {});
+        if (profileDir && this.profilesRoot && profileDir.startsWith(this.profilesRoot) && profileDir !== this.defaultProfileDir) {
+          await new Promise((r) => setTimeout(r, 900));
+          await fsp.rm(profileDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 500 }).catch(() => {});
+        }
       }
     }
     throw lastErr || new Error('s_v_web_id 采集失败');

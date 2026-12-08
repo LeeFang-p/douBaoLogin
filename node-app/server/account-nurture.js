@@ -26,13 +26,15 @@ const DEFAULT_CONFIG = {
   quietStartHour: 0,
   quietEndHour: 7,
   run24h: true, // 默认 24 小时全天均匀铺开，确保本机绑定号一天内都能串行过一遍对话
-  serialGapMinMin: 5, // 单机串行队列：每次对话结束后随机等待 5~10 分钟再执行下一个号
+  serialGapMinMin: 5, // 单机串行队列（日常养号）：每次对话结束后随机等待 5~10 分钟再执行下一个号
   serialGapMaxMin: 10,
+  warmupSerialGapMinMin: 2, // 新号首次冷启动串行间隔（仅针对 0 对话新号，仍严格并发=1，2~4 分钟防连击同时避免 251 号排长队）
+  warmupSerialGapMaxMin: 4,
   maxPerRound: 1,
   cooldownMinutes: 30,
   warmupMinutes: 120, // 刚注册/新入池账号先停 2 小时冷却期才开始接单
-  warmupMinChats: 1, // 2 小时内随机聊 1~2 次（轻载防风控）
-  warmupMaxChats: 2,
+  warmupMinChats: 1, // 2 小时内串行完成 1 次自然闲聊即可解禁接单（轻载防风控）
+  warmupMaxChats: 1,
   nurtureAfterWarmup: true, // 养好后每天仍通过单机 5~10 分钟串行队列过一遍自然对话
 };
 
@@ -217,7 +219,7 @@ class AccountNurtureService {
     if (warmMin === 0) return null;
 
     const minC = Math.max(1, Number(this.config.warmupMinChats) || 1);
-    const maxC = Math.max(minC, Number(this.config.warmupMaxChats) || 2);
+    const maxC = Math.max(minC, Number(this.config.warmupMaxChats) || 1);
     const target = minC + Math.floor(Math.random() * (maxC - minC + 1));
     const until = now + warmMin * 60_000;
 
@@ -668,10 +670,15 @@ class AccountNurtureService {
     });
   }
 
-  /** 随机生成单机串行队列的下一轮等待时长（默认 5~10 分钟，避免固定间隔被识别）。 */
-  #randomSerialGapMs() {
-    const minMin = Math.max(1, Number(this.config.serialGapMinMin) || 5);
-    const maxMin = Math.max(minMin, Number(this.config.serialGapMaxMin) || 10);
+  /** 随机生成单机串行队列的下一轮等待时长（新号冷启动 2~4 分钟，日常养号 5~10 分钟；均严格并发=1）。 */
+  #randomSerialGapMs(reason = 'daily') {
+    const isWarmup = reason === 'warmup';
+    const minMin = isWarmup
+      ? Math.max(1, Number(this.config.warmupSerialGapMinMin) || 2)
+      : Math.max(1, Number(this.config.serialGapMinMin) || 5);
+    const maxMin = isWarmup
+      ? Math.max(minMin, Number(this.config.warmupSerialGapMaxMin) || 4)
+      : Math.max(minMin, Number(this.config.serialGapMaxMin) || 10);
     const minMs = Math.round(minMin * 60_000);
     const maxMs = Math.round(maxMin * 60_000);
     return minMs + Math.floor(Math.random() * (maxMs - minMs + 1));
@@ -806,7 +813,7 @@ class AccountNurtureService {
       }
 
       const res = await this.nurtureAccount(picked.acc, { reason: picked.reason });
-      const gapMs = this.#randomSerialGapMs();
+      const gapMs = this.#randomSerialGapMs(picked.reason);
       this.lastSlotGapMs = gapMs;
       this.nextSlotAt = Date.now() + gapMs;
       this.lastPickedReason = picked.reason;

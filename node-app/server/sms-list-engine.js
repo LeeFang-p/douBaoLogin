@@ -128,8 +128,21 @@ function extractDoubaoCode(content) {
   return m ? m[1] : '';
 }
 
+function isProxyOrNetworkError(msg) {
+  return /代理.*不可用|端口不通|已拒绝启动|timeout|aborted|Failed to fetch|ECONNREFUSED|ECONNRESET|ETIMEDOUT|socket hang up/i.test(String(msg || ''));
+}
+
 function isRiskError(msg) {
-  return /2156|风控|安全验证|滑块|验证码校验失败（error_code=7）|访问太频繁|1206|发送太频繁/i.test(String(msg || ''));
+  const s = String(msg || '');
+  if (isProxyOrNetworkError(s)) return false;
+  return /2156|安全验证|滑块|验证码校验失败（error_code=7）|访问太频繁|1206|发送太频繁|命中风控|触发风控/i.test(s);
+}
+
+async function safeRemoveDir(dir) {
+  if (!dir) return;
+  // Windows 上 Chrome 退出后子进程释放文件句柄需 ~0.6-1s，延迟+重试避免 EBUSY 静默残留
+  await sleep(900);
+  await fsp.rm(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 500 }).catch(() => {});
 }
 
 class SmsListEngine {
@@ -751,8 +764,8 @@ class SmsListEngine {
       return { outcome: isRisk ? 'risk_blocked' : 'proxy_error', reason: msg, preMaxId };
     } finally {
       await client.close().catch(() => {});
-      // 立刻清理临时 Chrome 缓存目录，彻底杜绝 251 号 17GB C 盘爆盘
-      await fsp.rm(tempProfileDir, { recursive: true, force: true }).catch(() => {});
+      // 延迟+重试清理临时 Chrome 缓存目录（避开 Windows EBUSY 文件锁，彻底杜绝 C 盘膨胀）
+      await safeRemoveDir(tempProfileDir);
     }
   }
 }

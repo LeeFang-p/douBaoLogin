@@ -671,6 +671,14 @@ class ProxyPool {
               continue;
             }
           }
+          // 跨机 24h 出口 IP 原子占位（BJ-01 / BJ-02 并行接码 100% 不撞 IP）
+          if (dedupe24h && this.db && typeof this.db.claimProxyExitIp === 'function') {
+            const claimed = await this.db.claimProxyExitIp(c.ip, EXIT_IP_DEDUPE_MS).catch(() => true);
+            if (!claimed) {
+              this.usedExitIps.set(c.ip, Date.now());
+              continue;
+            }
+          }
           this.usedExitIps.set(c.ip, Date.now());
           if (this.db && pool.id !== 'legacy-inline') {
             await this.db.incrementProxyPoolUsed(pool.id, 1).catch(() => {});

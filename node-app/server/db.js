@@ -495,6 +495,12 @@ class Db {
         updated_at        BIGINT NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS idx_dl_sms_list_items_job ON dl_sms_list_items(job_id, status);
+
+      -- 跨机共享 24h 动态代理出口 IP 去重表（BJ-01 / BJ-02 并行接码绝不撞 IP）
+      CREATE TABLE IF NOT EXISTS dl_proxy_used_ips (
+        ip      TEXT PRIMARY KEY,
+        used_at BIGINT NOT NULL DEFAULT 0
+      );
     `);
 
     // 账号-机器强绑定列
@@ -2890,6 +2896,22 @@ class Db {
       await this.#query(`DELETE FROM dl_sms_list_items`);
       await this.#query(`DELETE FROM dl_sms_list_jobs`);
     }
+  }
+
+  /** 跨机 24h 出口 IP 去重：检查是否已用过并原子占位（冲突返回 false） */
+  async claimProxyExitIp(ip, ttlMs = 24 * 60 * 60 * 1000) {
+    await this.ready;
+    const key = String(ip || '').trim();
+    if (!key) return true;
+    const now = Date.now();
+    const cutoff = now - ttlMs;
+    await this.#query(`DELETE FROM dl_proxy_used_ips WHERE used_at < @cutoff`, { cutoff }).catch(() => {});
+    const r = await this.#query(
+      `INSERT INTO dl_proxy_used_ips (ip, used_at) VALUES (@ip, @now)
+       ON CONFLICT (ip) DO NOTHING RETURNING ip`,
+      { ip: key, now },
+    );
+    return (r.rowCount || 0) > 0;
   }
 
   async close() {

@@ -818,6 +818,30 @@ clusterManager.init()
       }
     }, 5 * 60 * 1000);
     if (typeof svidBackfillTimer.unref === 'function') svidBackfillTimer.unref();
+
+    // 每 30 分钟兜底清理超过 15 分钟未改动的孤儿 Chrome Profile 临时目录（防止 Windows EBUSY 残留把 40GB 系统盘撑爆）
+    const reapOrphanProfiles = async () => {
+      try {
+        const root = accountStore.profilesRoot;
+        if (!root) return;
+        const entries = await fs.promises.readdir(root, { withFileTypes: true }).catch(() => []);
+        const cutoff = Date.now() - 15 * 60 * 1000;
+        let removed = 0;
+        for (const ent of entries) {
+          if (!ent.isDirectory()) continue;
+          const full = path.join(root, ent.name);
+          if (full === accountStore.defaultProfileDir) continue;
+          const st = await fs.promises.stat(full).catch(() => null);
+          if (!st || st.mtimeMs > cutoff) continue;
+          await fs.promises.rm(full, { recursive: true, force: true, maxRetries: 3, retryDelay: 400 }).then(() => { removed += 1; }).catch(() => {});
+        }
+        if (removed > 0) console.log(`[磁盘回收] 已清理 ${removed} 个孤儿 Chrome Profile 目录`);
+      } catch { /* ignore */ }
+    };
+    const profileReapInit = setTimeout(reapOrphanProfiles, 60 * 1000);
+    if (typeof profileReapInit.unref === 'function') profileReapInit.unref();
+    const profileReapTimer = setInterval(reapOrphanProfiles, 30 * 60 * 1000);
+    if (typeof profileReapTimer.unref === 'function') profileReapTimer.unref();
     await accountNurture.init().catch(() => {});
     accountNurture.start();
     clusterScheduler.start();

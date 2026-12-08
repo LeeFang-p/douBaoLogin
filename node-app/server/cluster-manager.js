@@ -31,7 +31,7 @@ const DEFAULT_CLUSTER_CONFIG = {
   loadBalanceStrategy: 'least_loaded', // least_loaded | health_first | round_robin
   heartbeatTimeoutSec: 45, // 超过该秒数无心跳判定离线
   leaseTimeoutMin: 20, // 任务租约超时回收（分钟）
-  offlineFailoverHours: 24, // 节点离线超过该小时数，将名下账号随机迁出给其他在线节点（0=关闭）
+  offlineFailoverHours: 0, // 节点离线超过该小时数，将名下账号随机迁出给其他在线节点（0=默认关闭，防重启/断网误跨机迁移）
   autoRestoreHomeNode: true, // 原节点重新上线后，自动把临时托管出去的账号迁回原节点
   strictNodeBinding: true, // 严格账号-机器绑定（不跨机操作）
   autoReassignOnFailure: true, // 风控/额度/过期失败自动秒退回待分配换号
