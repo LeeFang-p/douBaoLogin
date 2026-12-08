@@ -659,10 +659,14 @@ class AccountNurtureService {
     if (this.warmupRunning || !this.accountStore) return;
     if (this.clusterManager && !this.clusterManager.isEnabled()) return;
     const now = Date.now();
+    const blocks = this.videoQuota ? await this.videoQuota.doubaoBlocks(now).catch(() => ({})) : {};
     const candidates = [];
     for (const acc of this.accountStore.accounts || []) {
       if (!acc || acc.invalid || acc.disabled || !acc.cookies?.sessionid || !acc.cookies?.s_v_web_id) continue;
       if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) continue;
+      if (this.isRiskCooldownPending(acc.id, now)) continue;
+      const key = String(acc.accId || acc.id || acc.userId);
+      if (blocks[key] && Number(blocks[key].blockedUntil || 0) > now) continue;
       const info = this.getWarmupInfo(acc, now);
       if (!info.warmingUp) continue;
       const st = this.state[acc.id];
@@ -769,13 +773,19 @@ class AccountNurtureService {
         picked = { acc: dueRisk[0].acc, reason: 'risk-recheck' };
       }
 
-      // ② 优先级 2：处于 2h 冷启动且已到计划时间点的本机新号（最早到点优先）
+      // ② 优先级 2：处于 2h 冷启动且已到计划时间点的本机新号（必须跳过风控冷却中的号，严防单号卡死整个队列！）
       if (!picked) {
         const dueWarmup = [];
         for (const acc of ownAccounts) {
           const info = this.getWarmupInfo(acc, now);
           if (!info.warmingUp) continue;
+          if (this.isRiskCooldownPending(acc.id, now)) continue;
+          const key = String(acc.accId || acc.id || acc.userId);
+          const blk = blocks[key];
+          if (blk && Number(blk.blockedUntil || 0) > now) continue;
           const st = this.state[acc.id];
+          // 若上次刚失败过，至少冷却 30 分钟再试，让排在后面的健康新号先跑
+          if (st && st.lastNurtureOk === false && (now - Number(st.lastNurtureAt || 0)) < 30 * 60_000) continue;
           const schedule = Array.isArray(st?.warmupSchedule) ? st.warmupSchedule : [];
           const done = Number(st?.warmupChatsDone || 0);
           const nextDue = schedule[done] || 0;
