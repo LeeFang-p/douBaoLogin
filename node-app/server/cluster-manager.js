@@ -250,12 +250,82 @@ class ClusterManager {
     return '';
   }
 
+  #sampleCpuPct() {
+    try {
+      const cpus = os.cpus() || [];
+      let idle = 0;
+      let total = 0;
+      for (const c of cpus) {
+        const t = c.times || {};
+        idle += t.idle || 0;
+        total += (t.user || 0) + (t.nice || 0) + (t.sys || 0) + (t.irq || 0) + (t.idle || 0);
+      }
+      const prev = this._prevCpuSample;
+      this._prevCpuSample = { idle, total };
+      if (!prev || total <= prev.total) return null;
+      const dIdle = idle - prev.idle;
+      const dTotal = total - prev.total;
+      return Math.max(0, Math.min(100, Math.round(((dTotal - dIdle) / dTotal) * 100)));
+    } catch {
+      return null;
+    }
+  }
+
+  #sampleDisk() {
+    try {
+      if (typeof fs.statfsSync !== 'function') return null;
+      const target = this.runtimeDir || process.cwd();
+      const st = fs.statfsSync(target);
+      const totalBytes = Number(st.blocks || 0) * Number(st.bsize || 0);
+      const freeBytes = Number(st.bavail || st.bfree || 0) * Number(st.bsize || 0);
+      if (totalBytes <= 0) return null;
+      const totalGb = Math.round((totalBytes / (1024 ** 3)) * 10) / 10;
+      const freeGb = Math.round((freeBytes / (1024 ** 3)) * 10) / 10;
+      const usedPct = Math.max(0, Math.min(100, Math.round(((totalBytes - freeBytes) / totalBytes) * 100)));
+      const mount = process.platform === 'win32' ? (path.parse(path.resolve(target)).root || 'C:\\').replace(/\\$/, '') : '/';
+      return { diskFreeGb: freeGb, diskTotalGb: totalGb, diskUsedPct: usedPct, diskMount: mount };
+    } catch {
+      return null;
+    }
+  }
+
   #buildHostInfo() {
+    const totalMem = os.totalmem();
+    const freeMem = os.freemem();
+    const memGb = Math.round((totalMem / (1024 ** 3)) * 10) / 10;
+    const freeMemGb = Math.round((freeMem / (1024 ** 3)) * 100) / 100;
+    const memUsedPct = totalMem > 0 ? Math.max(0, Math.min(100, Math.round(((totalMem - freeMem) / totalMem) * 100))) : 0;
+    const cpuUsedPct = this.#sampleCpuPct();
+    const disk = this.#sampleDisk();
+
+    const alerts = [];
+    if (disk) {
+      if (disk.diskFreeGb < 5 || disk.diskUsedPct >= 90) {
+        alerts.push({ level: 'error', code: 'disk_critical', text: `磁盘告急(${disk.diskMount} 剩 ${disk.diskFreeGb}G)` });
+      } else if (disk.diskFreeGb < 10 || disk.diskUsedPct >= 80) {
+        alerts.push({ level: 'warning', code: 'disk_low', text: `磁盘偏紧(${disk.diskMount} 剩 ${disk.diskFreeGb}G)` });
+      }
+    }
+    if (freeMemGb < 0.35 || memUsedPct >= 92) {
+      alerts.push({ level: 'error', code: 'mem_critical', text: `内存紧张(剩 ${freeMemGb}G)` });
+    } else if (freeMemGb < 0.55 || memUsedPct >= 85) {
+      alerts.push({ level: 'warning', code: 'mem_high', text: `内存偏高(剩 ${freeMemGb}G)` });
+    }
+    if (cpuUsedPct != null) {
+      if (cpuUsedPct >= 90) alerts.push({ level: 'error', code: 'cpu_critical', text: `CPU 满载(${cpuUsedPct}%)` });
+      else if (cpuUsedPct >= 80) alerts.push({ level: 'warning', code: 'cpu_high', text: `CPU 偏高(${cpuUsedPct}%)` });
+    }
+
     return {
       hostname: os.hostname(),
       platform: `${os.platform()}-${os.arch()}`,
       cpus: os.cpus().length,
-      memGb: Math.round((os.totalmem() / (1024 ** 3)) * 10) / 10,
+      memGb,
+      freeMemGb,
+      memUsedPct,
+      cpuUsedPct,
+      ...(disk || {}),
+      alerts,
       localIp: getLocalIp(),
       publicIp: this.publicIp || '',
       pid: process.pid,

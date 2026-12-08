@@ -166,6 +166,58 @@ export default function ClusterSettings({ mode = 'all' }) {
       ),
     },
     {
+      title: '剩余资源 / 预警',
+      key: 'resources',
+      width: 220,
+      render: (_, n) => {
+        const hi = n.hostInfo || {};
+        const hasRes = hi.freeMemGb != null || hi.diskFreeGb != null;
+        if (!hasRes) return <span style={{ color: '#94a3b8', fontSize: 12 }}>等待上报…</span>;
+        const alerts = Array.isArray(hi.alerts) ? hi.alerts : [];
+        const memColor = (hi.freeMemGb < 0.35 || hi.memUsedPct >= 92) ? '#dc2626'
+          : (hi.freeMemGb < 0.55 || hi.memUsedPct >= 85) ? '#d97706' : '#16a34a';
+        const diskColor = (hi.diskFreeGb != null && (hi.diskFreeGb < 5 || hi.diskUsedPct >= 90)) ? '#dc2626'
+          : (hi.diskFreeGb != null && (hi.diskFreeGb < 10 || hi.diskUsedPct >= 80)) ? '#d97706' : '#16a34a';
+        const cpuColor = (hi.cpuUsedPct != null && hi.cpuUsedPct >= 90) ? '#dc2626'
+          : (hi.cpuUsedPct != null && hi.cpuUsedPct >= 80) ? '#d97706' : '#475569';
+        return (
+          <div style={{ fontSize: 12, lineHeight: 1.55 }}>
+            {hi.freeMemGb != null && (
+              <div className="mono">
+                <span style={{ color: '#64748b' }}>内存：</span>
+                <b style={{ color: memColor }}>剩 {hi.freeMemGb}G</b>
+                <span style={{ color: '#94a3b8' }}> / {hi.memGb}G ({hi.memUsedPct}%)</span>
+              </div>
+            )}
+            {hi.diskFreeGb != null && (
+              <div className="mono">
+                <span style={{ color: '#64748b' }}>磁盘({hi.diskMount || '盘'})：</span>
+                <b style={{ color: diskColor }}>剩 {hi.diskFreeGb}G</b>
+                <span style={{ color: '#94a3b8' }}> / {hi.diskTotalGb}G ({hi.diskUsedPct}%)</span>
+              </div>
+            )}
+            {hi.cpuUsedPct != null && (
+              <div className="mono">
+                <span style={{ color: '#64748b' }}>CPU：</span>
+                <b style={{ color: cpuColor }}>{hi.cpuUsedPct}%</b>
+              </div>
+            )}
+            {alerts.length > 0 && (
+              <div style={{ marginTop: 3 }}>
+                <Space size={4} wrap>
+                  {alerts.map((a) => (
+                    <Tag key={a.code} color={a.level === 'error' ? 'error' : 'warning'} style={{ margin: 0, fontSize: 11 }}>
+                      {a.text}
+                    </Tag>
+                  ))}
+                </Space>
+              </div>
+            )}
+          </div>
+        );
+      },
+    },
+    {
       title: '状态',
       key: 'status',
       width: 145,
@@ -310,8 +362,24 @@ export default function ClusterSettings({ mode = 'all' }) {
     },
   ];
 
+  const resourceAlerts = (data?.nodes || []).flatMap((n) => {
+    if (n.displayStatus === 'offline') return [];
+    const list = Array.isArray(n.hostInfo?.alerts) ? n.hostInfo.alerts : [];
+    return list.map((a) => ({ ...a, nodeName: n.nodeName || n.nodeId }));
+  });
+  const hasCriticalAlert = resourceAlerts.some((a) => a.level === 'error');
+
   return (
     <div className="view-enter" key={`view-settings-cluster-${mode}`}>
+      {mode !== 'config' && resourceAlerts.length > 0 && (
+        <Alert
+          showIcon
+          type={hasCriticalAlert ? 'error' : 'warning'}
+          style={{ marginBottom: 14 }}
+          message={`节点资源预警（${resourceAlerts.length} 项）`}
+          description={resourceAlerts.map((a) => `【${a.nodeName}】${a.text}`).join(' ； ')}
+        />
+      )}
       {mode !== 'config' && pendingCount > 0 && (
         <Alert
           showIcon
