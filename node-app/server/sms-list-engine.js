@@ -29,7 +29,7 @@ const { deviceFileForPhone } = require('./device');
 const TEMPLATES_KEY = 'sms_list_templates';
 const PASS1_POLL_MS = 45_000;
 const PASS2_POLL_MS = 90_000;
-const PASS2_DELAYED_POLL_MS = 270_000; // 已证实有延迟短信的超慢猫池（实测最高 238s），二轮先直接复用首轮未过期的码，若失效再给足 270s 等码
+const PASS2_DELAYED_POLL_MS = 160_000; // 短效动态代理生命周期约 180s，二轮慢卡最长等 160s，避免收码后代理过期报 Failed to fetch
 const SEND_CODE_TIMEOUT_SEC = 35;
 const RISK_STREAK_LIMIT = 3;
 
@@ -447,12 +447,13 @@ class SmsListEngine {
     const allItems = await this.db.listSmsListItems({ jobId, limit: 2000 });
     const pass1Items = allItems.filter((it) => it.status === 'queued' || it.status === 'running');
 
-    // ── 第一轮：40s 快速扫全盘 ──
+    // ── 第一轮：小批量(<=15张)直接给 155s 等码（适配 100~150s 慢猫池且不超短效代理 180s 寿命），大批量保持 45s 快扫 ──
+    const pass1PollMs = Number(job.totalCount || pass1Items.length || 0) <= 15 ? 155_000 : PASS1_POLL_MS;
     for (let i = 0; i < pass1Items.length; i++) {
       if (await this.#isStopped(jobId)) return;
       const item = pass1Items[i];
       const res = await this.#processOneItem({
-        job, gw, item, passNum: 1, pollMs: PASS1_POLL_MS,
+        job, gw, item, passNum: 1, pollMs: pass1PollMs,
       });
 
       if (res.preMaxId != null) pass1MaxIds.set(item.id, res.preMaxId);
