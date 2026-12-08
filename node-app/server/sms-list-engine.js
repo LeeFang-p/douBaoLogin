@@ -629,8 +629,8 @@ class SmsListEngine {
       proxy: pRes.proxy,
       timeout: SEND_CODE_TIMEOUT_SEC,
       deviceFile,
-      userDataDir: tempProfileDir,
-      useBrowser: true,
+      profileDir: tempProfileDir,
+      transport: 'browser',
     });
 
     try {
@@ -686,9 +686,9 @@ class SmsListEngine {
         return { outcome: 'sms_failed', preMaxId };
       }
 
-      // 5. 拟人延迟 1.5~3.5s 后提交登录
+      // 5. 拟人延迟 1.5~3.5s 后提交登录（复用已建立的浏览器会话，避免重复 initSession）
       await sleep(randInt(1500, 3500));
-      let outcome = await client.login(item.phone, code);
+      let outcome = await client.login(item.phone, code, { sessionReady: true });
       let user = outcome.user;
       if (outcome.status === 'need_account' && outcome.accounts?.length) {
         const chosen = await client.selectAccount(item.phone, outcome.checkResult, outcome.accounts[0]);
