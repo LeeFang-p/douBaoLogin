@@ -704,6 +704,12 @@ class BrowserTransport {
     return hit ? hit.value : '';
   }
 
+  /** 清空浏览器内全部现有 Cookie（用于强制复签 s_v_web_id 前彻底清掉旧凭证）。 */
+  async clearCookies() {
+    await this.ensure();
+    await this.#send('Network.clearBrowserCookies');
+  }
+
   /** 给任意域注入 Cookie（飞书授权需要把 session 注入 feishu.cn 域）；过滤本地元数据键防伪 Cookie 泄露。 */
   async setCookiesForDomain(map, domain) {
     await this.ensure();

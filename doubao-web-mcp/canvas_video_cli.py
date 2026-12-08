@@ -603,6 +603,8 @@ class CanvasClient:
                                        "item_ids": [item_id], "need_idgen_session": False}},
                               cws=cws, timeout=60.0)
             except CanvasError as e:
+                if e.code in ("risk", "auth"):
+                    raise
                 log(f"轮询异常（继续）：{e}")
                 time.sleep(max(3.0, interval_s * random.uniform(0.8, 1.4)))
                 continue

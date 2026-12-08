@@ -1822,7 +1822,7 @@ class Db {
       total: totalCount,
       today: todayCount,
       byViewStatus,
-      inProgress: totalCount - (byViewStatus.success || 0) - (byViewStatus.failed || 0) - (byViewStatus.unassigned || 0),
+      inProgress: Math.max(0, totalCount - (byViewStatus.success || 0) - (byViewStatus.failed || 0) - (byViewStatus.unassigned || 0) - (byStatus.canceled || 0)),
       byStatus,
       byStage,
     };

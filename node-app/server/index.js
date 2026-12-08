@@ -860,8 +860,8 @@ clusterManager.init()
           const prevSt = accountNurture.state?.[target.id] || {};
           const nextSt = { ...prevSt, svidResignNeeded: false, svidResignReason: '', lastSvidRefreshAt: Date.now() };
           accountNurture.state[target.id] = nextSt;
-          if (db && typeof db.upsertAccountRuntime === 'function') {
-            await db.upsertAccountRuntime(target.id, { nurture: nextSt }).catch(() => {});
+          if (db && typeof db.upsertAccountRuntimeField === 'function') {
+            await db.upsertAccountRuntimeField(target.id, 'nurture', nextSt).catch(() => {});
           }
           if (reason.startsWith('预防性')) lastPreventiveResignAt = Date.now();
         }

@@ -98,7 +98,7 @@ export default function SmsListSlotsPanel({ nodes = [] }) {
         const cap = Number(n.maxAccounts || 0);
         const used = Number(n.boundAccountCount || 0);
         const full = cap > 0 && used >= cap;
-        const offline = n.status !== 'online';
+        const offline = !n.online;
         const disabled = offline || !n.enabled || full;
         const tag = offline ? '离线' : !n.enabled ? '已停用' : full ? '已满' : '在线';
         return {

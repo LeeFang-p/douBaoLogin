@@ -665,6 +665,9 @@ class AccountStore {
         logger: (l) => this.log(l),
       });
       try {
+        if (force && typeof t.clearCookies === 'function') {
+          await t.clearCookies();
+        }
         await t.setCookiesForDomain(seedCookies, '.doubao.com');
         await t.navigateAny('https://www.doubao.com/', 20000);
         let svid = '';
@@ -673,7 +676,10 @@ class AccountStore {
           await new Promise((r) => setTimeout(r, 2000));
           const ck = await t.cookies();
           freshCookies = ck || {};
-          svid = freshCookies.s_v_web_id || '';
+          const cand = freshCookies.s_v_web_id || '';
+          if (cand && (!force || !oldSvid || cand !== oldSvid)) {
+            svid = cand;
+          }
         }
         if (!svid) {
           lastErr = new Error('未能采集到 s_v_web_id（sec-sdk 未签发）');
