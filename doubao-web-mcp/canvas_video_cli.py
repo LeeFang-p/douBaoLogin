@@ -271,9 +271,9 @@ class CanvasClient:
                         return sig
             except Exception:
                 pass  # 服务不在：静默回退子进程
-        # ② 一次性子进程（兜底）
+        # ② 一次性子进程（兜底）：签名本地故障绝不能伪报成 "risk"，否则会误伤健康号并触发整机 IP 熔断雪崩
         if not SIGN_SCRIPT.exists():
-            raise CanvasError("risk", f"签名脚本缺失：{SIGN_SCRIPT}")
+            raise CanvasError("sign_error", f"签名脚本缺失：{SIGN_SCRIPT}")
         try:
             cmd = ["node", str(SIGN_SCRIPT)]
             if full_url:
@@ -283,10 +283,10 @@ class CanvasClient:
                 capture_output=True, text=True, timeout=60,
             )
         except Exception as e:
-            raise CanvasError("risk", f"签名进程启动失败：{e}")
+            raise CanvasError("sign_error", f"签名进程启动失败：{e}")
         sig = (p.stdout or "").strip()
         if p.returncode != 0 or not sig:
-            raise CanvasError("risk", f"签名生成失败：{(p.stderr or '')[:300]}")
+            raise CanvasError("sign_error", f"签名生成失败：{(p.stderr or '')[:300]}")
         self._sign_cache = sig
         return sig
 
@@ -630,6 +630,9 @@ class CanvasClient:
                     )
                 key = asset.get("asset_key") or ""
                 progress.write(phase="rendering", vid="", note=("排队中" if not key else "渲染中"))
+            else:
+                # 轮询遇到非 0 错误码（如中途登录过期/风控）立即按错误码中止，绝不空转刷 90 次接口
+                self._check(j, "轮询画布任务")
             time.sleep(max(3.0, interval_s * random.uniform(0.8, 1.4)))
         raise CanvasError("server_busy", f"轮询 {wait_s}s 未出片")
 
@@ -650,10 +653,10 @@ class CanvasClient:
             return "daily_quota"
         if any(k in text for k in ("付费", "会员", "订阅", "paid")):
             return "paid_wall"
-        if any(k in text for k in ("繁忙", "busy", "限流", "rate limit", "710022004", "710022002")):
-            return "server_busy"
-        if any(k in text for k in ("风控", "risk", "验证", "2156", "shark")):
+        if any(k in text for k in ("710022004", "710022002", "风控", "risk", "验证", "2156", "shark")):
             return "risk"
+        if any(k in text for k in ("繁忙", "busy", "限流", "rate limit")):
+            return "server_busy"
         if any(k in text for k in ("审核", "违规", "敏感", "内容不合规")):
             return "content_rejected"
         return "error"

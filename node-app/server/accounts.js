@@ -853,7 +853,8 @@ class AccountStore {
     this.accounts = this.accounts.filter((a) => a.id !== String(id));
     const removed = this.accounts.length < before;
     if (removed && this.db) await this.db.deleteDoubaoAccount(String(id));
-    await this.save();
+    // 仅无 PG 时回写本地文件；有 PG 时绝不调用全量 save() 覆盖他机数据
+    if (!this.db) await this.save();
     return removed;
   }
 

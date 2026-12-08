@@ -12,6 +12,7 @@ import {
   Input,
   InputNumber,
   Modal,
+  Popconfirm,
   Progress,
   Segmented,
   Select,
@@ -1233,14 +1234,20 @@ export default function VideoTasksView() {
               }}
             />
             {!finished ? (
-              <Button
-                size="small"
-                type="text"
-                icon={<StopOutlined />}
-                title="取消任务"
-                loading={busy === `cancel-${task.id}`}
-                onClick={() => act.cancel(task)}
-              />
+              <Popconfirm
+                title={`确认取消任务 #${task.id}？`}
+                okText="确认取消"
+                cancelText="保留"
+                onConfirm={() => act.cancel(task)}
+              >
+                <Button
+                  size="small"
+                  type="text"
+                  icon={<StopOutlined />}
+                  title="取消任务"
+                  loading={busy === `cancel-${task.id}`}
+                />
+              </Popconfirm>
             ) : null}
             <Dropdown menu={rowMenu(task)} trigger={['click']}>
               <Button size="small" type="text" icon={<DownOutlined />} aria-label="更多操作" />

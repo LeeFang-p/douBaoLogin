@@ -62,7 +62,17 @@ function runPythonNurture({ pythonBin, cliPath, cookiesPath, prompt = '', exclud
         timeout: timeoutMs,
         maxBuffer: 1024 * 1024,
         windowsHide: true,
-        env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
+        env: {
+          ...process.env,
+          HTTP_PROXY: '',
+          HTTPS_PROXY: '',
+          ALL_PROXY: '',
+          http_proxy: '',
+          https_proxy: '',
+          all_proxy: '',
+          PYTHONIOENCODING: 'utf-8',
+          PYTHONUTF8: '1',
+        },
       },
       (err, stdout, stderr) => {
         const text = String(stdout || '').trim();

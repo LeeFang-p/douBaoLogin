@@ -390,12 +390,26 @@ export default function AccountsPage({ onOpenImport }) {
                   <Button type="primary" icon={<ClusterOutlined />} onClick={() => setRebindOpen(true)}>
                     批量换绑服务器 ({selectedRowKeys.length})
                   </Button>
-                  <Button danger icon={<PauseCircleOutlined />} loading={disableBatchBusy} onClick={() => onSetDisabledBatch({ disabled: true })}>
-                    停用选中 ({selectedRowKeys.length})
-                  </Button>
-                  <Button icon={<CheckCircleOutlined />} loading={disableBatchBusy} onClick={() => onSetDisabledBatch({ disabled: false })}>
-                    启用选中 ({selectedRowKeys.length})
-                  </Button>
+                  <Popconfirm
+                    title={`确认停用已勾选的 ${selectedRowKeys.length} 个账号？`}
+                    okText="确认停用"
+                    cancelText="取消"
+                    onConfirm={() => onSetDisabledBatch({ disabled: true })}
+                  >
+                    <Button danger icon={<PauseCircleOutlined />} loading={disableBatchBusy}>
+                      停用选中 ({selectedRowKeys.length})
+                    </Button>
+                  </Popconfirm>
+                  <Popconfirm
+                    title={`确认启用已勾选的 ${selectedRowKeys.length} 个账号？`}
+                    okText="确认启用"
+                    cancelText="取消"
+                    onConfirm={() => onSetDisabledBatch({ disabled: false })}
+                  >
+                    <Button icon={<CheckCircleOutlined />} loading={disableBatchBusy}>
+                      启用选中 ({selectedRowKeys.length})
+                    </Button>
+                  </Popconfirm>
                 </>
               )}
               <Popconfirm

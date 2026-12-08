@@ -245,16 +245,21 @@ export default function ClusterSettings({ mode = 'all' }) {
       key: 'enabled',
       width: 100,
       render: (_, n) => (
-        <Tooltip title={n.enabled ? '关闭后立即静默：不再派单、不养号、禁止添加账号' : '开启后允许绑定账号、接视频单并运行本机后台巡检'}>
+        <Popconfirm
+          title={n.enabled ? `确认停用节点「${n.nodeName}」？` : `确认启用节点「${n.nodeName}」？`}
+          description={n.enabled ? '停用后立即静默：不再派单、不养号、禁止添加账号' : '开启后允许绑定账号、接视频单并运行本机后台巡检'}
+          okText={n.enabled ? '确认停用' : '确认启用'}
+          cancelText="取消"
+          onConfirm={() =>
+            patchNode(n.nodeId, { enabled: !n.enabled }, !n.enabled ? `已启用节点「${n.nodeName}」` : `已停用节点「${n.nodeName}」`)
+          }
+        >
           <Switch
             checked={Boolean(n.enabled)}
             checkedChildren="启用"
             unCheckedChildren="停用"
-            onChange={(checked) =>
-              patchNode(n.nodeId, { enabled: checked }, checked ? `已启用节点「${n.nodeName}」` : `已停用节点「${n.nodeName}」`)
-            }
           />
-        </Tooltip>
+        </Popconfirm>
       ),
     },
     {
@@ -339,9 +344,11 @@ export default function ClusterSettings({ mode = 'all' }) {
             </Popconfirm>
           )}
           {n.online && n.enabled && (
-            <Button
-              size="small"
-              onClick={() =>
+            <Popconfirm
+              title={n.status === 'draining' ? `确认恢复节点「${n.nodeName}」接单？` : `确认将节点「${n.nodeName}」设为排空维护？`}
+              okText="确认"
+              cancelText="取消"
+              onConfirm={() =>
                 patchNode(
                   n.nodeId,
                   { status: n.status === 'draining' ? 'online' : 'draining' },
@@ -349,8 +356,10 @@ export default function ClusterSettings({ mode = 'all' }) {
                 )
               }
             >
-              {n.status === 'draining' ? '恢复' : '排空'}
-            </Button>
+              <Button size="small">
+                {n.status === 'draining' ? '恢复' : '排空'}
+              </Button>
+            </Popconfirm>
           )}
           {!n.isSelf && (
             <Popconfirm
@@ -578,8 +587,12 @@ export default function ClusterSettings({ mode = 'all' }) {
             <Button type="primary" htmlType="submit" icon={<SaveOutlined />} loading={saving}>
               保存并热生效
             </Button>
-            <Button
-              onClick={async () => {
+            <Popconfirm
+              title="确认立即执行全量资源回收？"
+              description="将按保留天数清理过期本地产物、临时文件及数据库历史记录"
+              okText="确认回收"
+              cancelText="取消"
+              onConfirm={async () => {
                 try {
                   const res = await fetch('/api/system/cleanup', { method: 'POST' });
                   const r = await res.json();
@@ -592,8 +605,10 @@ export default function ClusterSettings({ mode = 'all' }) {
                 }
               }}
             >
-              立即回收资源
-            </Button>
+              <Button>
+                立即回收资源
+              </Button>
+            </Popconfirm>
           </Space>
         </Form>
       </section>

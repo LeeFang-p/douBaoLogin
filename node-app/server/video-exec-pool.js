@@ -208,7 +208,14 @@ const tick = () => {
     const base = f.slice(0, -'_cancel.flag'.length);
     const entry = running.get(base);
     if (entry?.child) {
-      try { entry.child.kill(); log('取消标记 → 已终止', base, 'pid=' + entry.child.pid); } catch { /* ignore */ }
+      try {
+        if (process.platform === 'win32' && entry.child.pid) {
+          require('node:child_process').spawn('taskkill', ['/PID', String(entry.child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+        } else {
+          entry.child.kill();
+        }
+        log('取消标记 → 已终止进程树', base, 'pid=' + entry.child.pid);
+      } catch { /* ignore */ }
     }
     // 若尚未被领取，也直接移入 _dead/
     const pendingFile = path.join(QUEUE, `${base}_job.json`);
@@ -218,7 +225,15 @@ const tick = () => {
     try { fs.rmSync(path.join(GEN_TMP, f), { force: true }); } catch { /* ignore */ }
   }
 
-  // 2) 扫描并原子认领新任务单
+  // 2) 扫描并原子认领新任务单（若已进入排空重启模式则不再领新单，等在途任务全部结束后退出）
+  if (global.__drainingForRestart) {
+    if (running.size === 0) {
+      log('排空完成（0 在途任务），守护退出等待重启');
+      writeHeartbeat();
+      process.exit(0);
+    }
+    return;
+  }
   const maxConc = getMaxConcurrent();
   let files = [];
   try { files = fs.readdirSync(QUEUE).filter((f) => f.endsWith('_job.json')).sort(); } catch { /* ignore */ }
@@ -365,9 +380,15 @@ const tick = () => {
         try {
           fs.writeFileSync(path.join(GEN_TMP, 'pool_stale.flag'), JSON.stringify({ at: Date.now(), tag, pid: process.pid }));
         } catch { /* ignore */ }
-        log('⛔ 创建子进程被拒（exit=5），任务单已移入 _stale，守护退出等待重启', tag);
+        global.__drainingForRestart = true;
+        if (running.size === 0) {
+          log('⛔ 创建子进程被拒（exit=5），当前无其他在途任务，守护立即退出等待重启', tag);
+          writeHeartbeat();
+          process.exit(0);
+        }
+        log(`⛔ 创建子进程被拒（exit=5），已进入排空重启模式，等待其余 ${running.size} 个在途任务自然结束`, tag);
         writeHeartbeat();
-        process.exit(0);
+        return;
       }
 
       if (code === 0 && resultExists) {

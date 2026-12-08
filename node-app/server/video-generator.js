@@ -759,9 +759,21 @@ class VideoGenerator {
           // 风控规则：静默冷却随机 28~35 分钟不接单，期满后自动随机对话养号 1 次，无风控即恢复接单
           let actualCoolMs = cooldownMs;
           if (result.code === 'risk') {
-            actualCoolMs = (this.nurture && typeof this.nurture.randomRiskCooldownMs === 'function')
-              ? this.nurture.randomRiskCooldownMs()
-              : (28 * 60 + Math.floor(Math.random() * (7 * 60 + 1))) * 1000;
+            const escalate = this.clusterManager?.config?.riskEscalationEnabled !== false;
+            if (escalate && riskStreak >= 4) {
+              // 连续 4 次及以上风控：拟人化长休 3.7~4.4 小时
+              actualCoolMs = (220 * 60 + Math.floor(Math.random() * (45 * 60 + 1))) * 1000;
+            } else if (escalate && riskStreak === 3) {
+              // 连续 3 次风控：拟人化休息 1.8~2.25 小时
+              actualCoolMs = (110 * 60 + Math.floor(Math.random() * (25 * 60 + 1))) * 1000;
+            } else if (escalate && riskStreak === 2) {
+              // 连续 2 次风控：稍微拉长至 35~48 分钟
+              actualCoolMs = (35 * 60 + Math.floor(Math.random() * (13 * 60 + 1))) * 1000;
+            } else {
+              actualCoolMs = (this.nurture && typeof this.nurture.randomRiskCooldownMs === 'function')
+                ? this.nurture.randomRiskCooldownMs()
+                : (28 * 60 + Math.floor(Math.random() * (7 * 60 + 1))) * 1000;
+            }
           }
           const actualLabel = actualCoolMs >= 60 * 60_000
             ? `${Math.round(actualCoolMs / (60 * 60_000))} 小时`

@@ -43,11 +43,12 @@ function hashSessionToken(token) {
  */
 const VIEW_STATUS_KEYS = ['unassigned', 'queued', 'pending', 'material', 'generating', 'archived', 'success', 'failed'];
 const VIEW_STATUS_CASE = `CASE
+  WHEN status = 'canceled' THEN 'canceled'
   WHEN status = 'failed' THEN 'failed'
   WHEN status = 'success' THEN 'success'
   WHEN status = 'unassigned' OR stage = 'unassigned' THEN 'unassigned'
   WHEN status = 'waiting' OR stage = 'waiting' THEN 'pending'
-  WHEN status IN ('canceled','paused') THEN 'queued'
+  WHEN status = 'paused' THEN 'queued'
   WHEN stage IN ('script','prepare') THEN 'material'
   WHEN stage = 'generating' THEN 'generating'
   WHEN stage IN ('post','review') THEN 'archived'

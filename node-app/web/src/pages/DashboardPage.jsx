@@ -1,6 +1,6 @@
 import React from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Alert, App as AntApp, Button, Space, Table, Tag } from 'antd';
+import { Alert, App as AntApp, Button, Popconfirm, Space, Table, Tag } from 'antd';
 import {
   ClusterOutlined,
   DashboardOutlined,
@@ -108,9 +108,17 @@ export default function DashboardPage({ onNavigate }) {
               type="warning"
               message={`执行池存在 ${al.deadCount} 条死信记录`}
               action={
-                <Button size="small" icon={<DeleteOutlined />} onClick={clearDead}>
-                  一键清理
-                </Button>
+                <Popconfirm
+                  title="确认清空所有死信记录？"
+                  description="清空后将无法查看这些失败任务单的原始现场"
+                  okText="确认清空"
+                  cancelText="取消"
+                  onConfirm={clearDead}
+                >
+                  <Button size="small" icon={<DeleteOutlined />}>
+                    一键清理
+                  </Button>
+                </Popconfirm>
               }
             />
           )}

@@ -64,8 +64,10 @@ def _extract_reply_preview(raw: str) -> str:
 
 
 async def run(cookies_path: str, prompt: str, timeout: int) -> dict:
-    # 养号与网页端/视频生成对齐同一种 Chrome Web 人格，避免账号切回 PC 客户端旧版本号
+    # 养号与网页端/视频生成对齐同一种 Chrome Web 人格，并清理宿主机代理环境变量，严防 Clash 导致出口 IP 漂移
     os.environ.setdefault("DOUBAO_FP_MODE", "web")
+    for _pk in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        os.environ.pop(_pk, None)
     with open(cookies_path, "r", encoding="utf-8") as f:
         raw_obj = json.load(f)
     cookies = raw_obj.get("cookies") if isinstance(raw_obj, dict) and isinstance(raw_obj.get("cookies"), dict) else raw_obj

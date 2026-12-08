@@ -494,15 +494,21 @@ class ClusterManager {
   async heartbeat() {
     try {
       await this.loadConfig();
-      if (!this.publicIp || Date.now() - Number(this._lastPublicIpAt || 0) > 15 * 60_000) {
+      // 出口 IP 探测异步执行，绝不阻塞 15s 心跳主路径（避免外网抖动导致 35s Leader 租约误抢占或假离线）
+      if (!this._ipProbing && (!this.publicIp || Date.now() - Number(this._lastPublicIpAt || 0) > 15 * 60_000)) {
+        this._ipProbing = true;
         this._lastPublicIpAt = Date.now();
-        const ip = await this.#probePublicIp().catch(() => '');
-        if (ip) {
-          if (this.publicIp && ip !== this.publicIp) {
-            await this.#handlePublicIpDrift(this.publicIp, ip);
-          }
-          this.publicIp = ip;
-        }
+        this.#probePublicIp()
+          .then(async (ip) => {
+            if (ip) {
+              if (this.publicIp && ip !== this.publicIp) {
+                await this.#handlePublicIpDrift(this.publicIp, ip);
+              }
+              this.publicIp = ip;
+            }
+          })
+          .catch(() => {})
+          .finally(() => { this._ipProbing = false; });
       }
       const freshSelf = await this.db.getClusterNode(this.nodeId);
       const enabled = freshSelf ? freshSelf.enabled : false;
