@@ -436,6 +436,65 @@ class Db {
         created_at BIGINT NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS idx_dl_user_sessions_expires ON dl_user_sessions(expires_at);
+
+      -- 多动态代理池队列（按 priority 顺序顺延，used_count 原子自增防多机覆盖）
+      CREATE TABLE IF NOT EXISTS dl_proxy_pools (
+        id               TEXT PRIMARY KEY,
+        name             TEXT NOT NULL DEFAULT '',
+        api_url          TEXT NOT NULL DEFAULT '',
+        auth_user        TEXT NOT NULL DEFAULT '',
+        auth_pass        TEXT NOT NULL DEFAULT '',
+        total_quota      INTEGER NOT NULL DEFAULT 0,
+        used_count       INTEGER NOT NULL DEFAULT 0,
+        status           TEXT NOT NULL DEFAULT 'active',
+        exhausted_reason TEXT NOT NULL DEFAULT '',
+        priority         INTEGER NOT NULL DEFAULT 100,
+        created_at       BIGINT NOT NULL DEFAULT 0,
+        updated_at       BIGINT NOT NULL DEFAULT 0
+      );
+
+      -- 清单接码（5 槽并行）分布式任务表：由目标落地服务器本机认领执行
+      CREATE TABLE IF NOT EXISTS dl_sms_list_jobs (
+        job_id          TEXT PRIMARY KEY,
+        slot_index      INTEGER NOT NULL DEFAULT 1,
+        sms_url         TEXT NOT NULL DEFAULT '',
+        source_tag      TEXT NOT NULL DEFAULT '',
+        target_node_id  TEXT NOT NULL DEFAULT '',
+        target_node_name TEXT NOT NULL DEFAULT '',
+        status          TEXT NOT NULL DEFAULT 'queued',
+        stage           TEXT NOT NULL DEFAULT '',
+        message         TEXT NOT NULL DEFAULT '',
+        total_count     INTEGER NOT NULL DEFAULT 0,
+        skipped_count   INTEGER NOT NULL DEFAULT 0,
+        success_count   INTEGER NOT NULL DEFAULT 0,
+        fail_count      INTEGER NOT NULL DEFAULT 0,
+        risk_streak     INTEGER NOT NULL DEFAULT 0,
+        started_at      BIGINT NOT NULL DEFAULT 0,
+        finished_at     BIGINT NOT NULL DEFAULT 0,
+        created_at      BIGINT NOT NULL DEFAULT 0,
+        updated_at      BIGINT NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_dl_sms_list_jobs_node ON dl_sms_list_jobs(target_node_id, status);
+
+      CREATE TABLE IF NOT EXISTS dl_sms_list_items (
+        id                SERIAL PRIMARY KEY,
+        job_id            TEXT NOT NULL,
+        slot_index        INTEGER NOT NULL DEFAULT 1,
+        com               TEXT NOT NULL DEFAULT '',
+        phone             TEXT NOT NULL,
+        status            TEXT NOT NULL DEFAULT 'queued',
+        fail_category     TEXT NOT NULL DEFAULT '',
+        pass_num          INTEGER NOT NULL DEFAULT 1,
+        attempts          INTEGER NOT NULL DEFAULT 0,
+        delayed_sms_found BOOLEAN NOT NULL DEFAULT FALSE,
+        proxy_used        TEXT NOT NULL DEFAULT '',
+        account_id        TEXT NOT NULL DEFAULT '',
+        account_name      TEXT NOT NULL DEFAULT '',
+        message           TEXT NOT NULL DEFAULT '',
+        created_at        BIGINT NOT NULL DEFAULT 0,
+        updated_at        BIGINT NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_dl_sms_list_items_job ON dl_sms_list_items(job_id, status);
     `);
 
     // 账号-机器强绑定列
@@ -2588,6 +2647,251 @@ class Db {
     return r.rowCount || 0;
   }
 
+  // ── 多动态代理池队列（dl_proxy_pools） ────────────────────────────
+
+  async listProxyPools() {
+    await this.ready;
+    const r = await this.#query(
+      `SELECT * FROM dl_proxy_pools ORDER BY priority ASC, created_at ASC`,
+    );
+    return r.rows.map((x) => {
+      const totalQuota = Math.max(0, Number(x.total_quota) || 0);
+      const usedCount = Math.max(0, Number(x.used_count) || 0);
+      return {
+        id: x.id,
+        name: x.name || '',
+        apiUrl: x.api_url || '',
+        authUser: x.auth_user || '',
+        authPass: x.auth_pass || '',
+        totalQuota,
+        usedCount,
+        remaining: totalQuota > 0 ? Math.max(0, totalQuota - usedCount) : null,
+        status: x.status || 'active',
+        exhaustedReason: x.exhausted_reason || '',
+        priority: Number(x.priority) || 100,
+        createdAt: Number(x.created_at) || 0,
+        updatedAt: Number(x.updated_at) || 0,
+      };
+    });
+  }
+
+  async upsertProxyPool(pool = {}) {
+    await this.ready;
+    const now = Date.now();
+    const id = String(pool.id || `pool_${now}_${crypto.randomBytes(3).toString('hex')}`).trim();
+    const status = ['active', 'exhausted', 'disabled'].includes(pool.status) ? pool.status : 'active';
+    await this.#query(`
+      INSERT INTO dl_proxy_pools
+        (id, name, api_url, auth_user, auth_pass, total_quota, used_count, status, exhausted_reason, priority, created_at, updated_at)
+      VALUES
+        (@id, @name, @api_url, @auth_user, @auth_pass, @total_quota, @used_count, @status, @exhausted_reason, @priority, @now, @now)
+      ON CONFLICT (id) DO UPDATE SET
+        name             = EXCLUDED.name,
+        api_url          = EXCLUDED.api_url,
+        auth_user        = EXCLUDED.auth_user,
+        auth_pass        = EXCLUDED.auth_pass,
+        total_quota      = EXCLUDED.total_quota,
+        used_count       = EXCLUDED.used_count,
+        status           = EXCLUDED.status,
+        exhausted_reason = EXCLUDED.exhausted_reason,
+        priority         = EXCLUDED.priority,
+        updated_at       = EXCLUDED.updated_at
+    `, {
+      id,
+      name: String(pool.name || '').trim() || '动态代理池',
+      api_url: String(pool.apiUrl || '').trim(),
+      auth_user: String(pool.authUser || '').trim(),
+      auth_pass: String(pool.authPass || '').trim(),
+      total_quota: Math.max(0, Math.round(Number(pool.totalQuota) || 0)),
+      used_count: Math.max(0, Math.round(Number(pool.usedCount) || 0)),
+      status,
+      exhausted_reason: status === 'active' ? '' : String(pool.exhaustedReason || '').trim(),
+      priority: Math.round(Number(pool.priority) || 100),
+      now,
+    });
+    const list = await this.listProxyPools();
+    return list.find((x) => x.id === id) || null;
+  }
+
+  async patchProxyPool(id, patch = {}) {
+    await this.ready;
+    const key = String(id || '').trim();
+    if (!key) return null;
+    const sets = ['updated_at = @now'];
+    const vals = { id: key, now: Date.now() };
+    if ('name' in patch) { sets.push('name = @name'); vals.name = String(patch.name || '').trim(); }
+    if ('apiUrl' in patch) { sets.push('api_url = @api_url'); vals.api_url = String(patch.apiUrl || '').trim(); }
+    if ('authUser' in patch) { sets.push('auth_user = @auth_user'); vals.auth_user = String(patch.authUser || '').trim(); }
+    if ('authPass' in patch) { sets.push('auth_pass = @auth_pass'); vals.auth_pass = String(patch.authPass || '').trim(); }
+    if ('totalQuota' in patch) { sets.push('total_quota = @total_quota'); vals.total_quota = Math.max(0, Math.round(Number(patch.totalQuota) || 0)); }
+    if ('usedCount' in patch) { sets.push('used_count = @used_count'); vals.used_count = Math.max(0, Math.round(Number(patch.usedCount) || 0)); }
+    if ('priority' in patch) { sets.push('priority = @priority'); vals.priority = Math.round(Number(patch.priority) || 100); }
+    if ('status' in patch && ['active', 'exhausted', 'disabled'].includes(patch.status)) {
+      sets.push('status = @status');
+      vals.status = patch.status;
+      if (patch.status === 'active' && !('exhaustedReason' in patch)) {
+        sets.push("exhausted_reason = ''");
+      }
+    }
+    if ('exhaustedReason' in patch) { sets.push('exhausted_reason = @exhausted_reason'); vals.exhausted_reason = String(patch.exhaustedReason || '').trim(); }
+    await this.#query(`UPDATE dl_proxy_pools SET ${sets.join(', ')} WHERE id = @id`, vals);
+    const list = await this.listProxyPools();
+    return list.find((x) => x.id === key) || null;
+  }
+
+  async incrementProxyPoolUsed(id, delta = 1) {
+    await this.ready;
+    const key = String(id || '').trim();
+    const d = Math.max(1, Math.round(Number(delta) || 1));
+    const r = await this.#query(
+      `UPDATE dl_proxy_pools SET used_count = used_count + @d, updated_at = @now WHERE id = @id RETURNING used_count, total_quota`,
+      { id: key, d, now: Date.now() },
+    );
+    return r.rows[0] || null;
+  }
+
+  async setProxyPoolStatus(id, status, reason = '') {
+    await this.ready;
+    const key = String(id || '').trim();
+    if (!key) return false;
+    await this.#query(
+      `UPDATE dl_proxy_pools SET status = @status, exhausted_reason = @reason, updated_at = @now WHERE id = @id`,
+      { id: key, status: String(status), reason: String(reason || '').slice(0, 200), now: Date.now() },
+    );
+    return true;
+  }
+
+  async deleteProxyPool(id) {
+    await this.ready;
+    const r = await this.#query(`DELETE FROM dl_proxy_pools WHERE id = @id`, { id: String(id || '').trim() });
+    return (r.rowCount || 0) > 0;
+  }
+
+  // ── 清单接码（5 槽并行）任务与明细（dl_sms_list_jobs / items） ────
+
+  async createSmsListJob(job) {
+    await this.ready;
+    const now = Date.now();
+    await this.#query(`
+      INSERT INTO dl_sms_list_jobs
+        (job_id, slot_index, sms_url, source_tag, target_node_id, target_node_name,
+         status, stage, message, total_count, skipped_count, success_count, fail_count, risk_streak,
+         started_at, finished_at, created_at, updated_at)
+      VALUES
+        (@job_id, @slot_index, @sms_url, @source_tag, @target_node_id, @target_node_name,
+         @status, @stage, @message, @total_count, @skipped_count, 0, 0, 0,
+         0, 0, @now, @now)
+    `, {
+      job_id: String(job.jobId),
+      slot_index: Math.max(1, Math.min(5, Number(job.slotIndex) || 1)),
+      sms_url: String(job.smsUrl || ''),
+      source_tag: String(job.sourceTag || ''),
+      target_node_id: String(job.targetNodeId || ''),
+      target_node_name: String(job.targetNodeName || ''),
+      status: String(job.status || 'queued'),
+      stage: String(job.stage || 'queued'),
+      message: String(job.message || ''),
+      total_count: Math.max(0, Number(job.totalCount) || 0),
+      skipped_count: Math.max(0, Number(job.skippedCount) || 0),
+      now,
+    });
+    return this.getSmsListJob(job.jobId);
+  }
+
+  async getSmsListJob(jobId) {
+    await this.ready;
+    const r = await this.#query(`SELECT * FROM dl_sms_list_jobs WHERE job_id = @job_id`, { job_id: String(jobId) });
+    return r.rows[0] ? rowToSmsListJob(r.rows[0]) : null;
+  }
+
+  async listSmsListJobs(limit = 30) {
+    await this.ready;
+    const r = await this.#query(
+      `SELECT * FROM dl_sms_list_jobs ORDER BY created_at DESC LIMIT @limit`,
+      { limit: Math.max(1, Math.min(200, Number(limit) || 30)) },
+    );
+    return r.rows.map(rowToSmsListJob);
+  }
+
+  async updateSmsListJob(jobId, patch = {}) {
+    await this.ready;
+    const sets = ['updated_at = @now'];
+    const vals = { job_id: String(jobId), now: Date.now() };
+    const map = {
+      status: 'status', stage: 'stage', message: 'message',
+      successCount: 'success_count', failCount: 'fail_count', riskStreak: 'risk_streak',
+      startedAt: 'started_at', finishedAt: 'finished_at',
+    };
+    for (const [k, col] of Object.entries(map)) {
+      if (k in patch) { sets.push(`${col} = @${col}`); vals[col] = patch[k]; }
+    }
+    await this.#query(`UPDATE dl_sms_list_jobs SET ${sets.join(', ')} WHERE job_id = @job_id`, vals);
+    return this.getSmsListJob(jobId);
+  }
+
+  async insertSmsListItems(jobId, slotIndex, items = []) {
+    await this.ready;
+    const now = Date.now();
+    for (const it of items) {
+      await this.#query(`
+        INSERT INTO dl_sms_list_items
+          (job_id, slot_index, com, phone, status, fail_category, pass_num, attempts, delayed_sms_found,
+           proxy_used, account_id, account_name, message, created_at, updated_at)
+        VALUES
+          (@job_id, @slot_index, @com, @phone, @status, '', 1, 0, FALSE,
+           '', '', '', @message, @now, @now)
+      `, {
+        job_id: String(jobId),
+        slot_index: Number(slotIndex) || 1,
+        com: String(it.com || ''),
+        phone: String(it.phone || ''),
+        status: String(it.status || 'queued'),
+        message: String(it.message || ''),
+        now,
+      });
+    }
+  }
+
+  async listSmsListItems({ jobId = '', slotIndex = 0, limit = 500 } = {}) {
+    await this.ready;
+    const conds = [];
+    const vals = { limit: Math.max(1, Math.min(2000, Number(limit) || 500)) };
+    if (jobId) { conds.push('job_id = @job_id'); vals.job_id = String(jobId); }
+    if (slotIndex) { conds.push('slot_index = @slot_index'); vals.slot_index = Number(slotIndex); }
+    const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+    const r = await this.#query(
+      `SELECT * FROM dl_sms_list_items ${where} ORDER BY id ASC LIMIT @limit`,
+      vals,
+    );
+    return r.rows.map(rowToSmsListItem);
+  }
+
+  async updateSmsListItem(id, patch = {}) {
+    await this.ready;
+    const sets = ['updated_at = @now'];
+    const vals = { id: Number(id), now: Date.now() };
+    const map = {
+      status: 'status', failCategory: 'fail_category', passNum: 'pass_num',
+      attempts: 'attempts', delayedSmsFound: 'delayed_sms_found',
+      proxyUsed: 'proxy_used', accountId: 'account_id', accountName: 'account_name', message: 'message',
+    };
+    for (const [k, col] of Object.entries(map)) {
+      if (k in patch) { sets.push(`${col} = @${col}`); vals[col] = patch[k]; }
+    }
+    await this.#query(`UPDATE dl_sms_list_items SET ${sets.join(', ')} WHERE id = @id`, vals);
+  }
+
+  async deleteSmsListJobs(jobId = '') {
+    await this.ready;
+    if (jobId) {
+      await this.#query(`DELETE FROM dl_sms_list_items WHERE job_id = @job_id`, { job_id: String(jobId) });
+      await this.#query(`DELETE FROM dl_sms_list_jobs WHERE job_id = @job_id`, { job_id: String(jobId) });
+    } else {
+      await this.#query(`DELETE FROM dl_sms_list_items`);
+      await this.#query(`DELETE FROM dl_sms_list_jobs`);
+    }
+  }
+
   async close() {
     await this.pool.end();
   }
@@ -2820,6 +3124,50 @@ function rowToClusterNode(row) {
     firstSeenAt: Number(row.first_seen_at || 0),
     lastHeartbeatAt: Number(row.last_heartbeat_at || 0),
     updatedAt: Number(row.updated_at || 0),
+  };
+}
+
+function rowToSmsListJob(row) {
+  return {
+    jobId: row.job_id,
+    slotIndex: Number(row.slot_index) || 1,
+    smsUrl: row.sms_url || '',
+    sourceTag: row.source_tag || '',
+    targetNodeId: row.target_node_id || '',
+    targetNodeName: row.target_node_name || '',
+    status: row.status || 'queued',
+    stage: row.stage || '',
+    message: row.message || '',
+    totalCount: Number(row.total_count) || 0,
+    skippedCount: Number(row.skipped_count) || 0,
+    successCount: Number(row.success_count) || 0,
+    failCount: Number(row.fail_count) || 0,
+    riskStreak: Number(row.risk_streak) || 0,
+    startedAt: Number(row.started_at) || 0,
+    finishedAt: Number(row.finished_at) || 0,
+    createdAt: Number(row.created_at) || 0,
+    updatedAt: Number(row.updated_at) || 0,
+  };
+}
+
+function rowToSmsListItem(row) {
+  return {
+    id: Number(row.id),
+    jobId: row.job_id,
+    slotIndex: Number(row.slot_index) || 1,
+    com: row.com || '',
+    phone: row.phone || '',
+    status: row.status || 'queued',
+    failCategory: row.fail_category || '',
+    passNum: Number(row.pass_num) || 1,
+    attempts: Number(row.attempts) || 0,
+    delayedSmsFound: Boolean(row.delayed_sms_found),
+    proxyUsed: row.proxy_used || '',
+    accountId: row.account_id || '',
+    accountName: row.account_name || '',
+    message: row.message || '',
+    createdAt: Number(row.created_at) || 0,
+    updatedAt: Number(row.updated_at) || 0,
   };
 }
 

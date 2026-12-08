@@ -681,6 +681,11 @@ class AccountStore {
         acc.cookieCount = Object.keys(acc.cookies).length;
         await this.saveOne(acc);
         this.log(`[账号] ${acc.name || acc.id} 已采集设备验证并同步整套 cookie（svid 尾号 ${svid.slice(-8)}，共 ${acc.cookieCount} 项）`);
+        // 采齐 s_v_web_id 后立即释放浏览器并清理临时 Chrome Profile 缓存（防 251 号 17GB C 盘爆盘）
+        await closeSharedTransport(profileDir).catch(() => {});
+        if (profileDir && this.profilesRoot && profileDir.startsWith(this.profilesRoot) && profileDir !== this.defaultProfileDir) {
+          await fsp.rm(profileDir, { recursive: true, force: true }).catch(() => {});
+        }
         return { ok: true, svid, cookieCount: acc.cookieCount };
       } catch (err) {
         lastErr = err;

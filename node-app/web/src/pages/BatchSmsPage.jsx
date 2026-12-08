@@ -31,6 +31,7 @@ import {
 } from '@ant-design/icons';
 import { apiGet, apiPost, apiRequest } from '../api.js';
 import { SectionHeader } from '../ui.jsx';
+import SmsListSlotsPanel from '../components/SmsListSlotsPanel.jsx';
 
 const { Text } = Typography;
 
@@ -55,7 +56,7 @@ export default function BatchSmsPage() {
   const qc = useQueryClient();
   const [form] = Form.useForm();
 
-  const [activeChannelId, setActiveChannelId] = useState('card_pool_v1');
+  const [activeChannelId, setActiveChannelId] = useState('sms_list_5slot');
   const [targetCount, setTargetCount] = useState(5);
   const [concurrency, setConcurrency] = useState(3);
   const [targetNodeId, setTargetNodeId] = useState('auto');
@@ -329,11 +330,21 @@ export default function BatchSmsPage() {
           }
         />
 
-        {/* 多渠道切换 Tab（后续新增渠道自动在此扩展） */}
+        {/* 多渠道切换 Tab（默认展示 5 槽清单接码，原自动取号渠道保留） */}
         <Tabs
-          activeKey={activeChannel?.id}
+          activeKey={activeChannelId}
           onChange={setActiveChannelId}
           items={[
+            {
+              key: 'sms_list_5slot',
+              label: (
+                <Space size={6}>
+                  <ThunderboltOutlined />
+                  <span>清单接码（5 槽并行）</span>
+                  <Tag color="purple" style={{ margin: 0 }}>推荐</Tag>
+                </Space>
+              ),
+            },
             ...channels.map((ch) => ({
               key: ch.id,
               label: (
@@ -345,15 +356,12 @@ export default function BatchSmsPage() {
                 </Space>
               ),
             })),
-            {
-              key: '__future__',
-              disabled: true,
-              label: <Text type="secondary">+ 更多接码渠道（插件化预留）</Text>,
-            },
           ]}
         />
 
-        {activeChannel ? (
+        {activeChannelId === 'sms_list_5slot' ? (
+          <SmsListSlotsPanel nodes={nodes} />
+        ) : activeChannel ? (
           <Space direction="vertical" size={14} style={{ width: '100%' }}>
             <Alert
               type={activeChannel.configured ? 'info' : 'warning'}

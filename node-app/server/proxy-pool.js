@@ -39,6 +39,13 @@ const MAX_EXTRACT_FAILS = 2;
 /** 直连冷却时长（毫秒）：冷却期内 acquire() 返回 ''，业务自动直连 */
 const DIRECT_COOLDOWN_MS = 120_000;
 
+const EXHAUSTED_RE = /余额不足|余量不足|订单已过期|订单过期|套餐已过期|套餐过期|已用完|无可用余量|无余量|提取上限|order.*expired|insufficient|no.*balance/i;
+const EXIT_IP_DEDUPE_MS = 24 * 60 * 60 * 1000;
+
+function isExhaustedProxyResponse(text) {
+  return EXHAUSTED_RE.test(String(text || ''));
+}
+
 function normalizeProxy(value) {
   const raw = String(value || '').trim();
   if (!raw) return '';
@@ -71,6 +78,7 @@ class ProxyPool {
     this.lastProbeAt = 0;
     this.extractFails = 0;
     this.directUntil = 0;
+    this.usedExitIps = new Map(); // pureIp -> timestamp (24h dedupe)
   }
 
   /** 业务方（batch-runner）通知当前批量并发数；IP 提取条数按 ceil(并发/4) 自适应。 */
@@ -91,6 +99,29 @@ class ProxyPool {
         const saved = await this.db.getSetting(SETTINGS_KEY, null);
         if (saved && typeof saved === 'object') {
           this.config = { ...DEFAULT_CONFIG, ...saved };
+        }
+        // 存量单链接平滑迁移进多池表（仅首次为空时执行一次）
+        if (typeof this.db.listProxyPools === 'function' && this.config.apiUrl) {
+          const existing = await this.db.listProxyPools();
+          if (existing.length === 0) {
+            let orderName = '默认动态代理池';
+            try {
+              const oid = new URL(this.config.apiUrl).searchParams.get('orderId');
+              if (oid) orderName = oid;
+            } catch { /* ignore */ }
+            await this.db.upsertProxyPool({
+              id: 'pool-default',
+              name: orderName,
+              apiUrl: this.config.apiUrl,
+              authUser: this.config.authUser || '',
+              authPass: this.config.authPass || '',
+              totalQuota: 10000,
+              usedCount: 0,
+              status: 'active',
+              priority: 1,
+            });
+            this.log(`已自动迁移原代理 API 链接至多代理池队列（${orderName}）`);
+          }
         }
       } catch (err) {
         this.log(`代理配置读取失败，先用默认值：${err.message}`);
@@ -518,19 +549,188 @@ class ProxyPool {
   }
 
   /** 实测经该代理能否打开豆包主站（避免仅通 ipip 但对 doubao.com TLS 断连/卡死的半残节点流入浏览器） */
-  async #probeDoubaoReachable(proxy) {
+  async #probeDoubaoReachable(proxy, timeoutMs = 4500) {
     const undici = require('undici');
     const agent = new undici.ProxyAgent(proxy);
     try {
       const res = await fetch('https://www.doubao.com/', {
         dispatcher: agent,
-        signal: AbortSignal.timeout(6000),
+        signal: AbortSignal.timeout(timeoutMs),
         headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36' },
       });
       await res.body?.cancel?.().catch(() => {});
       if (res.status >= 500) throw new Error(`豆包站点返回 HTTP ${res.status}`);
     } finally {
       await agent.destroy().catch(() => {});
+    }
+  }
+
+  #pruneUsedExitIps() {
+    const cutoff = Date.now() - EXIT_IP_DEDUPE_MS;
+    for (const [ip, ts] of this.usedExitIps.entries()) {
+      if (ts < cutoff) this.usedExitIps.delete(ip);
+    }
+  }
+
+  async #fetchCandidatesFromPool(pool) {
+    const url = String(pool?.apiUrl || '').trim();
+    if (!url) throw new Error('未配置 API 提取链接');
+    const fetchOnce = async () => fetch(url, { signal: AbortSignal.timeout(10_000) });
+    let res;
+    try {
+      res = await fetchOnce();
+    } catch {
+      await new Promise((r) => setTimeout(r, 1200));
+      res = await fetchOnce();
+    }
+    const text = await res.text();
+    if (isExhaustedProxyResponse(text)) {
+      const err = new Error(text.trim().slice(0, 120) || '代理池余量已耗尽');
+      err.isExhausted = true;
+      throw err;
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${text.trim().slice(0, 80)}`);
+
+    const authUser = pool.authUser || this.config.authUser || '';
+    const authPass = pool.authPass || this.config.authPass || '';
+    const auth = (authUser && authPass)
+      ? `${encodeURIComponent(authUser)}:${encodeURIComponent(authPass)}@`
+      : '';
+    const found = [];
+    const seen = new Set();
+    for (const m of text.matchAll(/(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})/g)) {
+      const ip = m[1];
+      const port = m[2];
+      const key = `${ip}:${port}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      found.push({ ip, port, url: `http://${auth}${ip}:${port}` });
+    }
+    if (!found.length) {
+      throw new Error(`未解析出有效 IP:PORT（返回：${text.trim().slice(0, 100)}）`);
+    }
+    return found;
+  }
+
+  /**
+   * 严格动态代理获取（防风控红线）：
+   * - 按 priority 顺序轮询 dl_proxy_pools 中所有 active 池；
+   * - 仅在明确返回业务耗尽/过期关键字时自动标红 exhausted 并无缝切下一池；
+   * - 强制 24h 出口 IP 去重 + TCP 验活 + 4.5s doubao.com 连通性预检；
+   * - 成功后原子自增 used_count；全部不可用返回 ok:false（绝不降级直连）。
+   */
+  async acquireStrict({ requireDoubao = true, dedupe24h = true, doubaoTimeoutMs = 4500 } = {}) {
+    await this.#ensureLoaded();
+    this.#pruneUsedExitIps();
+
+    let pools = [];
+    if (this.db && typeof this.db.listProxyPools === 'function') {
+      pools = (await this.db.listProxyPools()).filter((p) => p.status === 'active' && p.apiUrl);
+    }
+    if (!pools.length && this.config.apiUrl) {
+      pools = [{
+        id: 'legacy-inline',
+        name: '默认动态代理池',
+        apiUrl: this.config.apiUrl,
+        authUser: this.config.authUser || '',
+        authPass: this.config.authPass || '',
+      }];
+    }
+    if (!pools.length) {
+      return { ok: false, exhaustedAll: true, error: '未配置任何可用的动态代理池（或全部已耗尽），请补充新链接' };
+    }
+
+    let lastErr = '';
+    for (const pool of pools) {
+      for (let round = 0; round < 2; round++) {
+        let candidates;
+        try {
+          candidates = await this.#fetchCandidatesFromPool(pool);
+        } catch (err) {
+          lastErr = `${pool.name || pool.id}: ${err.message}`;
+          if (err.isExhausted) {
+            this.log(`[多代理池] 「${pool.name}」余量已耗尽，自动切下一池：${err.message}`);
+            if (this.db && pool.id !== 'legacy-inline') {
+              await this.db.setProxyPoolStatus(pool.id, 'exhausted', err.message).catch(() => {});
+            }
+            break; // 立即切换下一个池子
+          }
+          // 普通网络抖动/QPS限流：不标耗尽，重试一次后再尝试下一池
+          if (round === 0) await new Promise((r) => setTimeout(r, 1200));
+          continue;
+        }
+
+        for (const c of candidates) {
+          if (dedupe24h && this.usedExitIps.has(c.ip)) continue;
+          if (!(await this.#tcpAlive(c.url, 1500))) continue;
+          if (requireDoubao) {
+            try {
+              await this.#probeDoubaoReachable(c.url, doubaoTimeoutMs);
+            } catch (e) {
+              lastErr = `${pool.name} ${c.ip} 不通豆包: ${this.#formatProbeError(e)}`;
+              continue;
+            }
+          }
+          this.usedExitIps.set(c.ip, Date.now());
+          if (this.db && pool.id !== 'legacy-inline') {
+            await this.db.incrementProxyPoolUsed(pool.id, 1).catch(() => {});
+          }
+          return {
+            ok: true,
+            proxy: c.url,
+            maskedProxy: this.#mask(c.url),
+            exitIp: c.ip,
+            poolId: pool.id,
+            poolName: pool.name || pool.id,
+          };
+        }
+        await new Promise((r) => setTimeout(r, 800));
+      }
+    }
+
+    return {
+      ok: false,
+      exhaustedAll: true,
+      error: `全部动态代理池当前均无法获取连通豆包的 IP（${lastErr || '请检查代理余额或补充新链接'}）`,
+    };
+  }
+
+  /** 单池实测（供代理设置页测试按钮） */
+  async testPoolById(poolId) {
+    await this.#ensureLoaded();
+    if (!this.db || typeof this.db.listProxyPools !== 'function') {
+      return { ok: false, error: '数据库未就绪' };
+    }
+    const pools = await this.db.listProxyPools();
+    const pool = pools.find((p) => p.id === poolId);
+    if (!pool) return { ok: false, error: '未找到该代理池' };
+    const started = Date.now();
+    try {
+      const candidates = await this.#fetchCandidatesFromPool(pool);
+      for (const c of candidates) {
+        if (!(await this.#tcpAlive(c.url, 1800))) continue;
+        await this.#probeDoubaoReachable(c.url, 4500);
+        await this.db.incrementProxyPoolUsed(pool.id, 1).catch(() => {});
+        return {
+          ok: true,
+          exitIp: c.ip,
+          latencyMs: Date.now() - started,
+          error: '',
+          exhausted: false,
+        };
+      }
+      return { ok: false, exitIp: '', latencyMs: Date.now() - started, error: '提取到的 IP 均无法在 4.5s 内连通豆包', exhausted: false };
+    } catch (err) {
+      if (err.isExhausted) {
+        await this.db.setProxyPoolStatus(pool.id, 'exhausted', err.message).catch(() => {});
+      }
+      return {
+        ok: false,
+        exitIp: '',
+        latencyMs: Date.now() - started,
+        error: err.message,
+        exhausted: Boolean(err.isExhausted),
+      };
     }
   }
 

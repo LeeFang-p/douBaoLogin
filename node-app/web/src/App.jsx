@@ -9,6 +9,7 @@ import NurturePage from './pages/NurturePage.jsx';
 import ApiDocsPage from './pages/ApiDocsPage.jsx';
 import BatchSmsPage from './pages/BatchSmsPage.jsx';
 import ClusterCommandsPage from './pages/ClusterCommandsPage.jsx';
+import ProxyPoolsPanel from './components/ProxyPoolsPanel.jsx';
 import { StatsRow, SectionHeader, MetricGrid, EmptyHint } from './ui.jsx';
 import {
   Alert,
@@ -2465,6 +2466,7 @@ function MainWorkspace({ authUser, onLogout }) {
             <VideoTasksView />
           ) : view === 'proxy' ? (
             <div className="view-enter" key="view-proxy">
+              <ProxyPoolsPanel />
               <section className="card span-2">
                 <SectionHeader icon={<ApiOutlined />} title="IP 代理（易代理 ydaili.cn 等）" />
 

@@ -31,8 +31,8 @@ const DEFAULT_CONFIG = {
   maxPerRound: 1,
   cooldownMinutes: 30,
   warmupMinutes: 120, // 刚注册/新入池账号先停 2 小时冷却期才开始接单
-  warmupMinChats: 2, // 2 小时内随机聊 2~4 次
-  warmupMaxChats: 4,
+  warmupMinChats: 1, // 2 小时内随机聊 1~2 次（轻载防风控）
+  warmupMaxChats: 2,
   nurtureAfterWarmup: true, // 养好后每天仍通过单机 5~10 分钟串行队列过一遍自然对话
 };
 
@@ -216,8 +216,8 @@ class AccountNurtureService {
     const warmMin = Math.max(0, Number(this.config.warmupMinutes) || 120);
     if (warmMin === 0) return null;
 
-    const minC = Math.max(1, Number(this.config.warmupMinChats) || 2);
-    const maxC = Math.max(minC, Number(this.config.warmupMaxChats) || 4);
+    const minC = Math.max(1, Number(this.config.warmupMinChats) || 1);
+    const maxC = Math.max(minC, Number(this.config.warmupMaxChats) || 2);
     const target = minC + Math.floor(Math.random() * (maxC - minC + 1));
     const until = now + warmMin * 60_000;
 

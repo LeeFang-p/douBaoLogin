@@ -47,6 +47,7 @@ const { AccountHealthTracker } = require('./account-health');
 const { ReauthJob } = require('./reauth-job');
 const { SmsChannelRegistry } = require('./sms-channels/registry');
 const { SmsBatchEngine } = require('./sms-batch-engine');
+const { SmsListEngine } = require('./sms-list-engine');
 const { VideoTaskStore } = require('./video-tasks');
 const { VideoGenerator } = require('./video-generator');
 const { VideoQuotaService } = require('./video-quota');
@@ -820,6 +821,7 @@ clusterManager.init()
     await accountNurture.init().catch(() => {});
     accountNurture.start();
     clusterScheduler.start();
+    smsListEngine.startWorker();
     healthTracker.startDailyCleanup({
       clusterManager,
       genTmpDir: path.join(PROJECT_ROOT, 'doubao_output', '.gen'),
@@ -887,6 +889,17 @@ const smsBatchEngine = new SmsBatchEngine({
   proxyPool,
   deviceProfileStore,
   logger: (line) => console.log(line),
+});
+
+const smsListEngine = new SmsListEngine({
+  db,
+  accountStore,
+  proxyPool,
+  clusterManager,
+  deviceProfileStore,
+  cookieDir: COOKIE_DIR,
+  profilesRoot: path.join(PROJECT_ROOT, '.doubao-browser-profiles'),
+  logger: (line) => console.log(`[sms-list] ${line}`),
 });
 
 // ---------------- 扫码登录（复用浏览器签名通道） ----------------
@@ -1760,6 +1773,128 @@ app.post(
   asyncRoute(async (_req, res) => {
     const result = await smsBatchEngine.clearHistory();
     res.json({ ok: true, ...result });
+  }),
+);
+
+// ---------------- 多动态代理池队列（全局共享，按 priority 顺延） ----------------
+
+app.get(
+  '/api/proxy-pools',
+  asyncRoute(async (_req, res) => {
+    const pools = await db.listProxyPools();
+    const active = pools.filter((p) => p.status === 'active' && p.apiUrl);
+    const exhausted = pools.filter((p) => p.status === 'exhausted');
+    const totalRemaining = active.reduce((sum, p) => sum + (p.remaining || 0), 0);
+    res.json({
+      ok: true,
+      pools: pools.map((p) => ({ ...p, authPass: p.authPass ? '***' : '' })),
+      summary: {
+        total: pools.length,
+        active: active.length,
+        exhausted: exhausted.length,
+        totalRemaining,
+        allExhausted: active.length === 0,
+      },
+    });
+  }),
+);
+
+app.post(
+  '/api/proxy-pools',
+  asyncRoute(async (req, res) => {
+    const body = req.body || {};
+    if (!String(body.apiUrl || '').trim()) {
+      return res.status(400).json({ ok: false, error: '请填写代理 API 提取链接' });
+    }
+    const pool = await db.upsertProxyPool({
+      id: body.id || undefined,
+      name: body.name || '',
+      apiUrl: body.apiUrl,
+      authUser: body.authUser || '',
+      authPass: body.authPass === '***' ? '' : (body.authPass || ''),
+      totalQuota: body.totalQuota || 0,
+      usedCount: body.usedCount || 0,
+      status: body.status || 'active',
+      priority: body.priority ?? 100,
+    });
+    res.json({ ok: true, pool: { ...pool, authPass: pool?.authPass ? '***' : '' } });
+  }),
+);
+
+app.patch(
+  '/api/proxy-pools/:id',
+  asyncRoute(async (req, res) => {
+    const patch = { ...(req.body || {}) };
+    if (patch.authPass === '***') delete patch.authPass;
+    const pool = await db.patchProxyPool(req.params.id, patch);
+    if (!pool) return res.status(404).json({ ok: false, error: '未找到该代理池' });
+    res.json({ ok: true, pool: { ...pool, authPass: pool.authPass ? '***' : '' } });
+  }),
+);
+
+app.delete(
+  '/api/proxy-pools/:id',
+  asyncRoute(async (req, res) => {
+    const deleted = await db.deleteProxyPool(req.params.id);
+    res.json({ ok: true, deleted });
+  }),
+);
+
+app.post(
+  '/api/proxy-pools/:id/test',
+  asyncRoute(async (req, res) => {
+    const result = await proxyPool.testPoolById(req.params.id);
+    res.json({ ok: true, ...result });
+  }),
+);
+
+// ---------------- 清单接码（5 槽并行，分布式本机认领） ----------------
+
+app.get(
+  '/api/sms-list/status',
+  asyncRoute(async (_req, res) => {
+    const st = await smsListEngine.status();
+    res.json({ ok: true, ...st });
+  }),
+);
+
+app.post(
+  '/api/sms-list/start',
+  asyncRoute(async (req, res) => {
+    const { slots = [] } = req.body || {};
+    const result = await smsListEngine.startSlots(slots);
+    const st = await smsListEngine.status();
+    res.json({ ok: true, ...result, ...st });
+  }),
+);
+
+app.post(
+  '/api/sms-list/stop',
+  asyncRoute(async (req, res) => {
+    const { jobId = '' } = req.body || {};
+    const result = await smsListEngine.stopJob(jobId);
+    const st = await smsListEngine.status();
+    res.json({ ok: true, ...result, ...st });
+  }),
+);
+
+app.post(
+  '/api/sms-list/retry-proxy',
+  asyncRoute(async (req, res) => {
+    const { jobId = '' } = req.body || {};
+    const result = await smsListEngine.retryProxyErrors(jobId);
+    const st = await smsListEngine.status();
+    res.json({ ok: true, ...result, ...st });
+  }),
+);
+
+app.post(
+  '/api/sms-list/clear',
+  asyncRoute(async (req, res) => {
+    const { jobId = '' } = req.body || {};
+    await db.deleteSmsListJobs(jobId);
+    const st = await smsListEngine.status();
+    res.json({ ok: true, ...st });
   }),
 );
 
