@@ -254,11 +254,13 @@ const STATUS_META = {
   archived: { text: '成片归档', color: 'gold', icon: <InboxOutlined /> },
   success: { text: '成功', color: 'success', icon: <CheckCircleFilled /> },
   failed: { text: '失败', color: 'error', icon: <CloseCircleFilled /> },
+  canceled: { text: '已取消', color: 'default', icon: <StopOutlined /> },
 };
 
 /** 内部阶段 + 原始状态 → 对外固定状态，与后端 viewStatus 映射保持一致。 */
 function viewStatusOf(task) {
   if (!task) return 'queued';
+  if (task.status === 'canceled') return 'canceled';
   // 后端已输出统一状态，优先直接采用；本地映射仅作为旧数据/离线兼容。
   if (Object.prototype.hasOwnProperty.call(STATUS_META, task.viewStatus)) return task.viewStatus;
   if (task.status === 'failed') return 'failed';
@@ -266,7 +268,7 @@ function viewStatusOf(task) {
   if (task.status === 'unassigned' || task.stage === 'unassigned') return 'unassigned';
   // 待调度优先：waiting 可能停在任意阶段之后。
   if (task.status === 'waiting' || task.stage === 'waiting') return 'pending';
-  if (['canceled', 'paused'].includes(task.status)) return 'queued';
+  if (task.status === 'paused') return 'queued';
   switch (task.stage) {
     case 'script':
     case 'prepare':

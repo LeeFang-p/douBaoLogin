@@ -129,18 +129,20 @@ const VIEW_STATUSES = [
   { key: 'archived', name: '成片归档' },
   { key: 'success', name: '成功' },
   { key: 'failed', name: '失败' },
+  { key: 'canceled', name: '已取消' },
 ];
 const VIEW_STATUS_TEXT = Object.fromEntries(VIEW_STATUSES.map((s) => [s.key, s.name]));
 
 /** 内部 status + stage → 对外状态；与 db.js 的 VIEW_STATUS_CASE、前端 viewStatusOf 完全一致。 */
 function viewStatusOf(task) {
   if (!task) return 'queued';
+  if (task.status === 'canceled') return 'canceled';
   if (task.status === 'failed') return 'failed';
   if (task.status === 'success') return 'success';
   if (task.status === 'unassigned' || task.stage === 'unassigned') return 'unassigned';
   // 待调度优先于其它映射：waiting 可能停在任意阶段（排队/生成中）之后。
   if (task.status === 'waiting' || task.stage === 'waiting') return 'pending';
-  if (task.status === 'canceled' || task.status === 'paused') return 'queued';
+  if (task.status === 'paused') return 'queued';
   switch (task.stage) {
     case 'script':
     case 'prepare':

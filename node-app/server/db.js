@@ -41,7 +41,7 @@ function hashSessionToken(token) {
  * 内部 status + stage 通过同一条 CASE 映射，筛选与统计共用，避免两处口径漂移。
  * pending（待调度）= 此刻没有可用账号/配额，等待资源释放后自动重试，不算失败。
  */
-const VIEW_STATUS_KEYS = ['unassigned', 'queued', 'pending', 'material', 'generating', 'archived', 'success', 'failed'];
+const VIEW_STATUS_KEYS = ['unassigned', 'queued', 'pending', 'material', 'generating', 'archived', 'success', 'failed', 'canceled'];
 const VIEW_STATUS_CASE = `CASE
   WHEN status = 'canceled' THEN 'canceled'
   WHEN status = 'failed' THEN 'failed'
