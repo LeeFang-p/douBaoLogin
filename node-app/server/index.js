@@ -2287,7 +2287,9 @@ app.get(
         continue;
       }
       const q = quotaById.get(key);
-      if (q && !q.dedicatedTo25 && Number(q.limit || 0) > 0 && Number(q.remaining || 0) <= 0) {
+      const isPureCanvas = String(videoSettings.get()?.chain || 'canvas') === 'canvas';
+      const canvasExhausted = isPureCanvas && Boolean(healthTracker.isCanvasQuotaExhausted && healthTracker.isCanvasQuotaExhausted(acc.id, now));
+      if (canvasExhausted || (q && !q.dedicatedTo25 && Number(q.limit || 0) > 0 && Number(q.remaining || 0) <= 0)) {
         quotaExhaustedCount += 1;
         continue;
       }

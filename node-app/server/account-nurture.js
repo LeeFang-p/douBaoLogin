@@ -20,22 +20,22 @@ const CONFIG_KEY = 'nurture_config';
 const STATE_KEY = 'nurture_state';
 
 const DEFAULT_CONFIG = {
-  enabled: true,
+  enabled: false, // 默认关闭 /chat/completion 对话养号，全链路走纯画布 + 2 小时纯静默冷启动
   dailyTargetPerAccount: 1,
   minIntervalHours: 10,
   quietStartHour: 0,
   quietEndHour: 7,
-  run24h: true, // 默认 24 小时全天均匀铺开，确保本机绑定号一天内都能串行过一遍对话
-  serialGapMinMin: 5, // 单机串行队列（日常养号）：每次对话结束后随机等待 5~10 分钟再执行下一个号
+  run24h: true,
+  serialGapMinMin: 5,
   serialGapMaxMin: 10,
-  warmupSerialGapMinMin: 2, // 新号首次冷启动串行间隔（仅针对 0 对话新号，仍严格并发=1，2~4 分钟防连击同时避免 251 号排长队）
+  warmupSerialGapMinMin: 2,
   warmupSerialGapMaxMin: 4,
   maxPerRound: 1,
   cooldownMinutes: 30,
-  warmupMinutes: 120, // 刚注册/新入池账号先停 2 小时冷却期才开始接单
-  warmupMinChats: 1, // 2 小时内串行完成 1 次自然闲聊即可解禁接单（轻载防风控）
-  warmupMaxChats: 1,
-  nurtureAfterWarmup: true, // 养好后每天仍通过单机 5~10 分钟串行队列过一遍自然对话
+  warmupMinutes: 120, // 刚注册/新入池账号先静默停满 2 小时冷却期才开始接纯画布单
+  warmupMinChats: 0, // 0 对话纯静默冷启动（不触发机房 /chat/completion 风控）
+  warmupMaxChats: 0,
+  nurtureAfterWarmup: false,
 };
 
 function todayKey(now = Date.now()) {
@@ -196,7 +196,7 @@ class AccountNurtureService {
       next.warmupMinutes = Math.max(0, Math.min(1440, Math.round(Number(patch.warmupMinutes))));
     }
     if (Number.isFinite(Number(patch.warmupMinChats))) {
-      next.warmupMinChats = Math.max(1, Math.min(10, Math.round(Number(patch.warmupMinChats))));
+      next.warmupMinChats = Math.max(0, Math.min(10, Math.round(Number(patch.warmupMinChats))));
     }
     if (Number.isFinite(Number(patch.warmupMaxChats))) {
       next.warmupMaxChats = Math.max(next.warmupMinChats, Math.min(12, Math.round(Number(patch.warmupMaxChats))));
@@ -228,9 +228,11 @@ class AccountNurtureService {
     const warmMin = Math.max(0, Number(this.config.warmupMinutes) || 120);
     if (warmMin === 0) return null;
 
-    const minC = Math.max(1, Number(this.config.warmupMinChats) || 1);
-    const maxC = Math.max(minC, Number(this.config.warmupMaxChats) || 1);
-    const target = minC + Math.floor(Math.random() * (maxC - minC + 1));
+    const rawMin = Number.isFinite(Number(this.config.warmupMinChats)) ? Number(this.config.warmupMinChats) : 0;
+    const rawMax = Number.isFinite(Number(this.config.warmupMaxChats)) ? Number(this.config.warmupMaxChats) : 0;
+    const minC = this.config.enabled ? Math.max(0, rawMin) : 0;
+    const maxC = this.config.enabled ? Math.max(minC, rawMax) : 0;
+    const target = maxC > 0 ? (minC + Math.floor(Math.random() * (maxC - minC + 1))) : 0;
     const until = now + warmMin * 60_000;
 
     // 在 [now + 90s, until - 5min] 之间随机生成 target 个递增时间戳（不固定间隔）
@@ -267,7 +269,7 @@ class AccountNurtureService {
     if (!st || st.warmedUp || !st.warmupUntil) {
       return { warmingUp: false, warmedUp: true, chatsDone: st?.warmupChatsDone || 0, chatsTarget: st?.warmupTarget || 0, warmupUntil: 0, remainingMin: 0 };
     }
-    const target = Number(st.warmupTarget || 0);
+    const target = this.config.enabled ? Number(st.warmupTarget || 0) : 0;
     const done = Number(st.warmupChatsDone || 0);
     const until = Number(st.warmupUntil || 0);
     if (now >= until && done >= target) {
@@ -596,16 +598,27 @@ class AccountNurtureService {
     return targetUntil;
   }
 
-  /** 是否仍处于风控静默冷却或等待复检恢复（未通过复检前不可接单）。 */
+  /** 是否仍处于风控静默冷却或等待复检恢复（关闭对话养号时，冷却时间到期即自动解除，不发对话复检防死锁）。 */
   isRiskCooldownPending(accId, now = Date.now()) {
-    const st = this.state[String(accId || '')];
+    const key = String(accId || '');
+    const st = this.state[key];
     if (!st) return false;
-    if (st.riskRecheckPending) return true;
-    return Number(st.riskCooldownUntil || 0) > now;
+    const until = Number(st.riskCooldownUntil || 0);
+    if (until > now) return true;
+    if (!this.config.enabled) {
+      if (st.riskRecheckPending) {
+        st.riskRecheckPending = false;
+        st.riskCooldownUntil = 0;
+        this.#saveAccountState(key, st).catch(() => {});
+      }
+      return false;
+    }
+    return Boolean(st.riskRecheckPending);
   }
 
   /** 风控冷却到期自动复检（独立通道锁，不被冷启动大批量闲聊阻塞）：到点即发一条闲聊确认是否解封。 */
   async checkExpiredRiskBlocks() {
+    if (!this.config.enabled) return;
     if (this.recheckRunning || !this.accountStore || !this.videoQuota) return;
     if (this.clusterManager && !this.clusterManager.isEnabled()) return;
     const now = Date.now();
@@ -655,6 +668,7 @@ class AccountNurtureService {
 
   /** 新号冷启动定时轮询：按随机时间表对冷启动中的本机账号串行发送 2~4 次闲聊（独立通道锁）。 */
   async runWarmupRound() {
+    if (!this.config.enabled) return;
     return this.#runSerial('nurture_warmup', async () => {
     if (this.warmupRunning || !this.accountStore) return;
     if (this.clusterManager && !this.clusterManager.isEnabled()) return;
