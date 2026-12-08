@@ -345,6 +345,10 @@ class VideoGenerator {
     const byId = task.accountId
       ? valid.filter((a) => String(a.id) === String(task.accountId) || a.name === task.accountId)
       : [];
+    // 集群模式下严格尊重 Leader 分配的账号，禁止本机静默绕过调度器换号（防止同号并发冲突与跳过派单错峰）
+    if (this.clusterManager?.config?.enabled && task.accountId) {
+      return byId;
+    }
     const rest = valid.filter((a) => !byId.includes(a));
     const score = (a) => {
       const canvasFresh = (chainMode === 'canvas-first' && this.healthTracker?.isCanvasQuotaExhausted?.(a.id)) ? 0 : 4;
@@ -612,10 +616,25 @@ class VideoGenerator {
           }
           const fresh0 = await store.get(id).catch(() => null);
           if (this.#stopped(fresh0)) return;
-          const fbWaitMs = 2500 + Math.floor(Math.random() * 3000);
-          await this.#sleep(fbWaitMs);
-          result = await this.#runCli(store, task, acc, attempt, '', 'conversation');
-          resultFromCanvas = false;
+          // 降级走对话链路前必须确保具备真实 s_v_web_id，避免缺指纹直连 /chat/completion 触发 710022004
+          let canFallbackConv = true;
+          if (!(acc.cookies && acc.cookies.s_v_web_id) && this.accounts && this.accounts.harvestDeviceVerify) {
+            this.log(`[video-gen] ${task.taskKey} 降级对话链路前发现缺少 s_v_web_id，先补采设备指纹…`);
+            try {
+              const h = await this.accounts.harvestDeviceVerify(acc.id);
+              if (!h || !h.ok) canFallbackConv = false;
+            } catch {
+              canFallbackConv = false;
+            }
+          }
+          if (canFallbackConv) {
+            const fbWaitMs = 2500 + Math.floor(Math.random() * 3000);
+            await this.#sleep(fbWaitMs);
+            result = await this.#runCli(store, task, acc, attempt, '', 'conversation');
+            resultFromCanvas = false;
+          } else {
+            this.log(`[video-gen] ${task.taskKey} 账号 ${acc.name || acc.id} 补采 s_v_web_id 失败，跳过对话降级以防风控`);
+          }
         }
 
         // 🔴 2026-12-05 确认超时恢复：客户端超时≠服务端没收到（实证：确认超时后
@@ -1101,7 +1120,7 @@ class VideoGenerator {
       args.push(
         '--cookies', cookieFile,
         '--prompt', String(task.prompt || '').trim() || '一段自然流畅的电影感短片',
-        '--model', String((cfg.canvasModel || task.model || 'seedance_v2.0')),
+        '--model', String((task.model || cfg.canvasModel || 'seedance_v2.0')),
         '--duration', String(Number(task.params?.duration) || Number(cfg.canvasDuration) || 15),
         '--ratio', String(task.params?.ratio || cfg.canvasRatio || '16:9'),
         '--wait', String(Number(cfg.canvasPollTimeoutSec) || 900),

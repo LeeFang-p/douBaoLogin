@@ -23,6 +23,7 @@ const fsp = require('node:fs/promises');
 const path = require('node:path');
 
 const { PassportClient, describeUser } = require('./passport');
+const { closeSharedTransport } = require('./browser-transport');
 const { deviceFileForPhone } = require('./device');
 
 const TEMPLATES_KEY = 'sms_list_templates';
@@ -744,11 +745,12 @@ class SmsListEngine {
         await this.deviceProfileStore.pushPhoneToDb(item.phone).catch(() => {});
       }
 
+      const savedId = typeof saved === 'string' ? saved : (saved?.id || '');
       await this.db.updateSmsListItem(item.id, {
         status: 'success',
         failCategory: '',
-        accountId: saved?.id || '',
-        accountName: saved?.name || desc.name || '',
+        accountId: savedId,
+        accountName: (typeof saved === 'object' && saved?.name) || desc.name || '',
         message: `入池成功${cookies.s_v_web_id ? '（同IP已采齐s_v_web_id）' : ''}`,
       });
       return { outcome: 'success', preMaxId };
@@ -764,6 +766,8 @@ class SmsListEngine {
       return { outcome: isRisk ? 'risk_blocked' : 'proxy_error', reason: msg, preMaxId };
     } finally {
       await client.close().catch(() => {});
+      // 必须显式关闭共享 Chrome 进程，否则 PassportClient.close() 不关浏览器导致 Windows EBUSY 锁目录+进程堆叠
+      await closeSharedTransport(tempProfileDir).catch(() => {});
       // 延迟+重试清理临时 Chrome 缓存目录（避开 Windows EBUSY 文件锁，彻底杜绝 C 盘膨胀）
       await safeRemoveDir(tempProfileDir);
     }

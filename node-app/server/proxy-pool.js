@@ -575,13 +575,26 @@ class ProxyPool {
   async #fetchCandidatesFromPool(pool) {
     const url = String(pool?.apiUrl || '').trim();
     if (!url) throw new Error('未配置 API 提取链接');
-    const fetchOnce = async () => fetch(url, { signal: AbortSignal.timeout(10_000) });
+    const apiProxy = String(this.config?.apiProxy || '').trim();
+    const fetchOnce = async (useApiProxy) => {
+      if (useApiProxy && apiProxy) {
+        let agent = null;
+        try {
+          const { ProxyAgent } = require('undici');
+          agent = new ProxyAgent(apiProxy);
+          return await fetch(url, { dispatcher: agent, signal: AbortSignal.timeout(10_000) });
+        } finally {
+          if (agent && typeof agent.destroy === 'function') agent.destroy();
+        }
+      }
+      return fetch(url, { signal: AbortSignal.timeout(10_000) });
+    };
     let res;
     try {
-      res = await fetchOnce();
+      res = await fetchOnce(Boolean(apiProxy));
     } catch {
       await new Promise((r) => setTimeout(r, 1200));
-      res = await fetchOnce();
+      res = await fetchOnce(false);
     }
     const text = await res.text();
     if (isExhaustedProxyResponse(text)) {

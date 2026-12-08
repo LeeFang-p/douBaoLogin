@@ -64,13 +64,15 @@ export default function SubscriptionsPage() {
             <Space size={6}>
               <Button icon={<DownloadOutlined />} onClick={onExportDiscounts}>导出特惠 CSV</Button>
               <Popconfirm
-                title={selectedRowKeys.length > 0 ? `确认重扫已勾选的 ${selectedRowKeys.length} 个账号的会员与特惠？` : '未勾选账号，将全池重扫所有有效账号的会员与特惠，确认继续？'}
+                title={`确认重扫已勾选的 ${selectedRowKeys.length} 个账号的会员与特惠？`}
+                description="为防同 IP 高频请求触发风控，每次仅允许重扫手动勾选的账号（串行错峰 2.5~5s）"
                 okText="确认重扫"
                 cancelText="取消"
+                disabled={selectedRowKeys.length === 0}
                 onConfirm={onInspectAll}
               >
-                <Button type="primary" ghost loading={busy}>
-                  {selectedRowKeys.length > 0 ? `重扫已选 (${selectedRowKeys.length})` : '全池重扫特惠'}
+                <Button type="primary" ghost loading={busy} disabled={selectedRowKeys.length === 0}>
+                  {selectedRowKeys.length > 0 ? `重扫已选 (${selectedRowKeys.length})` : '请先勾选账号重扫'}
                 </Button>
               </Popconfirm>
               <Button icon={<ReloadOutlined />} loading={subQ.isFetching} onClick={() => subQ.refetch()}>刷新</Button>

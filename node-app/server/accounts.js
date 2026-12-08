@@ -380,8 +380,10 @@ class AccountStore {
   }
 
   #blank(extra = {}) {
+    const id = extra.id ? String(extra.id) : crypto.randomUUID().slice(0, 8);
     return {
-      id: crypto.randomUUID().slice(0, 8),
+      id,
+      accId: id,
       name: '',
       userId: '',
       secUid: '',
@@ -563,6 +565,13 @@ class AccountStore {
       await persist();
       return { ok: false, watermarkStatus: 'failed', genConfirmStatus: 'failed', error: '缺少 sessionid' };
     }
+    // 已确认完成去水印与内容生成确认的健康号直接短路跳过，避免 8 并发视频前同时齐射直连预检请求
+    if (acc.watermarkStatus === 'done' && acc.genConfirmStatus === 'done') {
+      return { ok: true, watermarkStatus: 'done', genConfirmStatus: 'done', expired: false, cached: true };
+    }
+    if (this.clusterManager && this.clusterManager.paceOutboundRequest) {
+      await this.clusterManager.paceOutboundRequest(1200);
+    }
     const st = await checkStatus(acc.cookies, { log: this.log });
     if (st.expired) {
       acc.watermarkStatus = 'expired';
@@ -690,7 +699,7 @@ class AccountStore {
         await closeSharedTransport(profileDir).catch(() => {});
         if (profileDir && this.profilesRoot && profileDir.startsWith(this.profilesRoot) && profileDir !== this.defaultProfileDir) {
           await new Promise((r) => setTimeout(r, 900));
-          await fsp.rm(profileDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 500 }).catch(() => {});
+          await fs.rm(profileDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 500 }).catch(() => {});
         }
       }
     }
@@ -805,14 +814,17 @@ class AccountStore {
     // 写一遍账号自己的 Cookie 文件，保证保活流程有落盘可读
     await fs.mkdir(this.cookieDir, { recursive: true });
     await fs.writeFile(this.#cookieFilePath(acc), `${JSON.stringify(acc.cookies, null, 2)}\n`, 'utf8');
-    await this.save();
-    if (bindInfo && this.db) {
+    if (bindInfo) {
       acc.boundNodeId = bindInfo.nodeId;
       acc.boundNodeName = bindInfo.nodeName;
       acc.boundAt = Date.now();
       acc.homeNodeId = bindInfo.nodeId;
       acc.homeNodeName = bindInfo.nodeName;
       acc.failoverActive = false;
+    }
+    // 仅增量保存当前账号，严禁全量 save() 覆盖其他节点在 PG 中刚更新的 sessionid / s_v_web_id
+    await this.saveOne(acc);
+    if (bindInfo && this.db) {
       await this.db.setDoubaoAccountNode(acc.id, bindInfo.nodeId, bindInfo.nodeName, { isFailover: false }).catch(() => {});
     }
     this.log(`[账号] 已登记账号：${acc.name || acc.id}（${this.accounts.length} 个${bindInfo ? `，绑定节点 ${bindInfo.nodeName}` : ''}）`);
@@ -858,7 +870,7 @@ class AccountStore {
     if (existing) {
       Object.assign(existing, { cookies: safeCookies, invalid: false, lastError: '' });
       if (cookieFile && !existing.cookieFile) existing.cookieFile = cookieFile;
-      if (!deferSave) await this.save();
+      if (!deferSave) await this.saveOne(existing);
       this.log(`[导入] 已合并已有账号「${existing.name || existing.id}」`);
       return { id: existing.id, merged: true };
     }
@@ -873,7 +885,7 @@ class AccountStore {
       profileDir: profileDir || '',
     });
     this.accounts.push(acc);
-    if (!deferSave) await this.save();
+    if (!deferSave) await this.saveOne(acc);
     this.log(`[导入] 新增账号「${name}」（sessionid 尾号 ${String(cookies.sessionid).slice(-8)}）`);
     return { id: acc.id, merged: false, account: acc };
   }

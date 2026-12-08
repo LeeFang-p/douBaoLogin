@@ -71,12 +71,20 @@ export default function NurturePage() {
           desc={`1,000+ 题库随机抽取 · 新号停 ${st.config?.warmupMinutes ?? 120} 分钟内随机聊 ${st.config?.warmupMinChats ?? 2}-${st.config?.warmupMaxChats ?? 4} 次 · 养好后靠做视频前闲聊复检`}
           action={
             <Space size={8} wrap>
-              <Switch
-                checked={Boolean(st.config?.nurtureAfterWarmup)}
-                checkedChildren="老号定时养开"
-                unCheckedChildren="老号仅做前复检"
-                onChange={(v) => toggleConfig({ nurtureAfterWarmup: v }, v ? '已开启老号日常定时养号' : '已切换为：养好后仅做视频前复检')}
-              />
+              <Popconfirm
+                title={st.config?.nurtureAfterWarmup ? '确认切换为「老号仅做前复检」？' : '确认开启「老号日常定时养号」？'}
+                description="将立即影响全集群所有已养好账号的后台对话策略"
+                okText="确认切换"
+                cancelText="取消"
+                onConfirm={() => {
+                  const v = !st.config?.nurtureAfterWarmup;
+                  toggleConfig({ nurtureAfterWarmup: v }, v ? '已开启老号日常定时养号' : '已切换为：养好后仅做视频前复检');
+                }}
+              >
+                <Button size="small">
+                  {st.config?.nurtureAfterWarmup ? '老号定时养：已开' : '老号仅做前复检'}
+                </Button>
+              </Popconfirm>
               <Popconfirm
                 title={st.config?.enabled ? '确认关闭全局自动养号？' : '确认开启全局自动养号？'}
                 description={st.config?.enabled ? '关闭后将暂停新号预热与老号定时串行养号' : '开启后将按串行间隔自动完成新号预热与日常养号'}

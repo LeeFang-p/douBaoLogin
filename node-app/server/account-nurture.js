@@ -162,7 +162,7 @@ class AccountNurtureService {
     for (const acc of this.accountStore.accounts || []) {
       if (!acc || acc.invalid || acc.disabled) continue;
       if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) continue;
-      const key = String(acc.accId || acc.userId || acc.id);
+      const key = String(acc.accId || acc.id || acc.userId);
       const blk = blocks[key];
       if (blk && Number(blk.blockedUntil || 0) > now && /风控|710022004|冷却/.test(String(blk.reason || ''))) {
         this.riskWatch.set(String(acc.id), Number(blk.blockedUntil));
@@ -508,7 +508,7 @@ class AccountNurtureService {
         qList.forEach((d) => { if (d && d.accountId) quotaMap.set(String(d.accountId), d); });
       }
       const accounts = allOwn.filter((a) => {
-        const key = String(a.accId || a.userId || a.id);
+        const key = String(a.accId || a.id || a.userId);
         const blk = blocks[key];
         if (blk && Number(blk.blockedUntil || 0) > now) return false;
         if (!force && this.isWarmingUp(a, now)) return false;
@@ -599,7 +599,7 @@ class AccountNurtureService {
       for (const acc of this.accountStore.accounts || []) {
         if (!acc || acc.invalid || acc.disabled) continue;
         if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) continue;
-        const key = String(acc.accId || acc.userId || acc.id);
+        const key = String(acc.accId || acc.id || acc.userId);
         const blk = blocks[key];
         if (blk && Number(blk.blockedUntil || 0) > now && /风控|710022004|risk-cooldown|冷却/.test(String(blk.reason || ''))) {
           this.riskWatch.set(String(acc.id), Number(blk.blockedUntil));
@@ -721,7 +721,7 @@ class AccountNurtureService {
 
       // 同步本机处于风控冷却/待复检的账号列表
       for (const acc of ownAccounts) {
-        const key = String(acc.accId || acc.userId || acc.id);
+        const key = String(acc.accId || acc.id || acc.userId);
         const blk = blocks[key];
         if (blk && Number(blk.blockedUntil || 0) > now && /风控|710022004|risk-cooldown|冷却/.test(String(blk.reason || ''))) {
           this.riskWatch.set(String(acc.id), Number(blk.blockedUntil));
@@ -782,7 +782,7 @@ class AccountNurtureService {
           qList.forEach((d) => { if (d && d.accountId) quotaMap.set(String(d.accountId), d); });
         }
         const dailyCands = ownAccounts.filter((a) => {
-          const key = String(a.accId || a.userId || a.id);
+          const key = String(a.accId || a.id || a.userId);
           const blk = blocks[key];
           if (blk && Number(blk.blockedUntil || 0) > now) return false;
           if (this.isWarmingUp(a, now)) return false;

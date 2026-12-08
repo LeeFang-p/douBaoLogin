@@ -3100,7 +3100,7 @@ app.post('/api/accounts/inspect-all', asyncRoute(async (req, res) => {
       failedCount += 1;
       results.push({ id: acc.id, name: acc.name, ok: false, error: e.message });
     }
-    if (i < list.length - 1) await new Promise((r) => setTimeout(r, 800 + Math.floor(Math.random() * 800)));
+    if (i < list.length - 1) await new Promise((r) => setTimeout(r, 2500 + Math.floor(Math.random() * 2500)));
   }
   _accountsQuotaCache.at = 0;
   res.json({

@@ -198,6 +198,7 @@ class ClusterScheduler {
           if (is25 && !prof?.canSeedance25) { reasonCounts.model += 1; return false; }
           if (!is25 && prof?.canSeedance25) { reasonCounts.model += 1; return false; }
           if ((accActiveCount.get(String(acc.id)) || 0) >= perAccCap) { reasonCounts.busy += 1; return false; }
+          if (this.nurture && this.nurture.busyAccounts && this.nurture.busyAccounts.has(String(acc.id))) { reasonCounts.busy += 1; return false; }
           if (this.nurture && this.nurture.isWarmingUp(acc, now)) { reasonCounts.warm += 1; return false; }
           if (this.nurture && this.nurture.isRiskCooldownPending && this.nurture.isRiskCooldownPending(acc.id, now)) { reasonCounts.cool += 1; return false; }
           if (this.health) {
@@ -211,7 +212,7 @@ class ClusterScheduler {
               if (lastV > 0 && (now - lastV) < minGapMs) { reasonCounts.gap += 1; return false; }
             }
           }
-          const blk = blocks[String(acc.accId || acc.userId || acc.id)];
+          const blk = blocks[String(acc.accId || acc.id || acc.userId)];
           if (blk && Number(blk.blockedUntil || 0) > now) { reasonCounts.cool += 1; return false; }
           const bNodeId = String(acc.boundNodeId || '');
           const slot = slotMap.get(bNodeId);
@@ -250,7 +251,7 @@ class ClusterScheduler {
           const slot = slotMap.get(String(acc.boundNodeId));
           const loadRatio = slot ? slot.used / Math.max(1, slot.cap) : 1;
           const h = this.health
-            ? this.health.compute({ acc, doubaoBlock: blocks[String(acc.accId || acc.userId || acc.id)] })
+            ? this.health.compute({ acc, doubaoBlock: blocks[String(acc.accId || acc.id || acc.userId)] })
             : { score: 80, riskCount7d: 0 };
           const hasRiskHistory = Number(h.riskCount7d || 0) > 0;
           const canvasExhausted = chainMode === 'canvas-first'

@@ -109,7 +109,7 @@ const STAGE_ORDER = ['queued', 'script', 'prepare', 'generating', 'post', 'revie
 const NEXT = {
   unassigned: ['queued', 'waiting', 'failed'],
   queued: ['unassigned', 'script', 'waiting', 'failed'],
-  waiting: ['unassigned', 'script', 'queued', 'failed'],
+  waiting: ['unassigned', 'script', 'queued', 'generating', 'failed'],
   script: ['prepare', 'failed'],
   prepare: ['generating', 'failed'],
   generating: ['post', 'review', 'failed'],

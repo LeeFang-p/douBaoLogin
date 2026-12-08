@@ -314,7 +314,7 @@ export default function BatchSmsPage() {
           icon={<ThunderboltOutlined />}
           title="多渠道批量接码"
           desc="支持多接码渠道独立配置与扩展；新入池账号默认按集群各节点剩余容量自动均衡落地"
-          extra={
+          action={
             <Space>
               <Button
                 size="small"

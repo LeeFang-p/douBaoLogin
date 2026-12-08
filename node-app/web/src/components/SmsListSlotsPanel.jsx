@@ -94,11 +94,20 @@ export default function SmsListSlotsPanel({ nodes = [] }) {
 
   const nodeOptions = useMemo(
     () =>
-      nodes.map((n) => ({
-        value: n.nodeId,
-        label: `${n.nodeName || n.nodeId}（有效 ${n.boundAccountCount || 0} / ${n.status === 'online' ? '在线' : '离线'}）`,
-        boundCount: Number(n.boundAccountCount || 0),
-      })),
+      nodes.map((n) => {
+        const cap = Number(n.maxAccounts || 0);
+        const used = Number(n.boundAccountCount || 0);
+        const full = cap > 0 && used >= cap;
+        const offline = n.status !== 'online';
+        const disabled = offline || !n.enabled || full;
+        const tag = offline ? '离线' : !n.enabled ? '已停用' : full ? '已满' : '在线';
+        return {
+          value: n.nodeId,
+          label: `${n.nodeName || n.nodeId}（${used}${cap > 0 ? `/${cap}` : ''} · ${tag}）`,
+          boundCount: used,
+          disabled,
+        };
+      }),
     [nodes],
   );
 

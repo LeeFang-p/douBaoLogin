@@ -508,17 +508,16 @@ class AccountInspector {
   }
 
   /** 启动 30 分钟周期的会员状态轻量同步（拟人化严格串行 + 随机 2~5s 错峰，仅扫描本机绑定号）。 */
-  /** 启动 60 分钟周期的会员状态轻量同步（拟人化严格串行 + TTL 跳扫 + 连续限流熔断）。 */
-  startMembershipSync({ accountStore, clusterManager = null, intervalMs = 60 * 60 * 1000 } = {}) {
+  /** 启动 6 小时周期的会员状态轻量同步（按单号加锁防止占死串行通道 + 5h TTL 跳扫 + 连续限流熔断）。 */
+  startMembershipSync({ accountStore, clusterManager = null, intervalMs = 6 * 60 * 60 * 1000 } = {}) {
     if (accountStore) this.accountStore = accountStore;
     if (clusterManager) this.clusterManager = clusterManager;
     if (this.memberSyncTimer) clearInterval(this.memberSyncTimer);
-    const FRESH_TTL_MS = 45 * 60 * 1000; // 45 分钟内刚同步过则跳过，避免高频直连刷接口
+    const FRESH_TTL_MS = 5 * 60 * 60 * 1000; // 5 小时内刚同步过则跳过，大幅削减单 IP 每日直连请求频次
     const MAX_CONSECUTIVE_FAILS = 3;
     const runSync = async () => {
       if (this.sweeping || !accountStore) return;
       if (clusterManager && !clusterManager.isEnabled()) return;
-      await this.#runSerial('membership_sync_round', async () => {
       const now = Date.now();
       const list = (accountStore.accounts || []).filter((a) => {
         if (!a || a.invalid || a.disabled || !a.cookies?.sessionid) return false;
@@ -530,15 +529,19 @@ class AccountInspector {
         return true;
       });
       if (!list.length) return;
-      const minMs = Math.max(2, Number(clusterManager?.config?.inspectDelayMinSec) || 3) * 1000;
-      const maxMs = Math.max(minMs, Number(clusterManager?.config?.inspectDelayMaxSec || 7) * 1000);
+      const minMs = Math.max(3, Number(clusterManager?.config?.inspectDelayMinSec) || 4) * 1000;
+      const maxMs = Math.max(minMs, Number(clusterManager?.config?.inspectDelayMaxSec || 9) * 1000);
       let consecutiveFails = 0;
       for (let i = 0; i < list.length; i += 1) {
-        if (clusterManager && clusterManager.paceOutboundRequest) {
-          await clusterManager.paceOutboundRequest(1500);
-        }
+        if (clusterManager && !clusterManager.isEnabled()) break;
         try {
-          await this.syncMembershipOne(list[i]);
+          // 仅按单号持有串行锁，允许远程指令 / 风控复检 / 养号在两号之间正常插队，绝不锁死 20+ 分钟
+          await this.#runSerial('membership_sync_one', async () => {
+            if (clusterManager && clusterManager.paceOutboundRequest) {
+              await clusterManager.paceOutboundRequest(1500);
+            }
+            await this.syncMembershipOne(list[i]);
+          });
           consecutiveFails = 0;
         } catch (err) {
           consecutiveFails += 1;
@@ -551,9 +554,8 @@ class AccountInspector {
           await new Promise((r) => setTimeout(r, minMs + Math.floor(Math.random() * (maxMs - minMs + 1))));
         }
       }
-      });
     };
-    this.memberSyncTimer = setInterval(runSync, Math.max(15 * 60 * 1000, intervalMs));
+    this.memberSyncTimer = setInterval(runSync, Math.max(60 * 60 * 1000, intervalMs));
     if (typeof this.memberSyncTimer.unref === 'function') this.memberSyncTimer.unref();
   }
 
@@ -572,7 +574,7 @@ class AccountInspector {
     for (let i = 0; i < valid.length; i += 1) {
       const acc = valid[i];
       try {
-        const profile = await this.inspectAccount(acc);
+        const profile = await this.#runSerial('inspect_one', () => this.inspectAccount(acc));
         results.push({ id: acc.id, name: acc.name || acc.id, ok: true, profile });
         consecutiveFails = 0;
       } catch (e) {
@@ -659,13 +661,12 @@ class AccountInspector {
       );
       if (!list.length) return;
       this.sweeping = true;
-      await this.#runSerial('daily_sweep', async () => {
       try {
         if (clusterManager && clusterManager.paceOutboundRequest) {
           await clusterManager.paceOutboundRequest(2000);
         }
-        const minDelayMs = Math.max(2, Number(clusterManager?.config?.inspectDelayMinSec) || 3) * 1000;
-        const maxDelayMs = Math.max(minDelayMs, Number(clusterManager?.config?.inspectDelayMaxSec || 6) * 1000);
+        const minDelayMs = Math.max(3, Number(clusterManager?.config?.inspectDelayMinSec) || 4) * 1000;
+        const maxDelayMs = Math.max(minDelayMs, Number(clusterManager?.config?.inspectDelayMaxSec || 8) * 1000);
         const minAgeMs = onlyUnchecked ? 0 : 10 * 3600 * 1000;
         const { summary } = await this.inspectBatch(list, { onlyUnchecked, minAgeMs, minDelayMs, maxDelayMs, maxConsecutiveFails: 3 });
         if (summary.total > 0) {
@@ -680,7 +681,6 @@ class AccountInspector {
       } finally {
         this.sweeping = false;
       }
-      });
     };
     this.initSweepTimer = setTimeout(() => runSweep(true), 90_000);
     if (typeof this.initSweepTimer.unref === 'function') this.initSweepTimer.unref();

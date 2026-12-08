@@ -13,7 +13,17 @@ const HEALTH_STATS_KEY = 'account_health_stats';
 const SEVEN_DAYS_MS = 7 * 86_400_000;
 const THREE_DAYS_MS = 3 * 86_400_000;
 
-const PROTECTED_FILES = new Set(['exec-pool-heartbeat.json', 'exec-pool.lock', 'run-counts.json']);
+const PROTECTED_FILES = new Set([
+  'exec-pool-heartbeat.json',
+  'exec-pool.lock',
+  'exec-pool-config.json',
+  'run-counts.json',
+  'video-recover-pending.json',
+  'video-render-fails.json',
+  'doubao_accounts.json',
+  'feishu_sessions.json',
+  'login_records.json',
+]);
 
 async function cleanOldFilesInDir(dir, maxAgeMs, { recursive = false, skipDirs = [] } = {}) {
   if (!dir || maxAgeMs <= 0) return 0;

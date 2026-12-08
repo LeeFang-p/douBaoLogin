@@ -1122,7 +1122,11 @@ function MainWorkspace({ authUser, onLogout }) {
 
   const onLogin = async (values) => {
     setBusy('login');
-    reset();
+    // 严禁在此调用 reset()（reset 会调 /api/login/cancel 销毁刚发码的会话并触发 2156 风控）
+    setLogs([]);
+    setResult(null);
+    setError(null);
+    setAccounts(null);
     const payload = {
       ...readOptions(values),
       code: values.code,
@@ -2585,11 +2589,11 @@ function MainWorkspace({ authUser, onLogout }) {
           ) : view === 'api-docs' ? (
             <ApiDocsPage />
           ) : view === 'cluster-nodes' ? (
-            <ClusterSettings mode="nodes" />
+            <ClusterSettings key="cluster-nodes" mode="nodes" />
           ) : view === 'cluster-commands' ? (
             <ClusterCommandsPage />
           ) : view === 'settings-cluster' ? (
-            <ClusterSettings mode="config" />
+            <ClusterSettings key="settings-cluster" mode="config" />
           ) : view === 'accounts' ? (
             <AccountsPage onOpenImport={() => setCkImportOpen(true)} />
           ) : view === 'settings' ? (

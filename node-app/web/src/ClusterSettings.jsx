@@ -54,7 +54,7 @@ export default function ClusterSettings({ mode = 'all' }) {
     load();
     const t = setInterval(load, 15_000);
     return () => clearInterval(t);
-  }, []);
+  }, [mode]);
 
   const patchNode = async (nodeId, patch, tip = '节点配置已更新') => {
     try {
@@ -316,13 +316,16 @@ export default function ClusterSettings({ mode = 'all' }) {
       render: (_, n) => (
         <Space size={6} wrap>
           {n.displayStatus === 'circuit_open' && (
-            <Button
-              size="small"
-              type="primary"
-              danger
-              onClick={async () => {
+            <Popconfirm
+              title={`确认提前解除「${n.nodeName}」的 IP 熔断？`}
+              description="若该服务器 IP 仍在豆包风控期内，提前解除可能继续触发风控"
+              okText="确认解除"
+              cancelText="取消"
+              onConfirm={async () => {
                 try {
-                  await api(`/api/cluster/nodes/${encodeURIComponent(n.nodeId)}/clear-circuit`, { method: 'POST' });
+                  const res = await fetch(`/api/cluster/nodes/${encodeURIComponent(n.nodeId)}/clear-circuit`, { method: 'POST' });
+                  const out = await res.json();
+                  if (!out.ok) throw new Error(out.error || '解除熔断失败');
                   message.success(`已解除「${n.nodeName}」IP 熔断`);
                   load();
                 } catch (e) {
@@ -330,8 +333,10 @@ export default function ClusterSettings({ mode = 'all' }) {
                 }
               }}
             >
-              解除熔断
-            </Button>
+              <Button size="small" type="primary" danger>
+                解除熔断
+              </Button>
+            </Popconfirm>
           )}
           {n.online && n.enabled && (
             <Button
@@ -362,7 +367,7 @@ export default function ClusterSettings({ mode = 'all' }) {
     },
   ];
 
-  const resourceAlerts = (data?.nodes || []).flatMap((n) => {
+  const resourceAlerts = (nodes || []).flatMap((n) => {
     if (n.displayStatus === 'offline') return [];
     const list = Array.isArray(n.hostInfo?.alerts) ? n.hostInfo.alerts : [];
     return list.map((a) => ({ ...a, nodeName: n.nodeName || n.nodeId }));
@@ -576,7 +581,9 @@ export default function ClusterSettings({ mode = 'all' }) {
             <Button
               onClick={async () => {
                 try {
-                  const r = await api('/api/system/cleanup', { method: 'POST' });
+                  const res = await fetch('/api/system/cleanup', { method: 'POST' });
+                  const r = await res.json();
+                  if (!r.ok) throw new Error(r.error || '资源回收失败');
                   const d = r.dbClean || {};
                   const dbN = (d.videoTasksDeleted || 0) + (d.batchTasksDeleted || 0) + (d.commandsDeleted || 0) + (d.quotaLedgerDeleted || 0) + (d.quotaBlocksDeleted || 0) + (d.sessionsDeleted || 0);
                   message.success(`资源回收完成：本机文件 ${r.localDeleted || 0} 个，内存状态 ${r.statsPruned || 0} 条，数据库记录 ${dbN} 条`);
