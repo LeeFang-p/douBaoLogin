@@ -298,10 +298,14 @@ class VideoGenerator {
     }
   }
 
-  /** 候选账号：task.accountId 优先；纯画布模式下过滤当日画布额度已耗尽账号。 */
+  /** 候选账号：task.accountId 优先；纯画布模式下要求真实 s_v_web_id 并过滤当日画布额度已耗尽账号。 */
   #filterCandidates(task, all, options = {}) {
     const valid = (all || []).filter((a) => {
       if (!a || !a.cookies || !a.cookies.sessionid || a.invalid || a.disabled) return false;
+      if (!options.forceAccountId) {
+        const svid = String(a.cookies.s_v_web_id || '').trim();
+        if (!svid || /^verify_\d+$/.test(svid)) return false;
+      }
       if (this.clusterManager && !options.forceAccountId && !this.clusterManager.isAccountOwnedBySelf(a)) {
         return false;
       }
@@ -426,11 +430,13 @@ class VideoGenerator {
         await store.fail(id, `强制账号 ${options.forceAccountId} 不存在或 cookie 已失效，无法提交渲染`);
         return;
       }
-      // 集群模式下若已分配账号在此刻不可用（刚耗尽画布额度/间隔未满/失效），立即退回待分配换号，禁止在本机睡 20 分钟卡死租约！
+      // 集群模式下若已分配账号在此刻不可用（刚耗尽画布额度/间隔未满/失效），立即退回待分配换号（不烧换号预算、5s 微退避防乒乓）！
       if (this.clusterManager?.config?.enabled && task.accountId && typeof store.returnToUnassigned === 'function') {
         await store.returnToUnassigned(id, {
           reason: `原分配账号 ${task.accountId} 当前暂不可用，自动退回重新派单`,
           failedAccountId: task.accountId,
+          countAsSwitch: false,
+          delayMs: 5000,
         });
         if (this.clusterScheduler) this.clusterScheduler.triggerNow();
         return;
@@ -462,6 +468,8 @@ class VideoGenerator {
           await store.returnToUnassigned(id, {
             reason: `原分配账号 ${task.accountId} 配额已耗尽，自动退回重新派单`,
             failedAccountId: task.accountId,
+            countAsSwitch: false,
+            delayMs: 5000,
           });
           if (this.clusterScheduler) this.clusterScheduler.triggerNow();
           return;
@@ -531,12 +539,32 @@ class VideoGenerator {
           if (!pre.ok || pre.expired) {
             this.log(`[video-gen] 预检未通过（去水印=${pre.watermarkStatus} 内容生成确认=${pre.genConfirmStatus}），跳过该账号`);
             lastError = `预检未通过：去水印=${pre.watermarkStatus} 内容生成确认=${pre.genConfirmStatus}`;
+            if (this.clusterManager?.config?.enabled && !options.forceAccountId && attempt === maxAttempts - 1 && typeof store.returnToUnassigned === 'function') {
+              await store.returnToUnassigned(id, {
+                reason: `账号 ${acc.name || acc.id} ${lastError}`,
+                failedAccountId: acc.id,
+                countAsSwitch: Boolean(pre.expired),
+                delayMs: 5000,
+              });
+              if (this.clusterScheduler) this.clusterScheduler.triggerNow();
+              return;
+            }
             failureCodes.push('preflight');
             continue;
           }
         } catch (e) {
           this.log(`[video-gen] 预检异常：${e.message}，跳过该账号`);
           lastError = `预检异常：${e.message}`;
+          if (this.clusterManager?.config?.enabled && !options.forceAccountId && attempt === maxAttempts - 1 && typeof store.returnToUnassigned === 'function') {
+            await store.returnToUnassigned(id, {
+              reason: `账号 ${acc.name || acc.id} ${lastError}`,
+              failedAccountId: acc.id,
+              countAsSwitch: false,
+              delayMs: 5000,
+            });
+            if (this.clusterScheduler) this.clusterScheduler.triggerNow();
+            return;
+          }
           failureCodes.push('preflight');
           continue;
         }
@@ -548,6 +576,16 @@ class VideoGenerator {
         if (!reservation.ok) {
           this.log(`[video-quota] ${task.taskKey} 跳过账号 ${acc.name || acc.id}：${reservation.message || reservation.reason}`);
           lastError = reservation.message || reservation.reason || '配额已用完';
+          if (this.clusterManager?.config?.enabled && !options.forceAccountId && attempt === maxAttempts - 1 && typeof store.returnToUnassigned === 'function') {
+            await store.returnToUnassigned(id, {
+              reason: `账号 ${acc.name || acc.id} 本地配额并发占满（${lastError}）`,
+              failedAccountId: acc.id,
+              countAsSwitch: false,
+              delayMs: 3000,
+            });
+            if (this.clusterScheduler) this.clusterScheduler.triggerNow();
+            return;
+          }
           failureCodes.push('quota_reserve');
           continue;
         }
@@ -635,8 +673,11 @@ class VideoGenerator {
 
         lastError = result.error || '未知错误';
         failureCodes.push(String(result.code || 'error'));
-        const priorTried = Array.isArray(task.triedAccounts) ? task.triedAccounts.length : 0;
-        const isPromptSuspectedRisk = result.code === 'risk' && priorTried >= 2;
+        const priorRiskList = Array.isArray(task.params?.extra?.riskTriedAccounts)
+          ? task.params.extra.riskTriedAccounts
+          : [];
+        const priorRiskCount = priorRiskList.filter((aid) => String(aid) !== String(acc.id)).length;
+        const isPromptSuspectedRisk = result.code === 'risk' && priorRiskCount >= 2;
         let riskStreak = 0;
         if (this.healthTracker) {
           // 仅非额度墙类错误计入健康度负反馈（正常用完每日 2 条额度不扣账号健康分）
@@ -653,7 +694,7 @@ class VideoGenerator {
           await this.clusterManager.recordNodeRisk(acc.boundNodeId, acc.id).catch(() => {});
         }
         if (isPromptSuspectedRisk) {
-          this.log(`[video-gen] ⚠️ ${task.taskKey} 已连续 ${priorTried + 1} 个不同号触发风控，高度疑似提示词/素材问题，不记节点 IP 熔断`);
+          this.log(`[video-gen] ⚠️ ${task.taskKey} 已连续 ${priorRiskCount + 1} 个不同号真实触发风控，高度疑似提示词/素材问题，不记节点 IP 熔断`);
         }
         // 每次失败落盘：完整请求 + 失败原因 + 命中特征，供补充分支路径。
         await this.#logFailure(store, task, acc, { ...result, channel: 'canvas' }, attempt);
@@ -736,8 +777,11 @@ class VideoGenerator {
         if (isModerationFail) {
           moderationFails += 1;
           this.log(`[video-gen] 账号 ${acc.name || acc.id} 触发内容/渲染审核失败（${result.code}，第 ${moderationFails}/2 次，不计风控不封号）：${String(result.rawError || result.error || '').slice(0, 300)}`);
-          const priorTriedMod = Array.isArray(task.triedAccounts) ? task.triedAccounts.length : 0;
-          if (moderationFails >= 2 || priorTriedMod >= 1) {
+          const priorModList = Array.isArray(task.params?.extra?.modTriedAccounts)
+            ? task.params.extra.modTriedAccounts
+            : [];
+          const priorModCount = priorModList.filter((aid) => String(aid) !== String(acc.id)).length;
+          if (moderationFails >= 2 || priorModCount >= 1) {
             const rawDetail = String(result.rawError || lastError || '').slice(0, 1500);
             const rawSuffix = rawDetail ? `｜原始报错=${rawDetail}` : '';
             await store.fail(id, `内容未通过审核，请更换参考素材或提示词后重新提交。${rawSuffix}`);
@@ -796,15 +840,20 @@ class VideoGenerator {
         if (this.clusterManager && this.clusterManager.config.autoReassignOnFailure && !options.forceAccountId) {
           const fresh = await store.get(id);
           const triedCount = Array.isArray(fresh?.triedAccounts) ? fresh.triedAccounts.length : 0;
+          const freshRiskCount = (Array.isArray(fresh?.params?.extra?.riskTriedAccounts) ? fresh.params.extra.riskTriedAccounts : [])
+            .filter((aid) => String(aid) !== String(acc.id)).length;
           const maxSwitches = Math.max(1, Number(this.clusterManager.config.maxAccountSwitches) || 5);
-          if (result.code === 'risk' && triedCount >= 2) {
-            await store.fail(id, `连续 ${triedCount + 1} 个不同健康号均触发风控（疑似提示词或素材本身触发网关风控），已止损不再消耗号池`);
+          if (result.code === 'risk' && freshRiskCount >= 2) {
+            await store.fail(id, `连续 ${freshRiskCount + 1} 个不同健康号均真实触发网关风控（疑似提示词或素材本身异常），已止损不再消耗号池`);
             return;
           }
           if (triedCount + 1 < maxSwitches) {
             await store.returnToUnassigned(id, {
               reason: `账号 ${acc.name || acc.id} 触发 ${result.code}（${String(lastError).slice(0, 80)}）`,
               failedAccountId: acc.id,
+              countAsSwitch: true,
+              isRisk: result.code === 'risk',
+              isModeration: isModerationFail,
             });
             if (this.clusterScheduler) this.clusterScheduler.triggerNow();
             return;
@@ -981,8 +1030,12 @@ class VideoGenerator {
     const cookiePayload = { ...(acc.cookies || {}) };
     if (acc.device_id && !cookiePayload.device_id) cookiePayload.device_id = String(acc.device_id);
     if (acc.web_id && !cookiePayload.web_id) cookiePayload.web_id = String(acc.web_id);
-    const resolvedFp = String(cookiePayload.s_v_web_id || cookiePayload.fp || acc.fp || '').trim();
-    if (resolvedFp) cookiePayload.fp = resolvedFp;
+    const genuineSvid = String(cookiePayload.s_v_web_id || '').trim();
+    if (genuineSvid && !/^verify_\d+$/.test(genuineSvid)) {
+      cookiePayload.fp = genuineSvid;
+    } else {
+      delete cookiePayload.fp;
+    }
     await fsp.writeFile(cookieFile, JSON.stringify(cookiePayload), 'utf8');
     await fsp.writeFile(progressFile, JSON.stringify({ phase: 'starting', elapsed: 0 }), 'utf8');
     // 清掉可能残留的旧结果
@@ -1012,10 +1065,18 @@ class VideoGenerator {
         '--proxy', 'direct',
         '--no-precheck',
       );
-      if (acc.phone && this.deviceProfileStore) {
-        await this.deviceProfileStore.ensurePhoneLocal(acc.phone).catch(() => {});
+      let fpFile = '';
+      if (this.deviceProfileStore) {
+        if (typeof this.deviceProfileStore.ensureAccountLocal === 'function') {
+          await this.deviceProfileStore.ensureAccountLocal(acc).catch(() => {});
+          fpFile = this.deviceProfileStore.resolveAccountPaths(acc).fingerprintPath || '';
+        } else if (acc.phone) {
+          await this.deviceProfileStore.ensurePhoneLocal(acc.phone).catch(() => {});
+        }
       }
-      const fpFile = acc.phone ? fingerprintFileFor(deviceFileForPhone(acc.phone)) : '';
+      if (!fpFile && /^1\d{10}$/.test(String(acc.phone || '').trim())) {
+        fpFile = fingerprintFileFor(deviceFileForPhone(String(acc.phone).trim()));
+      }
       if (fpFile && fs.existsSync(fpFile)) {
         args.push('--fp-file', fpFile);
       }
@@ -1186,25 +1247,12 @@ class VideoGenerator {
         const rawDisk = await fsp.readFile(cookieFile, 'utf8');
         const parsedDisk = JSON.parse(rawDisk);
         const diskCookies = parsedDisk && typeof parsedDisk.cookies === 'object' ? parsedDisk.cookies : parsedDisk;
-        if (diskCookies && typeof diskCookies === 'object' && acc && acc.cookies) {
-          let changed = false;
-          for (const [k, v] of Object.entries(diskCookies)) {
-            if (!k || v === undefined || v === null || v === '') continue;
-            if (String(acc.cookies[k] || '') !== String(v)) {
-              acc.cookies[k] = v;
-              changed = true;
-            }
-          }
-          if (acc.cookies.s_v_web_id && acc.cookies.fp !== acc.cookies.s_v_web_id) {
-            acc.cookies.fp = String(acc.cookies.s_v_web_id);
-            changed = true;
-          }
-          if (changed && this.accounts && typeof this.accounts.saveOne === 'function') {
+        if (diskCookies && typeof diskCookies === 'object' && acc && this.accounts) {
+          if (typeof this.accounts.patchCookiesOnly === 'function') {
+            await this.accounts.patchCookiesOnly(acc, diskCookies, { persistDisk: true }).catch(() => {});
+          } else if (acc.cookies && typeof this.accounts.saveOne === 'function') {
+            Object.assign(acc.cookies, diskCookies);
             await this.accounts.saveOne(acc).catch(() => {});
-            if (this.accounts.cookieDir && acc.cookieFile) {
-              const persistPath = path.join(this.accounts.cookieDir, path.basename(acc.cookieFile));
-              await fsp.writeFile(persistPath, `${JSON.stringify(acc.cookies, null, 2)}\n`, 'utf8').catch(() => {});
-            }
           }
         }
       } catch { /* 临时文件不存在或损坏则忽略 */ }
@@ -1262,6 +1310,7 @@ class VideoGenerator {
       ossUrl,
       ossKey: result.ossKey || '',
       ossExpiresAt: Number(result.ossExpiresAt) || 0,
+      ossCoverUrl: result.ossCoverUrl || '',
       coverPath: result.coverPath,
       width: result.width,
       height: result.height,

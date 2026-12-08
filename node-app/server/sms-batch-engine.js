@@ -13,6 +13,7 @@
 const path = require('node:path');
 const fsp = require('node:fs/promises');
 const { PassportClient } = require('./passport');
+const { closeSharedTransport } = require('./browser-transport');
 const { deviceFileForPhone } = require('./device');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -374,10 +375,9 @@ class SmsBatchEngine {
         throw new Error(`该手机号已绑定多个豆包号（${(result.accounts || []).length} 个），跳过入库`);
       }
 
-      // 7. 预热豆包网页端提取真实三元组并落库绑定到目标机器
+      // 7. 预热豆包网页端提取真实三元组并落库绑定到目标机器（直接复用网页登录返回的 result.user，不再混打桌面端 info 接口）
       await setStage('saving_account', `登录成功，正在落库到「${reservedNode.nodeName}」...`);
-      let info = null;
-      try { info = await client.fetchAccountInfo(); } catch { /* ignore */ }
+      const info = null;
       let webTriplet = {};
       try {
         const nav = client.browser || client.transport;
@@ -457,7 +457,11 @@ class SmsBatchEngine {
       this.abortControllers.delete(job.id);
       if (reservedNode?.nodeId) this.#releaseTargetNode(reservedNode.nodeId);
       if (client) await client.close().catch(() => {});
-      if (profileDir) await fsp.rm(profileDir, { recursive: true, force: true }).catch(() => {});
+      if (profileDir) {
+        await closeSharedTransport(profileDir).catch(() => {});
+        await sleep(900);
+        await fsp.rm(profileDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 400 }).catch(() => {});
+      }
     }
   }
 

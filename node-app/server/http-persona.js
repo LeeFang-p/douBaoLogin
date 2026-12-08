@@ -126,6 +126,32 @@ const WEB_UA =
 const WEB_SEC_CH_UA = `"Chromium";v="${WEB_CHROME_MAJOR}", "Not-A.Brand";v="99", "Google Chrome";v="${WEB_CHROME_MAJOR}"`;
 const WEB_PC_VERSION = '3.48.5';
 
+const INTERNAL_COOKIE_META_KEYS = new Set([
+  'device_id',
+  'web_id',
+  'fp',
+  '_device_id',
+  '_web_id',
+  'ua',
+  'chromeMajor',
+  'chrome_major',
+]);
+
+/** 判断是否为本地内部元数据键（严禁拼入 HTTP Cookie 头或注入浏览器 Cookie）。 */
+function isInternalCookieKey(name) {
+  const k = String(name || '').trim();
+  return !k || k.startsWith('_') || INTERNAL_COOKIE_META_KEYS.has(k);
+}
+
+/** 统一组装干净的 HTTP Cookie 请求头，自动剔除一切内部元数据键。 */
+function formatCookiesHeader(cookies) {
+  if (!cookies || typeof cookies !== 'object') return '';
+  return Object.entries(cookies)
+    .filter(([k, v]) => !isInternalCookieKey(k) && v !== null && v !== undefined && String(v) !== '')
+    .map(([k, v]) => `${k}=${typeof v === 'object' ? (v.value ?? '') : v}`)
+    .join('; ');
+}
+
 function buildDoubaoHeaders({
   cookie = '',
   origin = 'https://www.doubao.com',
@@ -171,19 +197,23 @@ function absorbSetCookies(resp, cookieMap) {
   }
   const updatedKeys = [];
   for (const line of rawList) {
-    const semi = String(line || '').indexOf(';');
-    const pair = (semi >= 0 ? String(line).slice(0, semi) : String(line)).trim();
+    const rawStr = String(line || '');
+    const semi = rawStr.indexOf(';');
+    const pair = (semi >= 0 ? rawStr.slice(0, semi) : rawStr).trim();
     const eq = pair.indexOf('=');
     if (eq <= 0) continue;
     const name = pair.slice(0, eq).trim();
     const value = pair.slice(eq + 1).trim();
-    if (!name || !value) continue;
+    if (isInternalCookieKey(name)) continue;
+    if (/expires=thu,\s*01\s*jan\s*1970/i.test(rawStr) || /max-age=0\b/i.test(rawStr)) continue;
+    if (!value) continue;
     if (String(cookieMap[name] || '') !== value) {
       cookieMap[name] = value;
       updatedKeys.push(name);
     }
   }
-  return { changed: updatedKeys.length > 0, updatedKeys };
+  const coreRotated = updatedKeys.some((k) => ['sessionid', 'sessionid_ss', 'sid_guard', 's_v_web_id'].includes(k));
+  return { changed: updatedKeys.length > 0, coreRotated, updatedKeys };
 }
 
 /**
@@ -212,6 +242,9 @@ module.exports = {
   WEB_UA,
   WEB_SEC_CH_UA,
   WEB_PC_VERSION,
+  INTERNAL_COOKIE_META_KEYS,
+  isInternalCookieKey,
+  formatCookiesHeader,
   buildDoubaoHeaders,
   absorbSetCookies,
   makeValidVerifyFp,

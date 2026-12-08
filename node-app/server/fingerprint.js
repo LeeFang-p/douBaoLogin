@@ -234,13 +234,7 @@ function loadProfile(ref, opts = {}) {
   try {
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (raw && raw.seed && raw.profile && raw.profile.seedVersion === PROFILE_VERSION) {
-      // 宿主屏幕可能换了（笔记本外接显示器），只在旧画像明显大于宿主时收窄
-      const host = opts.hostScreen;
-      if (host && host.width && raw.profile.screen.width > host.width + 1) {
-        const profile = buildProfile(raw.seed, { ...opts });
-        saveProfile(file, raw.seed, profile);
-        return { seed: raw.seed, profile, created: false, resized: true, file, profileDir };
-      }
+      // 已落盘画像严格只读权威：绝不因云服务器无显卡/低分辨率宿主屏幕（如 1024x768）篡改注册时的屏幕与硬件指纹
       return { seed: raw.seed, profile: raw.profile, created: false, file, profileDir };
     }
   } catch {

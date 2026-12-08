@@ -15,7 +15,7 @@
  * 用 Node 全局 fetch 直连即可，无需浏览器通道。
  */
 
-const { buildDoubaoHeaders, absorbSetCookies, chromeFetch } = require('./http-persona');
+const { buildDoubaoHeaders, absorbSetCookies, chromeFetch, formatCookiesHeader } = require('./http-persona');
 
 const BASE = 'https://www.doubao.com';
 const TIMEOUT_MS = 15000;
@@ -23,26 +23,48 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const jitter = (minMs, maxMs) => sleep(minMs + Math.floor(Math.random() * Math.max(1, maxMs - minMs + 1)));
 
 function cookiesToHeader(cookies) {
-  if (!cookies || typeof cookies !== 'object') return '';
-  return Object.entries(cookies)
-    .filter(([k, v]) => !['device_id', 'web_id', 'fp'].includes(k) && v !== null && v !== undefined && String(v) !== '')
-    .map(([k, v]) => `${k}=${typeof v === 'object' ? (v.value ?? '') : v}`)
-    .join('; ');
+  return formatCookiesHeader(cookies);
+}
+
+function buildWebQuery(cookies, opts = {}) {
+  const ck = cookies && typeof cookies === 'object' ? cookies : {};
+  const qs = new URLSearchParams({
+    version_code: '20800',
+    language: 'zh',
+    device_platform: 'web',
+    doubao_device_platform: 'web',
+    aid: '497858',
+    real_aid: '497858',
+    os: 'windows',
+    pc_version: '3.48.5',
+    doubao_pc_version: '3.48.5',
+    samantha_web: '1',
+    web_platform: 'browser',
+  });
+  const did = String(ck.device_id || opts.deviceId || '').trim();
+  const wid = String(ck.web_id || opts.webId || '').trim();
+  const svid = String(ck.s_v_web_id || opts.fp || '').trim();
+  if (did) qs.set('device_id', did);
+  if (wid) qs.set('web_id', wid);
+  if (svid && !/^verify_\d+$/.test(svid)) qs.set('fp', svid);
+  return qs.toString();
 }
 
 function makeHeaders(cookies) {
   return buildDoubaoHeaders({
     cookie: cookiesToHeader(cookies),
     origin: BASE,
-    referer: `${BASE}/`,
+    referer: `${BASE}/chat/`,
     secFetchSite: 'same-origin',
     contentType: 'application/json',
     extra: { 'agw-js-conv': 'str' },
   });
 }
 
-async function call(cookies, path, body, { log, retries = 2 } = {}) {
-  const url = BASE + path;
+async function call(cookies, apiPath, body, opts = {}) {
+  const { log, retries = 2 } = opts;
+  const sep = apiPath.includes('?') ? '&' : '?';
+  const url = `${BASE}${apiPath}${sep}${buildWebQuery(cookies, opts)}`;
   let resp = null;
   let lastErr = null;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
@@ -65,7 +87,7 @@ async function call(cookies, path, body, { log, retries = 2 } = {}) {
   }
   if (lastErr || !resp) {
     const detail = (lastErr && (lastErr.cause?.code || lastErr.cause?.message || lastErr.message)) || 'fetch failed';
-    if (log) log(`[去水印] 请求失败 ${path}（已重试 ${retries} 次）: ${detail}`);
+    if (log) log(`[去水印] 请求失败 ${apiPath}（已重试 ${retries} 次）: ${detail}`);
     return { ok: false, error: detail, code: null };
   }
   let json;
@@ -73,7 +95,7 @@ async function call(cookies, path, body, { log, retries = 2 } = {}) {
     json = await resp.json();
   } catch {
     const text = await resp.text().catch(() => '');
-    if (log) log(`[去水印] 非JSON响应 ${path}: HTTP ${resp.status} ${text.slice(0, 120)}`);
+    if (log) log(`[去水印] 非JSON响应 ${apiPath}: HTTP ${resp.status} ${text.slice(0, 120)}`);
     return { ok: false, error: `HTTP ${resp.status} 非JSON响应`, code: null };
   }
   const code = Number(json && json.code);

@@ -18,7 +18,23 @@ const path = require('node:path');
 function normalizePhone(phone) {
   let digits = String(phone || '').replace(/\D/g, '');
   if (digits.length === 13 && digits.startsWith('86')) digits = digits.slice(2);
-  return digits;
+  // 严格只接受完整 11 位大陆手机号，彻底杜绝 183******38 等脱敏号清洗成 5 位数字互相撞设备身份
+  return /^1\d{10}$/.test(digits) ? digits : '';
+}
+
+function normalizeProfileKey(keyOrPhone) {
+  const raw = String(keyOrPhone || '').trim();
+  if (!raw) return '';
+  if (/^acc_[A-Za-z0-9_-]{2,64}$/i.test(raw)) return raw;
+  return normalizePhone(raw);
+}
+
+function profileKeyForAccount(acc) {
+  if (!acc || typeof acc !== 'object') return '';
+  const phone = normalizePhone(acc.phone || '');
+  if (phone) return phone;
+  const rawId = String(acc.userId || acc.id || acc.accId || '').trim().replace(/[^A-Za-z0-9_-]/g, '');
+  return rawId ? `acc_${rawId}` : '';
 }
 
 function readJsonSafe(file) {
@@ -59,28 +75,42 @@ class DeviceProfileStore {
     this._schemaReady = true;
   }
 
-  devicePath(phone) {
-    const digits = normalizePhone(phone);
-    if (!digits) return '';
-    return path.join(this.devicesDir, `${digits}.json`);
+  profileKeyForAccount(acc) {
+    return profileKeyForAccount(acc);
   }
 
-  fingerprintPath(phone) {
-    const digits = normalizePhone(phone);
-    if (!digits) return '';
-    return path.join(this.devicesDir, `${digits}.fingerprint.json`);
+  devicePath(keyOrPhone) {
+    const key = normalizeProfileKey(keyOrPhone);
+    if (!key) return '';
+    return path.join(this.devicesDir, `${key}.json`);
+  }
+
+  fingerprintPath(keyOrPhone) {
+    const key = normalizeProfileKey(keyOrPhone);
+    if (!key) return '';
+    return path.join(this.devicesDir, `${key}.fingerprint.json`);
+  }
+
+  resolveAccountPaths(acc) {
+    const key = profileKeyForAccount(acc);
+    if (!key) return { key: '', devicePath: '', fingerprintPath: '' };
+    return {
+      key,
+      devicePath: this.devicePath(key),
+      fingerprintPath: this.fingerprintPath(key),
+    };
   }
 
   /**
-   * 将单个手机号本地 .doubao-devices 下的 device + fingerprint 同步到 PG。
+   * 将单个设备键（11 位手机号或 acc_<id>）本地 .doubao-devices 下的 device + fingerprint 同步到 PG。
    * 默认不覆盖 PG 里已有的非空记录（仅补全缺失字段），避免副节点新生成的假身份覆盖原始注册身份。
    */
-  async pushPhoneToDb(phone, { overwrite = false, sourceNode } = {}) {
-    const digits = normalizePhone(phone);
-    if (!digits || !this.db) return false;
+  async pushPhoneToDb(keyOrPhone, { overwrite = false, sourceNode } = {}) {
+    const key = normalizeProfileKey(keyOrPhone);
+    if (!key || !this.db) return false;
     await this.ensureSchema();
-    const dev = readJsonSafe(this.devicePath(digits));
-    const fp = readJsonSafe(this.fingerprintPath(digits));
+    const dev = readJsonSafe(this.devicePath(key));
+    const fp = readJsonSafe(this.fingerprintPath(key));
     if (!isNonEmptyObj(dev) && !isNonEmptyObj(fp)) return false;
 
     const now = Date.now();
@@ -97,7 +127,7 @@ class DeviceProfileStore {
            fingerprint_json = CASE WHEN $3::jsonb <> '{}'::jsonb THEN $3::jsonb ELSE dl_device_profiles.fingerprint_json END,
            source_node = CASE WHEN $4 <> '' THEN $4 ELSE dl_device_profiles.source_node END,
            updated_at = $5`,
-        [digits, devStr, fpStr, node, now],
+        [key, devStr, fpStr, node, now],
       );
     } else {
       await this.db.pool.query(
@@ -122,21 +152,27 @@ class DeviceProfileStore {
              THEN $5
              ELSE dl_device_profiles.updated_at
            END`,
-        [digits, devStr, fpStr, node, now],
+        [key, devStr, fpStr, node, now],
       );
     }
     return true;
   }
 
+  async pushAccountToDb(acc, opts = {}) {
+    const key = profileKeyForAccount(acc);
+    if (!key) return false;
+    return this.pushPhoneToDb(key, opts);
+  }
+
   /**
-   * 按需确保单个手机号的 device + fingerprint 已落盘到本地 .doubao-devices/。
+   * 按需确保单个设备键（手机号或 acc_<id>）的 device + fingerprint 已落盘到本地 .doubao-devices/。
    * 本地已齐全时零网络开销；本地缺任一份时从 PG 拉取并落盘。
    */
-  async ensurePhoneLocal(phone, { forcePull = false } = {}) {
-    const digits = normalizePhone(phone);
-    if (!digits || !this.db) return false;
-    const dPath = this.devicePath(digits);
-    const fPath = this.fingerprintPath(digits);
+  async ensurePhoneLocal(keyOrPhone, { forcePull = false } = {}) {
+    const key = normalizeProfileKey(keyOrPhone);
+    if (!key || !this.db) return false;
+    const dPath = this.devicePath(key);
+    const fPath = this.fingerprintPath(key);
     const hasLocalDev = !forcePull && isNonEmptyObj(readJsonSafe(dPath));
     const hasLocalFp = !forcePull && isNonEmptyObj(readJsonSafe(fPath));
     if (hasLocalDev && hasLocalFp) return true;
@@ -144,7 +180,7 @@ class DeviceProfileStore {
     await this.ensureSchema();
     const { rows } = await this.db.pool.query(
       `SELECT device_json, fingerprint_json FROM dl_device_profiles WHERE phone = $1`,
-      [digits],
+      [key],
     );
     if (!rows.length) return false;
     const row = rows[0];
@@ -161,6 +197,12 @@ class DeviceProfileStore {
     return wrote || (hasLocalDev && hasLocalFp);
   }
 
+  async ensureAccountLocal(acc, opts = {}) {
+    const key = profileKeyForAccount(acc);
+    if (!key) return false;
+    return this.ensurePhoneLocal(key, opts);
+  }
+
   /**
    * 扫描本地 .doubao-devices/ 全部文件批量推送至 PG（不覆盖已有权威记录）。
    */
@@ -173,17 +215,17 @@ class DeviceProfileStore {
     } catch {
       return { scanned: 0, pushed: 0 };
     }
-    const phones = new Set();
+    const keys = new Set();
     for (const name of entries) {
-      const m = name.match(/^(\d{11})(?:\.fingerprint)?\.json$/i);
-      if (m) phones.add(m[1]);
+      const m = name.match(/^(1\d{10}|acc_[A-Za-z0-9_-]{2,64})(?:\.fingerprint)?\.json$/i);
+      if (m) keys.add(m[1]);
     }
     let pushed = 0;
-    for (const phone of phones) {
-      const ok = await this.pushPhoneToDb(phone, { overwrite, sourceNode });
+    for (const key of keys) {
+      const ok = await this.pushPhoneToDb(key, { overwrite, sourceNode });
       if (ok) pushed += 1;
     }
-    return { scanned: phones.size, pushed };
+    return { scanned: keys.size, pushed };
   }
 
   /**
@@ -198,10 +240,10 @@ class DeviceProfileStore {
     await fsp.mkdir(this.devicesDir, { recursive: true });
     let writtenFiles = 0;
     for (const row of rows) {
-      const digits = normalizePhone(row.phone);
-      if (!digits) continue;
-      const dPath = this.devicePath(digits);
-      const fPath = this.fingerprintPath(digits);
+      const key = normalizeProfileKey(row.phone);
+      if (!key) continue;
+      const dPath = this.devicePath(key);
+      const fPath = this.fingerprintPath(key);
       if (isNonEmptyObj(row.device_json) && (forcePull || !isNonEmptyObj(readJsonSafe(dPath)))) {
         await fsp.writeFile(dPath, `${JSON.stringify(row.device_json, null, 2)}\n`, 'utf8');
         writtenFiles += 1;
@@ -227,4 +269,4 @@ class DeviceProfileStore {
   }
 }
 
-module.exports = { DeviceProfileStore, normalizePhone };
+module.exports = { DeviceProfileStore, normalizePhone, normalizeProfileKey, profileKeyForAccount };

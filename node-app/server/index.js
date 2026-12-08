@@ -293,20 +293,23 @@ const LOGIN_PROFILE_ROOT = path.join(PROJECT_ROOT, '.doubao-browser-profiles');
 async function makeClient({ proxy, timeout, cookies, phone }) {
   // 显式指定的代理优先；未指定时回落到页面配置的代理池
   const effective = String(proxy || '').trim() || (await proxyPool.acquire());
-  const digits = String(phone || '').replace(/\D/g, '');
+  let rawDigits = String(phone || '').replace(/\D/g, '');
+  if (rawDigits.length === 13 && rawDigits.startsWith('86')) rawDigits = rawDigits.slice(2);
+  const digits = /^1\d{10}$/.test(rawDigits) ? rawDigits : '';
   // 跨机登录/重登前优先从 PG 拉取该手机号权威设备身份与硬件画像
-  if (phone) await deviceProfileStore.ensurePhoneLocal(phone).catch(() => {});
-  // 每个手机号一个浏览器 profile：device_id、硬件画像、Cookie 都跟着这台「设备」走。
-  // 之前全池共用一个 profile（= 共用一个 device_id），一个号出事会连坐整个设备簇。
-  const profileDir = digits ? path.join(LOGIN_PROFILE_ROOT, `login-${digits}`) : BROWSER_PROFILE;
+  if (digits) await deviceProfileStore.ensurePhoneLocal(digits).catch(() => {});
+  // 每个有效 11 位手机号一个浏览器 profile；非完整手机号用独立随机临时目录防多号撞 profile
+  const profileDir = digits
+    ? path.join(LOGIN_PROFILE_ROOT, `login-${digits}`)
+    : path.join(LOGIN_PROFILE_ROOT, `login-tmp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
   return new PassportClient({
     proxy: effective,
     timeout: timeout || 20,
     cookies: cookies || undefined,
     transport: TRANSPORT,
     profileDir,
-    // 设备身份按手机号固定：发码 → 登录 → 保活 全程同一个 device_id
-    deviceFile: phone ? deviceFileForPhone(phone) || undefined : undefined,
+    // 设备身份按 11 位手机号固定：发码 → 登录 → 保活 全程同一个 device_id
+    deviceFile: digits ? deviceFileForPhone(digits) || undefined : undefined,
   });
 }
 
@@ -325,31 +328,11 @@ const keeper = new SessionKeeper({
 let keepalivePaused = process.env.DOUBAO_KEEPALIVE_PAUSED === '1';
 if (keepalivePaused) console.log('[保活] DOUBAO_KEEPALIVE_PAUSED=1，本次启动不自动巡检');
 
-// 旧版单账号续期也遵守白名单：只有默认 CK 属于豆包验证码直登时才启动，并同步绑定 deviceFile 与 PG 回写。
+// 旧版单账号桌面端 SessionKeeper（aid=582478 + 数字 fp）已整体退役：
+// 所有原生豆包账号统一由 AccountStore Web 温柔错峰续期（提前 10 天窗口 + 双域滑动续签 + 局部写库）托管，彻底消除双保活冲突。
 function startDefaultKeeperIfEligible() {
-  if (keepalivePaused) return false;
-  const defaultAcc = accountStore.list().find((acc) => acc.cookieFile === DEFAULT_COOKIE_FILE);
-  if (!defaultAcc) return false;
-  if (!isSmsKeepaliveAccount(defaultAcc)) {
-    console.log('[保活] 默认账号不是豆包验证码登录，跳过单账号会话续期');
-    return false;
-  }
-  if (defaultAcc.phone) {
-    keeper.deviceFile = deviceFileForPhone(defaultAcc.phone) || '';
-  }
-  keeper.onRefreshed = async ({ cookies, user }) => {
-    const rawAcc = (accountStore.accounts || []).find((a) => a && a.id === defaultAcc.id);
-    if (!rawAcc) return;
-    rawAcc.cookies = { ...(rawAcc.cookies || {}), ...(cookies || {}) };
-    rawAcc.lastKeepAliveAt = Date.now();
-    rawAcc.invalid = false;
-    rawAcc.lastError = '';
-    if (user?.name) rawAcc.name = user.name;
-    if (user?.userId) rawAcc.userId = String(user.userId);
-    await accountStore.saveOne(rawAcc);
-  };
-  keeper.start();
-  return true;
+  keeper.stop();
+  return false;
 }
 
 // ---------------- 系统用户登录鉴权（scrypt 密文 + HttpOnly Cookie 会话） ----------------
@@ -682,6 +665,8 @@ clusterManager.setIpChangeHandler(async ({ oldIp, newIp }) => {
   console.warn(`[集群安全] 本机出口 IP 从 ${oldIp} 变为 ${newIp}，已自动将本机绑定账号静默保护 ${protectMin} 分钟`);
 });
 accountStore.setClusterManager(clusterManager);
+accountStore.setHealthTracker(healthTracker);
+protocolMonitor.setLeaderChecker(() => Boolean(clusterManager && clusterManager.isLeader));
 
 // 自动养号与风控冷却到期自动闲聊复检调度器（仅操作本机绑定号，拟人化串行错峰）
 const accountNurture = new AccountNurtureService({
@@ -727,6 +712,7 @@ const videoGenerator = new VideoGenerator({
   logger: (line) => console.log(line),
 });
 const autoDrive = (task) => videoGenerator.maybeDrive(videoTasks, task);
+accountStore.setVideoBusyChecker(() => videoGenerator.running.size >= 2);
 
 app.use('/v1', createNewApiRouter({
   videoTasks,
@@ -798,29 +784,26 @@ clusterManager.init()
     if ((accountStore.accounts || []).some((a) => !a.boundNodeId)) {
       await accountStore.load().catch(() => {});
     }
-    const isVideoPeakBusy = () => videoGenerator.running.size >= 3;
+    const isVideoPeakBusy = () => videoGenerator.running.size >= 2;
     await accountInspector.init().catch(() => {});
     accountInspector.setClusterManager(clusterManager);
     accountInspector.startDailySweep({ accountStore, clusterManager, isVideoBusy: isVideoPeakBusy });
     accountInspector.startMembershipSync({ accountStore, clusterManager, isVideoBusy: isVideoPeakBusy });
-    // 周期性由“绑定节点自身”认领新分配到本机但尚未去水印的账号（仅处理本机绑定号，且入池满 30 秒后错峰执行）
+    // 周期性由“绑定节点自身”认领新分配到本机但尚未去水印的账号（遵守新号 2 小时静默期：满 95 分钟后低频错峰执行，且视频并发高峰自动让路）
     const wmPickupTimer = setInterval(() => {
-      if (!clusterManager.isEnabled()) return;
-      accountStore.setupWatermarkAll({ onlyPending: true, minAgeMs: 30_000 }).catch(() => {});
+      if (!clusterManager.isEnabled() || isVideoPeakBusy()) return;
+      accountStore.setupWatermarkAll({ onlyPending: true, minAgeMs: 95 * 60_000 }).catch(() => {});
     }, 10 * 60 * 1000);
     if (typeof wmPickupTimer.unref === 'function') wmPickupTimer.unref();
 
-    // 低频串行补采 & 自动复签 s_v_web_id（每 5 分钟至多处理 1 个本机绑定号，严格串行防并发）：
-    //   ① 优先级 1：缺失真实 s_v_web_id 的新号补采；
-    //   ② 优先级 2：命中 710022004 风控标记 svidResignNeeded 的号强制复签（同账号距上次复签至少间隔 2h）；
-    //   ③ 优先级 3：预防性周期复签（活跃号每 10 天低频轮换一次，且每 30 分钟至多预防性复签 1 个号，防长期运行凭证降权/吊销）。
+    // 低频串行补采 & 风控后按需复签 s_v_web_id（每 5 分钟至多处理 1 个本机绑定号，严格串行防并发）：
+    //   ① 优先级 1：缺失真实 s_v_web_id 的账号按需补采；
+    //   ② 优先级 2：真实命中 710022004 风控标记 svidResignNeeded 的账号冷却后复签（同号间隔 >= 2h）；
+    //   （已永久移除 10 天健康号预防性清空 Cookie 强刷，保护健康号原生共生凭证与住宅注册指纹不被无显卡云机覆盖）
     let svidBackfillBusy = false;
-    let lastPreventiveResignAt = 0;
-    const PREVENTIVE_RESIGN_AGE_MS = 10 * 24 * 3600 * 1000;
-    const PREVENTIVE_RESIGN_GAP_MS = 30 * 60 * 1000;
     const svidBackfillTimer = setInterval(async () => {
       if (svidBackfillBusy || !clusterManager.isEnabled()) return;
-      if (videoGenerator.running.size >= 3) return;
+      if (isVideoPeakBusy()) return;
       const now = Date.now();
       const ownActive = (accountStore.accounts || []).filter(
         (a) => a && !a.invalid && !a.disabled && a.cookies?.sessionid
@@ -829,37 +812,26 @@ clusterManager.init()
       );
       if (!ownActive.length) return;
 
-      // ① 缺 s_v_web_id 补采
-      let target = ownActive.find((a) => !a.cookies?.s_v_web_id);
+      // ① 缺真实 s_v_web_id 按需补采
+      let target = ownActive.find((a) => {
+        const svid = String(a.cookies?.s_v_web_id || '').trim();
+        return !svid || /^verify_\d+$/.test(svid);
+      });
       let force = false;
-      let reason = '';
+      let reason = '缺失s_v_web_id补采';
 
-      // ② 风控后自动强制复签
+      // ② 真实命中 710022004 网关风控且已过风控静默期的账号按需复签
       if (!target) {
         target = ownActive.find((a) => {
           const st = accountNurture.state?.[a.id];
           if (!st || !st.svidResignNeeded) return false;
+          if (accountNurture.isRiskCooldownPending && accountNurture.isRiskCooldownPending(a.id, now)) return false;
           const lastAt = Number(st.lastSvidRefreshAt || 0);
           return (now - lastAt) >= 2 * 3600 * 1000;
         });
         if (target) {
           force = true;
           reason = accountNurture.state?.[target.id]?.svidResignReason || '风控后自动复签';
-        }
-      }
-
-      // ③ 预防性 10 天周期低频复签（每 30 分钟至多 1 个，避开正在养号的账号）
-      if (!target && (now - lastPreventiveResignAt) >= PREVENTIVE_RESIGN_GAP_MS) {
-        target = ownActive.find((a) => {
-          if (accountNurture.busyAccounts?.has(String(a.id))) return false;
-          if (accountNurture.isWarmingUp?.(a, now)) return false;
-          const st = accountNurture.state?.[a.id];
-          const baseTs = Number(st?.lastSvidRefreshAt || a.createdAt || 0);
-          return baseTs > 0 && (now - baseTs) >= PREVENTIVE_RESIGN_AGE_MS;
-        });
-        if (target) {
-          force = true;
-          reason = '预防性周期复签(10d)';
         }
       }
 
@@ -874,7 +846,6 @@ clusterManager.init()
           if (db && typeof db.upsertAccountRuntimeField === 'function') {
             await db.upsertAccountRuntimeField(target.id, 'nurture', nextSt).catch(() => {});
           }
-          if (reason.startsWith('预防性')) lastPreventiveResignAt = Date.now();
         }
       } finally {
         svidBackfillBusy = false;
@@ -2304,7 +2275,9 @@ app.get(
         riskCoolingCount += 1;
         continue;
       }
-      if (isWarming || isRebindProtect) {
+      const svid = String(acc.cookies?.s_v_web_id || '').trim();
+      const missingSvid = !svid || /^verify_\d+$/.test(svid);
+      if (isWarming || isRebindProtect || missingSvid) {
         warmingUpCount += 1;
         continue;
       }
@@ -2514,8 +2487,10 @@ app.post(
 app.post(
   '/api/video-tasks/:id/retry',
   asyncRoute(async (req, res) => {
-    const task = await videoTasks.retry(req.params.id);
-    autoDrive(task); // 重试后重新自动跑全链路
+    const task = await videoTasks.retry(req.params.id, {
+      toUnassigned: Boolean(clusterManager?.config?.enabled),
+    });
+    autoDrive(task); // 集群模式下自动唤醒统一调度器重新分配健康节点与账号，单机下直接入队推进
     res.json({ ok: true, task });
   }),
 );
@@ -2614,15 +2589,24 @@ app.get(
   }),
 );
 
-// 批量保活：逐账号串行，返回每账号 [OK]/[失效] 结果（桌面版同款语义）
+// 批量保活：拟人错峰限流（单次上限 10~15 个，按临期优先排序，号间随机 4~8s 停顿 + 连续 3 次失败熔断）
 app.post(
   '/api/accounts/keepalive-all',
-  asyncRoute(async (_req, res) => {
+  asyncRoute(async (req, res) => {
     const results = [];
     const allAccounts = accountStore.list();
-    // 已失效的号不再参与批量保活（会话已死，探活必然 SESSION_INVALID，白跑）
-    const targets = allAccounts.filter((a) => !a.invalid && !a.disabled && isSmsKeepaliveAccount(a));
-    for (const acc of targets) {
+    const maxBatch = Math.min(15, Math.max(1, Number(req.body?.limit) || 10));
+    const eligibleTargets = allAccounts
+      .filter((a) => !a.invalid && !a.disabled && isSmsKeepaliveAccount(a, accountInspector))
+      .sort((a, b) => Number(a.nextDueAt || 0) - Number(b.nextDueAt || 0));
+    const targets = eligibleTargets.slice(0, maxBatch);
+    let consecutiveFails = 0;
+    let circuitTripped = false;
+    for (let i = 0; i < targets.length; i += 1) {
+      const acc = targets[i];
+      if (i > 0) {
+        await new Promise((r) => setTimeout(r, 4000 + Math.floor(Math.random() * 4000)));
+      }
       const logs = [];
       try {
         const status = await executeOnBoundNode(acc, 'keepalive', {}, () =>
@@ -2630,25 +2614,42 @@ app.post(
             log: (line) => logs.push(line),
           }),
         );
+        consecutiveFails = 0;
+        const innerStatus = status?.status || status;
         results.push({
-          id: acc.id, name: acc.name, ok: true,
-          statusText: status?.sessionValid ? '[OK]' : '[失效]',
-          sessionIdTail: status?.sessionIdTail || '', logs: (status?.logs || logs).slice(-20),
+          id: acc.id,
+          name: acc.name,
+          ok: true,
+          statusText: innerStatus?.sessionValid !== false ? '[OK]' : '[失效]',
+          sessionIdTail: innerStatus?.sessionIdTail || '',
+          logs: (status?.logs || logs).slice(-20),
         });
       } catch (err) {
+        consecutiveFails += 1;
         results.push({
-          id: acc.id, name: acc.name, ok: false,
-          statusText: '[失效]', message: err.message, logs: logs.slice(-20),
+          id: acc.id,
+          name: acc.name,
+          ok: false,
+          statusText: '[异常]',
+          message: err.message,
+          logs: logs.slice(-20),
         });
+        if (consecutiveFails >= 3) {
+          circuitTripped = true;
+          break;
+        }
       }
     }
     res.json({
       ok: true,
       summary: {
         total: results.length,
+        eligibleTotal: eligibleTargets.length,
+        batchLimit: maxBatch,
+        circuitTripped,
         success: results.filter((r) => r.ok).length,
         failed: results.filter((r) => !r.ok).length,
-        skipped: allAccounts.length - targets.length,
+        skipped: allAccounts.length - results.length,
       },
       results,
     });

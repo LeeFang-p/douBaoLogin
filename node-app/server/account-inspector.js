@@ -16,24 +16,43 @@
  * 持久化：以 JSON 映射存入 PostgreSQL dl_settings（key = 'account_profiles'），重启不丢失。
  */
 
-const { buildDoubaoHeaders, absorbSetCookies, chromeFetch } = require('./http-persona');
+const { buildDoubaoHeaders, absorbSetCookies, chromeFetch, formatCookiesHeader } = require('./http-persona');
 
 const SETTINGS_KEY = 'account_profiles';
 const STD_MONTHLY_NORMAL_FEN = 6800; // 标准版连续包月正常原价 ¥68.00
-const COMMERCE_QS = 'version_code=20800&language=zh&device_platform=web&doubao_device_platform=web&aid=497858&os=windows&real_aid=497858';
+const COMMERCE_QS = 'version_code=20800&language=zh&device_platform=web&doubao_device_platform=web&aid=497858&os=windows&real_aid=497858&pc_version=3.48.5&doubao_pc_version=3.48.5&samantha_web=1&web_platform=browser';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const jitter = (minMs, maxMs) => sleep(minMs + Math.floor(Math.random() * Math.max(1, maxMs - minMs + 1)));
 
 function cookieHeader(cookies) {
-  const obj = cookies && typeof cookies === 'object' ? cookies : {};
-  const parts = [];
-  for (const [k, v] of Object.entries(obj)) {
-    if (k === 'device_id' || k === 'web_id' || k === 'fp') continue;
-    if (v === null || v === undefined) continue;
-    const val = typeof v === 'object' ? (v.value ?? '') : String(v);
-    if (val !== '') parts.push(`${k}=${val}`);
+  return formatCookiesHeader(cookies);
+}
+
+function buildCommerceQs(cookies) {
+  const ck = cookies && typeof cookies === 'object' ? cookies : {};
+  const extra = new URLSearchParams();
+  if (ck.device_id) extra.set('device_id', String(ck.device_id));
+  if (ck.web_id) extra.set('web_id', String(ck.web_id));
+  const svid = String(ck.s_v_web_id || '').trim();
+  if (svid && !/^verify_\d+$/.test(svid)) extra.set('fp', svid);
+  const tail = extra.toString();
+  return tail ? `${COMMERCE_QS}&${tail}` : COMMERCE_QS;
+}
+
+function buildPassportWebInfoQs(cookies) {
+  const ck = cookies && typeof cookies === 'object' ? cookies : {};
+  const qs = new URLSearchParams({
+    aid: '497858',
+    account_sdk_source: 'web',
+    sdk_version: '2.2.12-beta.3',
+    language: 'zh',
+  });
+  const svid = String(ck.s_v_web_id || '').trim();
+  if (svid && !/^verify_\d+$/.test(svid)) {
+    qs.set('verifyFp', svid);
+    qs.set('fp', svid);
   }
-  return parts.join('; ');
+  return qs.toString();
 }
 
 function extractLowestPriceFen(card) {
@@ -318,6 +337,11 @@ class AccountInspector {
     const ck = cookieHeader(acc.cookies);
     const cookiesSnap = JSON.stringify(acc.cookies || {});
     const baseHeaders = buildDoubaoHeaders({ cookie: ck });
+    const commerceQs = buildCommerceQs(acc.cookies);
+    const passportCsrf = String(acc.cookies?.passport_csrf_token || acc.cookies?.passport_csrf_token_default || '').trim();
+    const passportHeaders = passportCsrf
+      ? { ...baseHeaders, 'x-tt-passport-csrf-token': passportCsrf }
+      : baseHeaders;
 
     // 1) 账号信息：看 data.mobile 区分原生豆包号 vs 飞书号 + data.user_create_time 获取豆包真实注册时间
     let doubaoMobile = '';
@@ -328,8 +352,8 @@ class AccountInspector {
     let fatalHttpStatus = 0;
     try {
       const { status, json: j1 } = await fetchJsonWithRetry(
-        'https://www.doubao.com/passport/account/info/v2/?aid=497858&account_sdk_source=web&language=zh',
-        { headers: baseHeaders },
+        `https://www.doubao.com/passport/account/info/v2/?${buildPassportWebInfoQs(acc.cookies)}`,
+        { headers: passportHeaders },
         2,
         acc.cookies,
       );
@@ -364,7 +388,7 @@ class AccountInspector {
     try {
       await jitter(400, 900);
       const { json: j2 } = await fetchJsonWithRetry(
-        `https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/?${COMMERCE_QS}`,
+        `https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/?${commerceQs}`,
         {
           method: 'POST',
           headers: { ...baseHeaders, 'Content-Type': 'application/json' },
@@ -395,7 +419,7 @@ class AccountInspector {
     try {
       await jitter(400, 900);
       const { json: j3 } = await fetchJsonWithRetry(
-        `https://www.doubao.com/alice/commerce/sale/trade/website_plans/?${COMMERCE_QS}`,
+        `https://www.doubao.com/alice/commerce/sale/trade/website_plans/?${commerceQs}`,
         {
           method: 'POST',
           headers: { ...baseHeaders, 'Content-Type': 'application/json' },
@@ -432,7 +456,11 @@ class AccountInspector {
     const prev = this.getProfile(acc.id);
     await this.setProfile(acc.id, profile);
     if (this.accountStore && JSON.stringify(acc.cookies || {}) !== cookiesSnap) {
-      await this.accountStore.saveOne(acc).catch(() => {});
+      if (typeof this.accountStore.patchCookiesOnly === 'function') {
+        await this.accountStore.patchCookiesOnly(acc, acc.cookies, { persistDisk: true }).catch(() => {});
+      } else {
+        await this.accountStore.saveOne(acc).catch(() => {});
+      }
     }
     const enriched = enrichProfile(profile);
     // 池迁移日志：2.0 Fast 池充值开通付费会员 → 自动进入 2.5 池；会员到期 → 自动迁回 2.0 Fast 池
@@ -459,9 +487,10 @@ class AccountInspector {
     const prev = this.getProfile(acc.id);
     if (!prev) return this.inspectAccount(acc);
     const ck = cookieHeader(acc.cookies);
+    const cookiesSnap = JSON.stringify(acc.cookies || {});
     const baseHeaders = buildDoubaoHeaders({ cookie: ck, contentType: 'application/json' });
     const { status, json: j2 } = await fetchJsonWithRetry(
-      `https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/?${COMMERCE_QS}`,
+      `https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/?${buildCommerceQs(acc.cookies)}`,
       { method: 'POST', headers: baseHeaders, body: JSON.stringify({ product_line: 'membership' }) },
       1,
       acc.cookies,
@@ -495,6 +524,9 @@ class AccountInspector {
       checkedAt: Date.now(),
     };
     await this.setProfile(acc.id, updated);
+    if (this.accountStore && JSON.stringify(acc.cookies || {}) !== cookiesSnap && typeof this.accountStore.patchCookiesOnly === 'function') {
+      await this.accountStore.patchCookiesOnly(acc, acc.cookies, { persistDisk: true }).catch(() => {});
+    }
     const enriched = enrichProfile(updated);
     if (!prev.canSeedance25 && enriched.canSeedance25) {
       this.log(
@@ -523,6 +555,7 @@ class AccountInspector {
       const list = (accountStore.accounts || []).filter((a) => {
         if (!a || a.invalid || a.disabled || !a.cookies?.sessionid) return false;
         if (clusterManager && !clusterManager.isAccountOwnedBySelf(a)) return false;
+        if (a.createdAt && (now - Number(a.createdAt)) < 95 * 60_000) return false;
         const prev = this.getProfile(a.id);
         if (prev && Number(prev.checkedAt || 0) > 0 && (now - Number(prev.checkedAt)) < FRESH_TTL_MS) {
           return false;
@@ -667,7 +700,7 @@ class AccountInspector {
       const list = (accountStore.accounts || []).filter(
         (a) => !a.disabled
           && (!clusterManager || clusterManager.isAccountOwnedBySelf(a))
-          && (!onlyUnchecked || !a.createdAt || (nowTs - Number(a.createdAt)) >= 120_000),
+          && (!a.createdAt || (nowTs - Number(a.createdAt)) >= 95 * 60_000),
       );
       if (!list.length) return;
       this.sweeping = true;

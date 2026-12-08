@@ -10,10 +10,14 @@
  *   3. 自动接入 /api/system/health 与工作台顶部告警栏，第一时间提醒升级协议或签名 SDK。
  */
 
-const { chromeFetch, WEB_UA } = require('./http-persona');
+const {
+  chromeFetch,
+  WEB_UA,
+  WEB_SEC_CH_UA,
+} = require('./http-persona');
 
-const WINDOW_MS = 30 * 60 * 1000;      // 30 分钟滑动窗口
-const PROBE_INTERVAL_MS = 12 * 3600_000; // 每 12 小时匿名探测一次官网公开页
+const WINDOW_MS = 30 * 60 * 1000;       // 30 分钟滑动窗口
+const PROBE_INTERVAL_MS = 24 * 3600_000; // 每 24 小时仅由 Leader 节点低频探测一次官网公开页
 const SETTING_KEY = 'protocol_monitor_baseline';
 
 class ProtocolMonitor {
@@ -25,6 +29,11 @@ class ProtocolMonitor {
     this.baseline = null;       // { webmssdkUrl, webmssdkVer, capturedAt }
     this.latestProbe = null;    // { at, ok, status, webmssdkUrl, webmssdkVer, changed, error }
     this.timer = null;
+    this._isLeaderChecker = null;
+  }
+
+  setLeaderChecker(fn) {
+    this._isLeaderChecker = typeof fn === 'function' ? fn : null;
   }
 
   #prune(now = Date.now()) {
@@ -100,8 +109,16 @@ class ProtocolMonitor {
         method: 'GET',
         headers: {
           'User-Agent': WEB_UA,
-          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'zh-CN,zh;q=0.9',
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
+          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+          'sec-ch-ua': WEB_SEC_CH_UA,
+          'sec-ch-ua-mobile': '?0',
+          'sec-ch-ua-platform': '"Windows"',
+          'sec-fetch-dest': 'document',
+          'sec-fetch-mode': 'navigate',
+          'sec-fetch-site': 'none',
+          'sec-fetch-user': '?1',
+          'upgrade-insecure-requests': '1',
         },
         timeoutMs: 15000,
       });
@@ -162,13 +179,13 @@ class ProtocolMonitor {
 
   start() {
     if (this.timer) return;
-    // 启动 45 秒后做一次轻量匿名探测，之后每 12 小时一次
-    setTimeout(() => {
+    const autoProbe = () => {
+      if (this._isLeaderChecker && !this._isLeaderChecker()) return;
       this.probePublicVersion().catch(() => {});
-    }, 45_000).unref?.();
-    this.timer = setInterval(() => {
-      this.probePublicVersion().catch(() => {});
-    }, PROBE_INTERVAL_MS);
+    };
+    // 启动 90 秒后仅由 Leader 节点做一次轻量匿名探测，之后每 24 小时一次，生产 Worker 节点零额外探测
+    setTimeout(autoProbe, 90_000).unref?.();
+    this.timer = setInterval(autoProbe, PROBE_INTERVAL_MS);
     this.timer.unref?.();
   }
 

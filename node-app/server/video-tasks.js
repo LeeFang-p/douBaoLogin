@@ -376,16 +376,60 @@ class VideoTaskStore {
 
   /**
    * 故障秒级换号退单：账号遇到风控/额度/过期/渲染异常时，不判任务失败，
-   * 清空 account_id 与 assigned_node_id，记录 triedAccounts，退回「待分配」由统一调度器改派。
+   * 清空 account_id 与 assigned_node_id，分离记录真实风控号(riskTriedAccounts)、审核失败号(modTriedAccounts)与本地预检弹回号(bounceSkipAccounts)，
+   * 且内部自动换号绝不累加 retryCount（保留 retryCount 专供人工手动重试）。
    */
-  async returnToUnassigned(idOrKey, { reason = '', failedAccountId = '' } = {}) {
+  async returnToUnassigned(
+    idOrKey,
+    {
+      reason = '',
+      failedAccountId = '',
+      countAsSwitch = true,
+      isRisk = false,
+      isModeration = false,
+      delayMs = 0,
+    } = {},
+  ) {
     const task = await this.get(idOrKey);
     if (['success', 'done', 'canceled'].includes(task.status)) return task;
     const at = Date.now();
+    const accKey = failedAccountId ? String(failedAccountId) : '';
     const prevTried = Array.isArray(task.triedAccounts) ? task.triedAccounts.map(String) : [];
-    const nextTried = failedAccountId && !prevTried.includes(String(failedAccountId))
-      ? [...prevTried, String(failedAccountId)]
+    const nextTried = (countAsSwitch !== false && accKey && !prevTried.includes(accKey))
+      ? [...prevTried, accKey]
       : prevTried;
+
+    const prevParams = task.params && typeof task.params === 'object' ? task.params : {};
+    const prevExtra = prevParams.extra && typeof prevParams.extra === 'object' ? prevParams.extra : {};
+    const prevRiskTried = Array.isArray(prevExtra.riskTriedAccounts) ? prevExtra.riskTriedAccounts.map(String) : [];
+    const prevModTried = Array.isArray(prevExtra.modTriedAccounts) ? prevExtra.modTriedAccounts.map(String) : [];
+    const nextRiskTried = (isRisk && accKey && !prevRiskTried.includes(accKey))
+      ? [...prevRiskTried, accKey]
+      : prevRiskTried;
+    const nextModTried = (isModeration && accKey && !prevModTried.includes(accKey))
+      ? [...prevModTried, accKey]
+      : prevModTried;
+
+    const rawBounce = prevExtra.bounceSkipAccounts && typeof prevExtra.bounceSkipAccounts === 'object'
+      ? prevExtra.bounceSkipAccounts
+      : {};
+    const nextBounce = {};
+    if (countAsSwitch === false) {
+      for (const [k, ts] of Object.entries(rawBounce)) {
+        if (k && (at - Number(ts || 0)) < 60_000) nextBounce[k] = Number(ts);
+      }
+      if (accKey) nextBounce[accKey] = at;
+    }
+
+    const nextExtra = {
+      ...prevExtra,
+      riskTriedAccounts: nextRiskTried,
+      modTriedAccounts: nextModTried,
+      bounceSkipAccounts: nextBounce,
+      nextDispatchAfter: Number(delayMs) > 0 ? (at + Number(delayMs)) : 0,
+    };
+
+    const tag = countAsSwitch === false ? '预检避让退回待分配' : `已退回待分配并自动换号（已试 ${nextTried.length} 个号）`;
     await this.db.updateVideoTask(task.id, {
       status: 'unassigned',
       stage: 'unassigned',
@@ -395,18 +439,21 @@ class VideoTaskStore {
       assignedAt: 0,
       leaseUntil: 0,
       triedAccounts: nextTried,
-      retryCount: Number(task.retryCount || 0) + 1,
+      params: {
+        ...prevParams,
+        extra: nextExtra,
+      },
       logs: this.#trimLogs([
         ...task.logs,
         {
           at: nowIso(at),
           level: 'warn',
           stage: 'unassigned',
-          message: `已退回待分配并自动换号（已试 ${nextTried.length} 个号）：${String(reason || '账号异常').slice(0, 1000)}`,
+          message: `${tag}：${String(reason || '账号异常').slice(0, 1000)}`,
         },
       ]),
     });
-    this.logger(`[video-task] ${task.taskKey} 退回待分配（${reason || '换号'}，已试 ${nextTried.length} 个号）`);
+    this.logger(`[video-task] ${task.taskKey} ${tag}（${reason || '换号'}）`);
     return this.get(task.id);
   }
 
@@ -801,7 +848,9 @@ class VideoTaskStore {
     } else if (gen.outputPath) {
       patch.outputUrl = `/media/${path.basename(String(gen.outputPath))}`;
     }
-    if (gen.coverPath) {
+    if (gen.ossCoverUrl) {
+      patch.thumbnailUrl = String(gen.ossCoverUrl);
+    } else if (gen.coverPath) {
       patch.thumbnailUrl = `/media/${path.basename(String(gen.coverPath))}`;
     }
     if (gen.width && gen.height) {
@@ -978,26 +1027,54 @@ class VideoTaskStore {
     const at = Date.now();
     const retryCount = Number(task.retryCount) + 1;
     const note = `第 ${retryCount} 次重试`;
-    await this.db.updateVideoTask(task.id, {
-      stage: 'queued',
-      status: 'queued',
-      progress: STAGE_MAP.get('queued').progress,
+    const toUnassigned = options.toUnassigned !== false && options.operator !== 'force-generate';
+    const targetStage = toUnassigned ? 'unassigned' : 'queued';
+    const prevParams = task.params && typeof task.params === 'object' ? task.params : {};
+    const prevExtra = prevParams.extra && typeof prevParams.extra === 'object' ? prevParams.extra : {};
+    const cleanParams = {
+      ...prevParams,
+      extra: {
+        ...prevExtra,
+        riskTriedAccounts: [],
+        modTriedAccounts: [],
+        bounceSkipAccounts: {},
+        nextDispatchAfter: 0,
+      },
+    };
+    const updatePayload = {
+      stage: targetStage,
+      status: targetStage,
+      progress: toUnassigned ? 2 : STAGE_MAP.get('queued').progress,
       error: '',
       retryCount,
       startedAt: null,
       finishedAt: null,
       actualSeconds: 0,
+      params: cleanParams,
       stageHistory: this.#pushHistory(task.stageHistory, {
-        stage: 'queued',
+        stage: targetStage,
         at: nowIso(at),
         note,
         operator: String(options.operator || task.submitter),
       }),
       logs: this.#trimLogs([
         ...task.logs,
-        { at: nowIso(at), level: 'info', stage: 'queued', message: `${note}，重新排队` },
+        {
+          at: nowIso(at),
+          level: 'info',
+          stage: targetStage,
+          message: toUnassigned ? `${note}，已回待分配池重新挑选健康节点与账号` : `${note}，重新排队`,
+        },
       ]),
-    });
+    };
+    if (toUnassigned) {
+      updatePayload.accountId = '';
+      updatePayload.assignedNodeId = '';
+      updatePayload.assignedAt = 0;
+      updatePayload.leaseUntil = 0;
+      updatePayload.triedAccounts = [];
+    }
+    await this.db.updateVideoTask(task.id, updatePayload);
     this.logger(`[video-task] ${task.taskKey} 重试 ${retryCount}/${task.maxRetries}`);
     return this.get(task.id);
   }

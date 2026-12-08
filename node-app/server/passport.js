@@ -17,7 +17,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { loadDevice, deviceParams, deviceFileFor, fingerprintFileFor } = require('./device');
 const { getSharedTransport, shutdownBrowsers } = require('./browser-transport');
-const { WEB_UA, WEB_SEC_CH_UA, chromeFetch } = require('./http-persona');
+const { WEB_UA, WEB_SEC_CH_UA, chromeFetch, isInternalCookieKey } = require('./http-persona');
 
 let undici = null;
 try {
@@ -197,7 +197,7 @@ class CookieJar {
 
   header() {
     return Array.from(this.map)
-      .filter(([k, v]) => k && !INTERNAL_COOKIE_META_KEYS.has(k) && v !== undefined && v !== null && String(v) !== '')
+      .filter(([k, v]) => !isInternalCookieKey(k) && v !== undefined && v !== null && String(v) !== '')
       .map(([k, v]) => `${k}=${v}`)
       .join('; ');
   }
@@ -543,16 +543,24 @@ class PassportClient {
    * 网页端纯 Web 参数探活（保活专用）：对齐 aid=497858 / account_sdk_source=web，
    * 不再携带旧桌面客户端 aid=582478、device_platform=desktop 与硬编码核显 account_sdk_source_info。
    */
-  async fetchWebAccountInfo() {
-    const url = `${API_HOST}/passport/account/info/v2/?aid=497858&account_sdk_source=web&language=zh`;
+  async fetchWebAccountInfo({ domain = API_HOST } = {}) {
+    const host = String(domain || API_HOST).replace(/\/+$/, '');
+    const isMainSite = host.includes('www.doubao.com');
+    const url = `${host}/passport/account/info/v2/?aid=497858&account_sdk_source=web&account_app_language=zh-CN&language=zh&is_from_ttaccountsdk=1`;
+    const csrf =
+      this.cookies.get('passport_csrf_token')
+      || this.cookies.get('passport_csrf_token_default')
+      || '';
+    const hdrs = {
+      Accept: 'application/json, text/plain, */*',
+      Origin: 'https://www.doubao.com',
+      Referer: 'https://www.doubao.com/',
+      'sec-fetch-site': isMainSite ? 'same-origin' : 'same-site',
+    };
+    if (csrf) hdrs['x-tt-passport-csrf-token'] = String(csrf);
     const res = await this.rawFetch(url, {
       method: 'GET',
-      headers: {
-        Accept: 'application/json, text/plain, */*',
-        Origin: 'https://www.doubao.com',
-        Referer: 'https://www.doubao.com/',
-        'sec-fetch-site': 'same-site',
-      },
+      headers: hdrs,
     });
     const text = await res.text();
     let payload;
@@ -561,7 +569,7 @@ class PassportClient {
     } catch {
       throw new LoginError(`网页保活接口返回非 JSON（HTTP ${res.status}）：${text.slice(0, 120)}`, 'BAD_RESPONSE');
     }
-    this.log(`[网络] GET /passport/account/info/v2/ (web) → HTTP ${res.status}`);
+    this.log(`[网络] GET ${isMainSite ? 'www' : 'accounts'}/passport/account/info/v2/ (web) → HTTP ${res.status}`);
     return payload;
   }
 

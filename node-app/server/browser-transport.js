@@ -27,6 +27,7 @@ const {
   describePersona,
 } = require('./fingerprint');
 const { createLocalProxyBridge } = require('./local-proxy-relay');
+const { isInternalCookieKey } = require('./http-persona');
 
 const CHROME_CANDIDATES = [
   process.env.DOUBAO_CHROME,
@@ -710,11 +711,12 @@ class BrowserTransport {
     await this.#send('Network.clearBrowserCookies');
   }
 
-  /** 给任意域注入 Cookie（飞书授权需要把 session 注入 feishu.cn 域）；过滤本地元数据键防伪 Cookie 泄露。 */
+  /** 给任意域注入 Cookie（飞书授权需要把 session 注入 feishu.cn 域）；过滤全部本地元数据键（含 _ 前缀）防伪 Cookie 泄露。 */
   async setCookiesForDomain(map, domain) {
     await this.ensure();
-    const skip = new Set(['device_id', 'web_id', 'fp', '_device_id', '_web_id']);
-    const entries = Object.entries(map || {}).filter(([name, value]) => name && !skip.has(name) && value);
+    const entries = Object.entries(map || {}).filter(
+      ([name, value]) => name && !isInternalCookieKey(name) && value !== undefined && value !== null && String(value) !== '',
+    );
     if (!entries.length) return 0;
     const cookies = entries.map(([name, value]) => ({
       name,

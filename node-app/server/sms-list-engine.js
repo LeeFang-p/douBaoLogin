@@ -740,12 +740,12 @@ class SmsListEngine {
         user = chosen.user;
       }
 
-      // 6. 趁同一动态代理浏览器未关，多花 2~3s 访问 doubao.com/chat/ 顺手拿齐 s_v_web_id（同 IP 闭环）
+      // 6. 趁同一动态代理浏览器未关，访问 doubao.com/chat/ 同 IP 采齐真实 s_v_web_id + web_id + device_id 三元组
       const cookies = client.cookies.toJSON();
       try {
         if (client.browser) {
-          await client.browser.navigateAny('https://www.doubao.com/chat/', 3000);
-          for (let k = 0; k < 4; k++) {
+          await client.browser.navigateAny('https://www.doubao.com/chat/', 7500).catch(() => {});
+          for (let k = 0; k < 6; k++) {
             const live = await client.browser.cookies().catch(() => null);
             if (live) {
               for (const [ck, cv] of Object.entries(live)) {
@@ -753,10 +753,32 @@ class SmsListEngine {
               }
             }
             if (cookies.s_v_web_id) break;
-            await sleep(800);
+            await sleep(1200);
           }
+          if (typeof client.browser.evalJs === 'function') {
+            const extracted = await client.browser.evalJs(`(() => {
+              const out = {};
+              try {
+                for (let i = 0; i < localStorage.length; i++) {
+                  const k = localStorage.key(i) || '';
+                  if (k.includes('__tea_cache_tokens')) {
+                    const obj = JSON.parse(localStorage.getItem(k) || '{}');
+                    if (obj.web_id) out.web_id = String(obj.web_id);
+                    if (obj.user_unique_id && !out.device_id) out.device_id = String(obj.user_unique_id);
+                  }
+                }
+              } catch {}
+              return out;
+            })()`).catch(() => ({}));
+            if (extracted && typeof extracted === 'object') {
+              if (extracted.web_id) cookies.web_id = String(extracted.web_id);
+              if (extracted.device_id) cookies.device_id = String(extracted.device_id);
+              else if (extracted.web_id && !cookies.device_id) cookies.device_id = String(extracted.web_id);
+            }
+          }
+          if (cookies.s_v_web_id) cookies.fp = String(cookies.s_v_web_id);
         }
-      } catch { /* 非致命，后台 svidBackfillTimer 仍可兜底 */ }
+      } catch { /* 非致命，后台 svidBackfillTimer 仍可按需补采 */ }
 
       // 7. 落库入池（注意 upsertFromLogin 为 4 个位置参数）+ 同步设备指纹到 PG
       const desc = describeUser(user || {});

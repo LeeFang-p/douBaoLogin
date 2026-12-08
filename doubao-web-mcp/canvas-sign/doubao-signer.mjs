@@ -114,13 +114,29 @@ function makeSandbox(ua, rawProfile = {}) {
   return { window: w, ac, lastUsed: Date.now() };
 }
 
-// ---- 沙箱池（按 UA + 硬件画像键控，LRU 淘汰）----
+// ---- 沙箱池（按 UA + 完整视口/硬件画像键控，LRU + 空闲 TTL 淘汰防内存泄漏）----
+const SANDBOX_IDLE_TTL_MS = Math.max(5 * 60_000, Number(process.env.DOUBAO_SIGN_TTL_MS) || 30 * 60_000);
 const pool = new Map(); // cacheKey -> sandbox
+
+function sweepIdleSandboxes(now = Date.now()) {
+  for (const [k, v] of pool.entries()) {
+    if (now - (v.lastUsed || 0) > SANDBOX_IDLE_TTL_MS) {
+      try { v.window.close(); } catch { /* ignore */ }
+      pool.delete(k);
+    }
+  }
+}
+
+const _sweepTimer = setInterval(() => sweepIdleSandboxes(), 10 * 60_000);
+if (typeof _sweepTimer.unref === 'function') _sweepTimer.unref();
+
 function getSandbox(ua, profile) {
+  const now = Date.now();
   const p = normalizeProfile(profile);
-  const cacheKey = `${ua}|${p.screenWidth}x${p.screenHeight}|${p.dpr}|${p.hw}|${p.mem}`;
+  const cacheKey = `${ua}|${p.screenWidth}x${p.screenHeight}|${p.innerWidth}x${p.innerHeight}|${p.dpr}|${p.hw}|${p.mem}`;
   const hit = pool.get(cacheKey);
-  if (hit) { hit.lastUsed = Date.now(); return hit; }
+  if (hit) { hit.lastUsed = now; return hit; }
+  sweepIdleSandboxes(now);
   const sb = makeSandbox(ua, p);
   pool.set(cacheKey, sb);
   // LRU：超限淘汰最久未用

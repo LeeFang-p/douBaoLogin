@@ -22,16 +22,30 @@ WEB_SEC_CH_UA_PLATFORM = '"Windows"'
 WEB_PC_VERSION = "3.48.5"
 
 _NUMERIC_VERIFY_RE = re.compile(r"^verify_\d+$")
-NON_COOKIE_META_KEYS = {"device_id", "web_id", "fp", "_device_id", "_web_id"}
+NON_COOKIE_META_KEYS = {
+    "device_id",
+    "web_id",
+    "fp",
+    "_device_id",
+    "_web_id",
+    "ua",
+    "chromeMajor",
+    "chrome_major",
+}
+
+
+def _is_internal_cookie_key(key: str) -> bool:
+    k = str(key or "").strip()
+    return (not k) or k.startswith("_") or (k in NON_COOKIE_META_KEYS)
 
 
 def format_cookie_header(cookies: Any) -> str:
-    """组装标准 HTTP Cookie 头，自动剔除 device_id/web_id/fp 等本地元数据键。"""
+    """组装标准 HTTP Cookie 头，自动剔除 device_id/web_id/fp 及一切 _ 前缀本地元数据键。"""
     if isinstance(cookies, dict):
         return "; ".join(
             f"{k}={v}"
             for k, v in cookies.items()
-            if k and k not in NON_COOKIE_META_KEYS and v is not None and str(v) != ""
+            if not _is_internal_cookie_key(k) and v is not None and str(v) != ""
         )
     if isinstance(cookies, list):
         out = []
@@ -40,7 +54,7 @@ def format_cookie_header(cookies: Any) -> str:
                 continue
             k = str(c.get("name") or "").strip()
             v = c.get("value")
-            if k and k not in NON_COOKIE_META_KEYS and v is not None and str(v) != "":
+            if not _is_internal_cookie_key(k) and v is not None and str(v) != "":
                 out.append(f"{k}={v}")
         return "; ".join(out)
     return ""
@@ -108,14 +122,11 @@ def make_valid_verify_fp(seed: str = "") -> str:
 
 
 def resolve_web_fp(cookies: Dict[str, Any], device_id: str = "") -> str:
-    """优先使用真实 s_v_web_id；仅当缺失时用合法格式占位，清洗历史 verify_<纯数字> 假指纹。"""
+    """仅返回由字节 sec-sdk 真实签发的 s_v_web_id；缺失时返回空串，绝不伪造假 verify_ 指纹。"""
     svid = str(cookies.get("s_v_web_id") or "").strip()
-    if svid:
+    if svid and not is_fake_numeric_fp(svid):
         return svid
-    fp = str(cookies.get("fp") or "").strip()
-    if fp and not is_fake_numeric_fp(fp):
-        return fp
-    return make_valid_verify_fp(str(device_id or cookies.get("sessionid") or ""))
+    return ""
 
 
 def derive_sign_profile(seed: str = "") -> Dict[str, Any]:
@@ -181,7 +192,7 @@ def absorb_cookie_updates(
         return False
     changed = False
     for k, v in incoming.items():
-        if not k or v is None:
+        if not k or _is_internal_cookie_key(k) or v is None:
             continue
         val = str(v).strip()
         if not val:

@@ -21,6 +21,29 @@ from urllib.parse import quote, urlencode
 
 import aiohttp
 
+try:
+    from browser_persona import WEB_UA as _CDN_WEB_UA, WEB_SEC_CH_UA as _CDN_SEC_CH_UA
+except Exception:
+    _CDN_WEB_UA = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
+    )
+    _CDN_SEC_CH_UA = '"Chromium";v="146", "Not-A.Brand";v="99", "Google Chrome";v="146"'
+
+_CDN_PULL_HEADERS = {
+    "User-Agent": _CDN_WEB_UA,
+    "Accept": "*/*",
+    "Accept-Language": "zh-CN,zh;q=0.9",
+    "Origin": "https://www.doubao.com",
+    "Referer": "https://www.doubao.com/",
+    "sec-ch-ua": _CDN_SEC_CH_UA,
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+    "sec-fetch-site": "cross-site",
+    "sec-fetch-mode": "cors",
+    "sec-fetch-dest": "video",
+}
+
 DEFAULT_ENDPOINT = "https://cn-nb2.rains3.com"
 DEFAULT_REGION = "cn-nb2"
 # SigV4 预签名 URL 最长 7 天
@@ -246,7 +269,7 @@ async def transfer_file(endpoint, bucket, key, src_url, ak, sk,
     async with aiohttp.ClientSession() as s:
         for px in _proxy_candidates(proxy):
             try:
-                async with s.get(src_url, timeout=aiohttp.ClientTimeout(
+                async with s.get(src_url, headers=_CDN_PULL_HEADERS, timeout=aiohttp.ClientTimeout(
                         total=None, sock_connect=25, sock_read=180)) as r:
                     if r.status >= 300:
                         return r.status, "", f"源拉取失败 HTTP {r.status}"

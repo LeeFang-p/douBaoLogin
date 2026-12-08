@@ -356,8 +356,12 @@ class AccountNurtureService {
           changed = true;
         }
       }
-      if (changed && this.accountStore && typeof this.accountStore.saveOne === 'function') {
-        await this.accountStore.saveOne(acc).catch(() => {});
+      if (changed && this.accountStore) {
+        if (typeof this.accountStore.patchCookiesOnly === 'function') {
+          await this.accountStore.patchCookiesOnly(acc, acc.cookies, { persistDisk: false }).catch(() => {});
+        } else if (typeof this.accountStore.saveOne === 'function') {
+          await this.accountStore.saveOne(acc).catch(() => {});
+        }
       }
     } catch { /* ignore */ }
   }

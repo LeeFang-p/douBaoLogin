@@ -21,24 +21,24 @@ const { getSharedTransport, closeSharedTransport } = require('./browser-transpor
 const { deviceFileForPhone, fingerprintFileFor } = require('./device');
 const { parseSidGuard } = require('./session-keeper');
 const { applySetup, checkStatus } = require('./watermark-setup');
-const { makeValidVerifyFp } = require('./http-persona');
+const { isInternalCookieKey } = require('./http-persona');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-// 保活周期：随机 3~5 天一次（错峰）
-const KEEPALIVE_MIN_MS = 3 * DAY_MS;
+// 闲置号保活周期：随机 5~7 天一次（活跃出片号且剩余 >=10 天自动免检顺延，绝不额外打扰）
+const KEEPALIVE_MIN_MS = 5 * DAY_MS;
 const KEEPALIVE_JITTER_MS = 2 * DAY_MS;
 // 巡检间隔
 const SWEEP_INTERVAL_MS = 30 * 60 * 1000;
-// 会话剩余不足 7 天时提前强制保活
-const SESSION_THRESHOLD_MS = 7 * DAY_MS;
+// 会话剩余不足 10 天时提前进入温柔滑动续期窗口（留足 10 天缓冲余量）
+const SESSION_THRESHOLD_MS = 10 * DAY_MS;
 // 飞书令牌（LARK_SUITE_ACCESS_TOKEN，默认 7 天有效期）剩余不足 1 天时提前强制续签
 const LARK_THRESHOLD_MS = 1 * DAY_MS;
-// 新号首次保活的错峰窗口：taozi 的 next_due=0 是「立即纳入」，这里给 0~60 min 让新号尽快验证会话
-const FIRST_DUE_JITTER_MS = 60 * 60 * 1000;
+// 新号首次保活延迟到 5~7 天后（杜绝刚用住宅代理注册完 0~60 分钟就从机房 IP 首探 accounts.doubao.com）
+const FIRST_DUE_JITTER_MS = 2 * DAY_MS;
 
-// ---- 保活限流（已切换纯 HTTPS GET，但仍串行限流+错峰防止突发） ----
-// 每轮最多处理 N 个账号（用完就停，剩下的等下一轮 30 min 后再说）
-const SWEEP_MAX_PER_ROUND = Math.max(1, Number(process.env.DOUBAO_SWEEP_MAX_PER_ROUND || 20));
+// ---- 保活限流（低频拟人错峰 + 视频高峰自动避让） ----
+// 每轮最多处理 6 个账号（号间随机间隔 20~45s，杜绝同出口 IP 突发齐射 Passport）
+const SWEEP_MAX_PER_ROUND = Math.max(1, Number(process.env.DOUBAO_SWEEP_MAX_PER_ROUND || 6));
 // 连续失败 N 次熔断本轮
 const SWEEP_MAX_CONSECUTIVE_FAILS = Math.max(1, Number(process.env.DOUBAO_SWEEP_MAX_FAILS || 3));
 // 失败退避：失败的号把 nextDueAt 推后，避免下一轮立刻重试
@@ -46,10 +46,30 @@ const FAIL_BACKOFF_MS = Math.max(60 * 1000, Number(process.env.DOUBAO_FAIL_BACKO
 // 单号保活硬超时：纯 HTTP 探测一般 <5s，超时设 45s 防止慢连接挂死
 const KEEPALIVE_TIMEOUT_MS = Math.max(15 * 1000, Number(process.env.DOUBAO_KEEPALIVE_TIMEOUT_MS || 45 * 1000));
 
-// 保活白名单：只保活豆包验证码直登账号。飞书授权、扫码、CK 导入及未知来源均不参与。
-const KEEPALIVE_SMS_METHODS = new Set(['doubao_sms', 'doubao_sms_register']);
-function isSmsKeepaliveAccount(acc) {
-  return Boolean(acc && KEEPALIVE_SMS_METHODS.has(String(acc.loginMethod || '')));
+// 原生豆包号滑动续期准入：覆盖所有非飞书原生豆包号（短信、扫码、Cookie 导入），自动排除飞书企业 SSO 号
+function isLarkBoundAccount(acc, inspector = null) {
+  if (!acc || typeof acc !== 'object') return false;
+  const method = String(acc.loginMethod || '').trim().toLowerCase();
+  if (method.startsWith('feishu_')) return true;
+  if (acc.lark && (acc.lark.larkUid || acc.lark.token || acc.lark.has === true)) return true;
+  const multiSids = String((acc.cookies && acc.cookies.multi_sids) || '');
+  if (multiSids && multiSids.split('|').filter(Boolean).length >= 2) return true;
+  const kind = String(acc.accountKind || (inspector && inspector.getProfile(acc.id)?.accountKind) || '').toLowerCase();
+  if (kind === 'lark' || kind === 'feishu') return true;
+  return false;
+}
+
+function isDoubaoKeepaliveAccount(acc, inspector = null) {
+  if (!acc) return false;
+  if (isLarkBoundAccount(acc, inspector)) return false;
+  const method = String(acc.loginMethod || '').trim().toLowerCase();
+  if (['doubao_sms', 'doubao_sms_register', 'doubao_qr', 'ck_import'].includes(method)) return true;
+  const kind = String(acc.accountKind || (inspector && inspector.getProfile(acc.id)?.accountKind) || '').toLowerCase();
+  return kind === 'doubao';
+}
+
+function isSmsKeepaliveAccount(acc, inspector = null) {
+  return isDoubaoKeepaliveAccount(acc, inspector);
 }
 
 const BIZ_AUTH_CLIENT_ID = 'cli_a872ee858eae100e';
@@ -95,13 +115,14 @@ function ensureAccountDeviceTriplet(rawCookies, fallbackSeed = '') {
   }
   const svid = String(cookies.s_v_web_id || '').trim();
   const curFp = String(cookies.fp || '').trim();
-  if (svid) {
+  if (svid && !/^verify_\d+$/.test(svid)) {
     if (curFp !== svid) {
       cookies.fp = svid;
       changed = true;
     }
-  } else if (!curFp || /^verify_\d+$/.test(curFp)) {
-    cookies.fp = makeValidVerifyFp(cookies.device_id || cookies.sessionid || fallbackSeed);
+  } else if (curFp) {
+    // 无真实 s_v_web_id 时严禁往数据库写入算法捏造的假 verify_ 指纹，清除历史残留假 fp
+    delete cookies.fp;
     changed = true;
   }
   return { cookies, changed };
@@ -157,6 +178,10 @@ class AccountStore {
     this.inspector = null;
     this.clusterManager = null;
     this.nurtureService = null;
+    this.healthTracker = null;
+    this._isVideoBusy = null;
+    this._passiveCheckAtById = new Map();
+    this._expiredConfirmById = new Map();
   }
 
   setInspector(inspector) {
@@ -171,11 +196,44 @@ class AccountStore {
     this.nurtureService = ns;
   }
 
+  setHealthTracker(ht) {
+    this.healthTracker = ht;
+  }
+
+  setVideoBusyChecker(fn) {
+    this._isVideoBusy = typeof fn === 'function' ? fn : null;
+  }
+
+  #mergeAccountsInPlace(freshList) {
+    const incoming = Array.isArray(freshList) ? freshList : [];
+    if (!this.accounts.length) {
+      this.accounts = incoming;
+      return;
+    }
+    const existingById = new Map();
+    for (const acc of this.accounts) {
+      if (acc && acc.id) existingById.set(String(acc.id), acc);
+    }
+    const merged = [];
+    for (const fresh of incoming) {
+      if (!fresh) continue;
+      const key = String(fresh.id || fresh.accId || '');
+      const prev = key ? existingById.get(key) : null;
+      if (prev) {
+        Object.assign(prev, fresh);
+        merged.push(prev);
+      } else {
+        merged.push(fresh);
+      }
+    }
+    this.accounts = merged;
+  }
+
   async load() {
     if (this.db) {
       await this.db.repairDoubaoAccIds();
       // 同飞书侧：LIMIT 只防内存异常膨胀，不作为业务上限（原来 1000 会导致静默截断）
-      this.accounts = await this.db.listDoubaoAccounts(5000);
+      this.#mergeAccountsInPlace(await this.db.listDoubaoAccounts(5000));
       // 快照只「补缺」：先比对内存里的 DB 行，只把缺失/关键字段为空的那几条批量写回，
       // 不再整份快照上传（187 条含 Cookie ≈ 540KB，远程 PG 要走 3~9s）。
       try {
@@ -197,26 +255,24 @@ class AccountStore {
           if (missing.length) {
             await this.db.backfillDoubaoAccounts(missing.map((acc) => this.#toDbRow(acc)));
             // 真有补写才重查一次（合并 DB 已有的值，避免内存被旧快照覆盖）
-            this.accounts = await this.db.listDoubaoAccounts(5000);
+            this.#mergeAccountsInPlace(await this.db.listDoubaoAccounts(5000));
           }
         }
       } catch {
         /* 没有快照文件则跳过 */
       }
       await this.#writeSnapshot(); // 回填后立即重写快照，保证两边一致
-      // 为历史缺指纹账号补齐独立 device_id / web_id / fp（禁止运行时落回全局共享默认常量）
-      const repairedTriplets = [];
+      // 为历史缺指纹账号补齐独立 device_id / web_id，并清洗残余假 fp
       for (const acc of this.accounts) {
         if (!acc || !acc.cookies || !acc.cookies.sessionid) continue;
         const { cookies: patched, changed } = ensureAccountDeviceTriplet(acc.cookies, acc.userId || acc.id || acc.phone);
         if (changed) {
           acc.cookies = patched;
-          repairedTriplets.push(acc);
+          acc.cookieCount = Object.keys(patched).length;
+          if (this.db && typeof this.db.patchDoubaoAccountCookies === 'function') {
+            await this.db.patchDoubaoAccountCookies(acc.id, patched, { bumpUpdatedAt: false }).catch(() => {});
+          }
         }
-      }
-      if (repairedTriplets.length) {
-        await this.db.saveDoubaoAccounts(repairedTriplets.map((acc) => this.#toDbRow(acc))).catch(() => {});
-        await this.#writeSnapshot().catch(() => {});
       }
       return this.accounts;
     }
@@ -284,6 +340,54 @@ class AccountStore {
     if (!acc) return;
     if (this.db) await this.db.saveDoubaoAccount(this.#toDbRow(acc));
     await this.#writeSnapshot();
+  }
+
+  /**
+   * 仅原子合并更新账号 Cookie（不改 disabled / invalid / bound_node_id 等状态列）。
+   * 供视频出片、特惠巡检、去水印、被动探活吸收 Set-Cookie 统一调用，彻底杜绝旧内存快照复活已停用账号。
+   */
+  async patchCookiesOnly(idOrAcc, incomingCookies, { persistDisk = true, forceBump = false } = {}) {
+    const key = String((idOrAcc && (idOrAcc.id || idOrAcc.accId)) || idOrAcc || '').trim();
+    if (!key || !incomingCookies || typeof incomingCookies !== 'object') return false;
+    const liveAcc = this.accounts.find((a) => a && (String(a.id) === key || String(a.accId || '') === key))
+      || (typeof idOrAcc === 'object' ? idOrAcc : null);
+    if (!liveAcc) return false;
+    const prevCookies = { ...(liveAcc.cookies || {}) };
+    const merged = { ...prevCookies };
+    let changed = false;
+    let coreChanged = Boolean(forceBump);
+    for (const [k, v] of Object.entries(incomingCookies)) {
+      if (!k || v === undefined || v === null || v === '') continue;
+      if (String(prevCookies[k] || '') !== String(v)) {
+        merged[k] = v;
+        changed = true;
+        if (['sessionid', 'sessionid_ss', 'sid_guard', 's_v_web_id'].includes(k)) {
+          coreChanged = true;
+        }
+      }
+    }
+    if (merged.s_v_web_id && !/^verify_\d+$/.test(String(merged.s_v_web_id))) {
+      if (merged.fp !== merged.s_v_web_id) {
+        merged.fp = String(merged.s_v_web_id);
+        changed = true;
+      }
+    } else if (merged.fp) {
+      delete merged.fp;
+      changed = true;
+    }
+    liveAcc.cookies = merged;
+    liveAcc.cookieCount = Object.keys(merged).length;
+    if (this.db && typeof this.db.patchDoubaoAccountCookies === 'function') {
+      await this.db.patchDoubaoAccountCookies(liveAcc.id || key, merged, { bumpUpdatedAt: coreChanged }).catch(() => {});
+    }
+    if (persistDisk && this.cookieDir && liveAcc.cookieFile) {
+      await fs.mkdir(this.cookieDir, { recursive: true }).catch(() => {});
+      await fs.writeFile(this.#cookieFilePath(liveAcc), `${JSON.stringify(merged, null, 2)}\n`, 'utf8').catch(() => {});
+    }
+    if (coreChanged) {
+      await this.#writeSnapshot().catch(() => {});
+    }
+    return changed;
   }
 
   async setDisabled({ ids = [], all = false, disabled = true } = {}) {
@@ -395,7 +499,7 @@ class AccountStore {
       dpopPub: null,
       lark: null,
       lastKeepAliveAt: 0,
-      nextDueAt: Date.now() + Math.floor(Math.random() * FIRST_DUE_JITTER_MS),
+      nextDueAt: Date.now() + KEEPALIVE_MIN_MS + Math.floor(Math.random() * FIRST_DUE_JITTER_MS),
       invalid: false,
       disabled: false,
       lastError: '',
@@ -459,14 +563,25 @@ class AccountStore {
       if (this.db) await this.db.setWatermarkStatus(acc.id, status, acc.watermarkAt);
       return { id: acc.id, ok: false, status, error: '缺少 sessionid' };
     }
+    const cookiesSnap = JSON.stringify(acc.cookies || {});
     let result;
     if (check) {
-      const st = await checkStatus(acc.cookies, { log: this.log });
+      const st = await checkStatus(acc.cookies, {
+        log: this.log,
+        deviceId: acc.cookies?.device_id,
+        webId: acc.cookies?.web_id,
+        fp: acc.cookies?.s_v_web_id,
+      });
       result = st.done
         ? { ok: true, status: 'done', detail: st }
         : { ok: false, status: st.expired ? 'expired' : 'failed', error: st.error || '尚未设置完成', detail: st };
     } else {
-      const applied = await applySetup(acc.cookies, { log: this.log });
+      const applied = await applySetup(acc.cookies, {
+        log: this.log,
+        deviceId: acc.cookies?.device_id,
+        webId: acc.cookies?.web_id,
+        fp: acc.cookies?.s_v_web_id,
+      });
       result = {
         ok: applied.ok,
         status: applied.ok ? 'done' : (applied.expired ? 'expired' : 'failed'),
@@ -478,8 +593,9 @@ class AccountStore {
     acc.watermarkAt = Date.now();
     if (this.db) {
       await this.db.setWatermarkStatus(acc.id, result.status, acc.watermarkAt);
-      // 同步可能被 Set-Cookie 刷新的 msToken / ttwid
-      await this.db.saveDoubaoAccount(this.#toDbRow(acc)).catch(() => {});
+      if (JSON.stringify(acc.cookies || {}) !== cookiesSnap) {
+        await this.patchCookiesOnly(acc, acc.cookies).catch(() => {});
+      }
     }
     // 会话过期就顺带标记失效（与预检 / 生成鉴权失败同一口径）：
     // 去水印接口返回过期说明号已经不能用了，继续留在候选池只会白耗换号次数。
@@ -554,7 +670,7 @@ class AccountStore {
         await this.db.setGenConfirmStatus(acc.id, acc.genConfirmStatus, acc.genConfirmAt || now).catch(() => {});
       }
       if (JSON.stringify(acc.cookies || {}) !== cookiesSnap) {
-        await this.db.saveDoubaoAccount(this.#toDbRow(acc)).catch(() => {});
+        await this.patchCookiesOnly(acc, acc.cookies).catch(() => {});
       }
     };
     if (!acc.cookies || !acc.cookies.sessionid) {
@@ -572,7 +688,13 @@ class AccountStore {
     if (this.clusterManager && this.clusterManager.paceOutboundRequest) {
       await this.clusterManager.paceOutboundRequest(1200);
     }
-    const st = await checkStatus(acc.cookies, { log: this.log });
+    const wmOpts = {
+      log: this.log,
+      deviceId: acc.cookies?.device_id,
+      webId: acc.cookies?.web_id,
+      fp: acc.cookies?.s_v_web_id,
+    };
+    const st = await checkStatus(acc.cookies, wmOpts);
     if (st.expired) {
       acc.watermarkStatus = 'expired';
       acc.genConfirmStatus = 'expired';
@@ -582,7 +704,7 @@ class AccountStore {
       return { ok: false, expired: true, watermarkStatus: 'expired', genConfirmStatus: 'expired' };
     }
     if (!st.done) {
-      const applied = await applySetup(acc.cookies, { log: this.log });
+      const applied = await applySetup(acc.cookies, wmOpts);
       if (applied.ok) {
         acc.watermarkStatus = 'done';
         acc.genConfirmStatus = 'done';
@@ -648,11 +770,17 @@ class AccountStore {
     }
     const { getSharedTransport, closeSharedTransport } = require('./browser-transport');
     const profileDir = this.#profileOf(acc);
-    // 尽量沿用登录期按手机号归档的硬件画像，避免直连补采时切换成另一套屏幕/CPU 指纹
-    if (acc.phone && this.deviceProfileStore) {
+    // 尽量沿用登录期按手机号（或账号唯一键）归档的硬件画像，避免直连补采时切换成另一套屏幕/CPU 指纹
+    let fpFile = '';
+    if (this.deviceProfileStore && typeof this.deviceProfileStore.resolveAccountPaths === 'function') {
+      await this.deviceProfileStore.ensureAccountLocal(acc).catch(() => {});
+      fpFile = this.deviceProfileStore.resolveAccountPaths(acc).fingerprintPath || '';
+    } else if (acc.phone && this.deviceProfileStore) {
       await this.deviceProfileStore.ensurePhoneLocal(acc.phone).catch(() => {});
     }
-    const fpFile = acc.phone ? fingerprintFileFor(deviceFileForPhone(acc.phone)) : '';
+    if (!fpFile && /^1\d{10}$/.test(String(acc.phone || '').trim())) {
+      fpFile = fingerprintFileFor(deviceFileForPhone(String(acc.phone).trim()));
+    }
     // 浏览器启动受批量任务/代理波动影响较大，整段重试并强制换新实例（重开浏览器才会换代理）
     let lastErr = null;
     for (let attempt = 1; attempt <= 3; attempt += 1) {
@@ -700,12 +828,7 @@ class AccountStore {
         if (!merged.sessionid_ss && acc.cookies && acc.cookies.sessionid_ss) {
           merged.sessionid_ss = acc.cookies.sessionid_ss;
         }
-        acc.cookies = merged;
-        acc.cookieCount = Object.keys(acc.cookies).length;
-        // 同步刷新本地 Cookie 文件，确保下一次养号/生视频立即读到新签发的 s_v_web_id 共生批次
-        await fs.mkdir(this.cookieDir, { recursive: true }).catch(() => {});
-        await fs.writeFile(this.#cookieFilePath(acc), `${JSON.stringify(acc.cookies, null, 2)}\n`, 'utf8').catch(() => {});
-        await this.saveOne(acc);
+        await this.patchCookiesOnly(acc, merged, { persistDisk: true, forceBump: true });
         const tag = force
           ? `已完成设备验证复签（${reason || 'force'}，${oldSvid ? `旧 ${oldSvid.slice(-6)} → ` : ''}新 ${svid.slice(-8)}，共 ${acc.cookieCount} 项）`
           : `已采集设备验证并同步整套 cookie（svid 尾号 ${svid.slice(-8)}，共 ${acc.cookieCount} 项）`;
@@ -806,7 +929,7 @@ class AccountStore {
         cookies: safeCookies,
         // 登录方式只在账号首次创建时定下；后续保活/重授权传空值也不覆盖
         loginMethod: meta.loginMethod || '',
-        nextDueAt: Date.now() + Math.floor(Math.random() * FIRST_DUE_JITTER_MS),
+        nextDueAt: Date.now() + KEEPALIVE_MIN_MS + Math.floor(Math.random() * FIRST_DUE_JITTER_MS),
       });
       this.accounts.push(acc);
     } else {
@@ -852,18 +975,27 @@ class AccountStore {
     // 严格遵守“账号绑定到哪台机器，所有请求就由哪台机器发起”：
     //   - 归属本机：新号加入随机冷启动错峰（去水印 15~60s、画像检测 60~180s），避免批量接码瞬间同 IP 齐射触发风控；
     //   - 归属远端节点：本机绝不代发，交由目标绑定节点的定时任务/远程指令从目标机 IP 执行。
+    // 仅新注册/新入池账号：先启动 2 小时纯静默冷启动冷却期，避免刚在动态家宽代理注册完 15 秒就瞬移到机房 IP 连戳去水印/体检！
+    let warmMin = 0;
+    if (isBrandNew && this.nurtureService) {
+      warmMin = Math.max(0, Number(this.nurtureService.config?.warmupMinutes) || 120);
+      await this.nurtureService.scheduleWarmupForNewAccount(acc).catch(() => {});
+    }
     const ownedBySelf = !this.clusterManager || this.clusterManager.isAccountOwnedBySelf(acc);
     if (ownedBySelf) {
-      const wmDelay = isBrandNew ? (15_000 + Math.floor(Math.random() * 45_000)) : 0;
-      const inspDelay = isBrandNew ? (60_000 + Math.floor(Math.random() * 120_000)) : 0;
+      // 新号若配置了 2h 静默冷启动（warmMin>=30），将首次机房直连去水印与特惠体检推迟到静默期最后 20 分钟内慢速串行完成，
+      // 既杜绝“家宽注册完 15 秒瞬移机房 IP”特征，又保证满 120 分钟解禁接单前状态 100% 就绪！
+      const lateWarmBaseMs = (isBrandNew && warmMin >= 30) ? Math.max(60_000, (warmMin - 22) * 60_000) : 0;
+      const wmDelay = isBrandNew
+        ? (lateWarmBaseMs > 0 ? (lateWarmBaseMs + Math.floor(Math.random() * 7 * 60_000)) : (45_000 + Math.floor(Math.random() * 75_000)))
+        : 0;
+      const inspDelay = isBrandNew
+        ? (lateWarmBaseMs > 0 ? (lateWarmBaseMs + 8 * 60_000 + Math.floor(Math.random() * 6 * 60_000)) : (120_000 + Math.floor(Math.random() * 120_000)))
+        : 0;
       if (!meta.skipWatermark) this.autoSetupWatermark(acc, { delayMs: wmDelay });
       this.autoInspect(acc, { delayMs: inspDelay });
     } else {
       this.log(`[账号] ${acc.name || acc.id} 已绑定至远端节点「${acc.boundNodeName || acc.boundNodeId}」，本机跳过入池直连去水印/巡检（交由绑定节点 IP 执行）`);
-    }
-    // 仅新注册/新入池账号：启动 2 小时冷启动冷却期（仅写 PG 计划，实际养号对话由绑定节点自行执行）
-    if (isBrandNew && this.nurtureService) {
-      this.nurtureService.scheduleWarmupForNewAccount(acc).catch(() => {});
     }
     return acc.id;
   }
@@ -911,10 +1043,12 @@ class AccountStore {
     return { id: acc.id, merged: false, account: acc };
   }
 
-  /** 导出为标准单行 Cookie 串（与桌面版「批量导出」一致，一行一个账号）。 */
+  /** 导出为标准单行 Cookie 串（剔除本地元数据键，一行一个账号）。 */
   exportLines() {
     return this.accounts.map((acc) => {
-      const pairs = Object.entries(acc.cookies || {}).map(([k, v]) => `${k}=${v}`);
+      const pairs = Object.entries(acc.cookies || {})
+        .filter(([k, v]) => !isInternalCookieKey(k) && v !== null && v !== undefined && String(v) !== '')
+        .map(([k, v]) => `${k}=${v}`);
       return pairs.join('; ');
     });
   }
@@ -985,7 +1119,7 @@ class AccountStore {
       boundNodeName: acc.boundNodeName || '',
       boundAt: acc.boundAt || 0,
       loginMethod: acc.loginMethod || '',
-      keepaliveEligible: isSmsKeepaliveAccount(acc),
+      keepaliveEligible: isDoubaoKeepaliveAccount(acc, this.inspector),
       watermarkStatus: acc.watermarkStatus || '',
       watermarkAt: acc.watermarkAt ? new Date(acc.watermarkAt).toISOString() : null,
       createdAt: acc.createdAt ? new Date(acc.createdAt).toISOString() : null,
@@ -1111,21 +1245,21 @@ class AccountStore {
   async #doKeepalive(id, log) {
     const acc = this.accounts.find((a) => a.id === id);
     if (!acc) throw new LoginError(`账号不存在：${id}`, 'NO_ACCOUNT');
-    if (!isSmsKeepaliveAccount(acc)) {
-      throw new LoginError(`账号「${acc.name || id}」不是豆包验证码登录账号，按策略不参与保活`, 'KEEPALIVE_NOT_APPLICABLE');
+    if (!isDoubaoKeepaliveAccount(acc, this.inspector)) {
+      throw new LoginError(`账号「${acc.name || id}」不是原生豆包账号（如飞书授权），按策略不参与主动续期`, 'KEEPALIVE_NOT_APPLICABLE');
     }
     if (!acc.cookies || !acc.cookies.sessionid) {
       throw new LoginError(`账号 ${acc.name || id} 没有 sessionid，请重新登录`, 'NO_SESSION');
     }
 
-    // 保活与登录共用同一台「设备」：device_id 与硬件画像都按手机号归档
-    const deviceFile = acc.phone ? deviceFileForPhone(acc.phone) || '' : '';
-    // 纯 API 保活（2026-12-06 改造）：不再启 Chrome / 不依赖 CDP。
-    // 原理：字节 Passport 的滑动续期只要求「带当前会话访问一次 passport 接口」，
-    // 服务端在临近过期时用 Set-Cookie 轮换 sessionid + sid_guard，本地吸收即可。
-    // 旧实现起浏览器是为了让页面 SDK 补 a_bogus，但 /passport/account/info/v2
-    // 实测直连（带 aid-sign + 设备参数）同样返回正常 JSON 并下发轮换 Cookie，
-    // 所以整条链路可退化成一次普通 HTTPS GET。
+    // 保活与登录共用同一台「设备」：仅对完整 11 位手机号关联专属 deviceFile，避免脱敏手机号撞号
+    const cleanPhone = /^1\d{10}$/.test(String(acc.phone || '').trim()) ? String(acc.phone).trim() : '';
+    const deviceFile = cleanPhone ? deviceFileForPhone(cleanPhone) || '' : '';
+    const oldGuard = parseSidGuard(acc.cookies.sid_guard);
+    const wasUrgent = Boolean(
+      oldGuard && oldGuard.expiresAt > Date.now() && (oldGuard.expiresAt - Date.now() < SESSION_THRESHOLD_MS),
+    );
+
     log(`[保活] 账号「${acc.name || acc.id}」直连 Passport 网页探活（Chrome 146 TLS，纯 Web 参数）`);
     const client = new PassportClient({
       transport: 'direct',
@@ -1137,9 +1271,6 @@ class AccountStore {
       const payload = await client.fetchWebAccountInfo();
       const info = (payload && payload.data) || {};
       const valid = (payload && payload.message === 'success') || info.user_id_str || info.user_id;
-      // 失效判据必须收紧：只有「明确的会话过期」才把账号标记失效。
-      // 纯 API 通道少了浏览器那层签名保护，可能遇到风控/限流/网关抖动（非 200、非 JSON、
-      // 2156 等），这些是**可重试**的临时错误，不能一次就把好号永久踢出候选池。
       const expired =
         Number(info.error_code) === 13 ||
         /会话过期|重新登录|登录态已失效|session_expired/i.test(
@@ -1154,39 +1285,74 @@ class AccountStore {
         );
       }
       if (!valid) {
+        const strikes = Number(this._expiredConfirmById.get(acc.id) || 0) + 1;
+        this._expiredConfirmById.set(acc.id, strikes);
+        if (strikes < 2) {
+          acc.lastError = `保活首次检出会话异常（第1/2次核验，2h后复核，error_code=${info.error_code || 'unknown'}）`;
+          acc.nextDueAt = Date.now() + 2 * 3600 * 1000;
+          await this.saveOne(acc);
+          throw new LoginError(
+            `账号 ${acc.name || id} 首次检出会话过期信号，已延后 2h 二次复核确认`,
+            'KEEPALIVE_EXPIRED_CONFIRM_PENDING',
+          );
+        }
+        this._expiredConfirmById.delete(acc.id);
         await this.markInvalid(
           acc,
-          `登录态已失效（error_code=${info.error_code || 'unknown'}）`,
+          `登录态已连续2次确认失效（error_code=${info.error_code || 'unknown'}）`,
         );
         throw new LoginError(`账号 ${acc.name || id} 登录态已失效，请重新登录`, 'SESSION_INVALID');
       }
 
-      // 吸收轮换 Cookie：rawFetch 内部的 CookieJar.absorb 已把 Set-Cookie 灌进 jar，
-      // 这里整体回填到账号（比浏览器通道更全，含 sid_guard/sessionid_ss 等）
+      this._expiredConfirmById.delete(acc.id);
+      const midGuard = parseSidGuard(client.cookies.get('sid_guard') || acc.cookies.sid_guard);
+      const guardExtended = Boolean(
+        midGuard && oldGuard && midGuard.expiresAt > oldGuard.expiresAt + DAY_MS,
+      );
+      if (wasUrgent && !guardExtended) {
+        await new Promise((r) => setTimeout(r, 1200 + Math.floor(Math.random() * 1300)));
+        await client.fetchWebAccountInfo({ domain: 'www.doubao.com' }).catch(() => null);
+      }
+
       const live = client.cookies.toJSON();
       const oldSid = String(acc.cookies.sessionid);
-      acc.cookies = { ...acc.cookies, ...live };
-      const rotated = acc.cookies.sessionid && String(acc.cookies.sessionid) !== oldSid;
+      const oldGuardRaw = String(acc.cookies.sid_guard || '');
+      const { cookies: cleanMerged } = ensureAccountDeviceTriplet(
+        { ...acc.cookies, ...live },
+        acc.userId || acc.id || cleanPhone,
+      );
+      acc.cookies = cleanMerged;
+      acc.cookieCount = Object.keys(cleanMerged).length;
+      const sidRotated = Boolean(acc.cookies.sessionid && String(acc.cookies.sessionid) !== oldSid);
+      const guardRotated = Boolean(acc.cookies.sid_guard && String(acc.cookies.sid_guard) !== oldGuardRaw);
+      const rotated = sidRotated || guardRotated;
       acc.invalid = false;
       acc.lastError = '';
-      // 探活通过说明会话是活的：旧的「过期」预检结论作废（否则页面会话有效、
-      // 去水印却显示需重新登录，自相矛盾）；真实状态等下次预检/去水印再回填。
       if (acc.watermarkStatus === 'expired') acc.watermarkStatus = '';
       if (acc.genConfirmStatus === 'expired') acc.genConfirmStatus = '';
       acc.lastKeepAliveAt = Date.now();
-      acc.nextDueAt =
-        Date.now() + KEEPALIVE_MIN_MS + Math.floor(Math.random() * KEEPALIVE_JITTER_MS);
+
+      const newGuard = parseSidGuard(acc.cookies.sid_guard);
+      const stillVeryClose = Boolean(
+        newGuard && newGuard.expiresAt > Date.now() && (newGuard.expiresAt - Date.now() < 5 * DAY_MS),
+      );
+      acc.nextDueAt = stillVeryClose
+        ? Date.now() + DAY_MS + Math.floor(Math.random() * (12 * 3600 * 1000))
+        : Date.now() + KEEPALIVE_MIN_MS + Math.floor(Math.random() * KEEPALIVE_JITTER_MS);
+
       if (info.name || info.screen_name) acc.name = info.name || info.screen_name;
       acc.userId = String(info.user_id_str || info.user_id || acc.userId || '');
 
-      await fs.writeFile(this.#cookieFilePath(acc), `${JSON.stringify(acc.cookies, null, 2)}\n`, 'utf8');
-      if (rotated) log(`[成功] sessionid 已轮换（尾号 ${oldSid.slice(-8)} → ${String(acc.cookies.sessionid).slice(-8)}）`);
-      else log('[信息] sessionid 未轮换，会话仍被服务端认可');
+      await this.patchCookiesOnly(acc, acc.cookies, { persistDisk: true }).catch(() => {});
+      if (rotated) {
+        log(`[成功] 会话凭证已滑动续期（session尾号 ${oldSid.slice(-8)} → ${String(acc.cookies.sessionid).slice(-8)}）`);
+      } else {
+        log('[信息] 会话仍处于有效窗口，服务端认可当前凭证');
+      }
 
-      // 纯豆包短信账号不再调用飞书 biz_auth 续签接口；仅真实绑定飞书的历史号才按需续签
+      // 仅真实绑定飞书（拥有 larkUid）的账号才调用飞书 biz_auth 续签接口；原生豆包号绝不触碰桌面飞书委托端点
       let lark = null;
-      const isPureDoubao = isSmsKeepaliveAccount(acc) && !(acc.lark && acc.lark.larkUid);
-      if (!isPureDoubao) {
+      if (Boolean(acc.lark && acc.lark.larkUid)) {
         try {
           lark = await this.#renewLark(client, acc, log);
         } catch (err) {
@@ -1196,17 +1362,22 @@ class AccountStore {
 
       await this.saveOne(acc);
       const status = this.#enrich(acc);
-      return { ok: true, rotated, lark: lark ? { has: true, expiresAt: status.lark.expiresAt, remainingDays: status.lark.remainingDays } : { has: false }, status };
+      return {
+        ok: true,
+        rotated,
+        lark: lark ? { has: true, expiresAt: status.lark.expiresAt, remainingDays: status.lark.remainingDays } : { has: false },
+        status,
+      };
     } finally {
-      // 直连模式只需释放代理 dispatcher，没有浏览器要回收
       await client.close().catch(() => {});
     }
   }
 
-  /** 非短信账号临期/过期只读探测（不起浏览器、不强制续签；确认已过期才标记 invalid 避免任务白撞）。 */
+  /** 非原生豆包账号（如飞书企业号）临期/过期只读探测（不起浏览器、不强制续签；连续 2 次确认过期才标记 invalid）。 */
   async #passiveSessionCheck(acc) {
     if (!acc || !acc.cookies?.sessionid) return { ok: false, expired: false };
-    const deviceFile = acc.phone ? deviceFileForPhone(acc.phone) || '' : '';
+    const cleanPhone = /^1\d{10}$/.test(String(acc.phone || '').trim()) ? String(acc.phone).trim() : '';
+    const deviceFile = cleanPhone ? deviceFileForPhone(cleanPhone) || '' : '';
     const client = new PassportClient({
       transport: 'direct',
       cookies: acc.cookies,
@@ -1220,18 +1391,21 @@ class AccountStore {
         Number(info.error_code) === 13
         || /会话过期|重新登录|登录态已失效|session_expired/i.test(String(info.description || info.message || ''));
       if (!valid && expired) {
-        await this.markInvalid(acc, `被动巡检确认会话已过期（error_code=${info.error_code || 'unknown'}）`);
-        this.log(`[保活] 非短信账号「${acc.name || acc.id}」会话已确认过期，已标记失效以免派单空耗`);
+        const strikes = Number(this._expiredConfirmById.get(acc.id) || 0) + 1;
+        this._expiredConfirmById.set(acc.id, strikes);
+        if (strikes < 2) {
+          this.log(`[保活] 非原生豆包账号「${acc.name || acc.id}」首次检出会话过期信号（第1/2次），延后复核`);
+          return { ok: false, expired: false };
+        }
+        this._expiredConfirmById.delete(acc.id);
+        await this.markInvalid(acc, `被动巡检连续2次确认会话已过期（error_code=${info.error_code || 'unknown'}）`);
+        this.log(`[保活] 非原生豆包账号「${acc.name || acc.id}」会话已确认过期，已标记失效以免派单空耗`);
         return { ok: false, expired: true };
       }
       if (valid) {
+        this._expiredConfirmById.delete(acc.id);
         const live = client.cookies.toJSON();
-        const oldSid = String(acc.cookies.sessionid);
-        acc.cookies = { ...acc.cookies, ...live };
-        if (acc.cookies.sessionid && String(acc.cookies.sessionid) !== oldSid) {
-          await fs.writeFile(this.#cookieFilePath(acc), `${JSON.stringify(acc.cookies, null, 2)}\n`, 'utf8').catch(() => {});
-          await this.saveOne(acc).catch(() => {});
-        }
+        await this.patchCookiesOnly(acc, live, { persistDisk: true }).catch(() => {});
         return { ok: true, expired: false };
       }
       return { ok: false, expired: false };
@@ -1241,106 +1415,136 @@ class AccountStore {
   }
 
   /**
-   * 后台巡检：错峰保活每个账号。
-   * 使用 _sweeping 重入锁、同机出站节流与连续失败熔断，并在纯 HTTP 下兼顾非短信账号的临期预警验证。
+   * 后台巡检：低频拟人错峰保活每个账号。
+   * 视频出片并发高峰自动让路、新号 2h 静默期内免打扰、近 5 天有出片且会话余量 >=10 天自动免检顺延。
    */
   start() {
     if (this.timer) return;
+    const sleepAbortable = async (ms) => {
+      const end = Date.now() + Math.max(0, ms);
+      while (Date.now() < end) {
+        if (!this.timer) return false;
+        await new Promise((r) => setTimeout(r, Math.min(1000, end - Date.now())));
+      }
+      return true;
+    };
     const run = async () => {
       if (this._sweeping) {
         this.log('[保活] 上一轮巡检未结束，跳过本轮');
         return;
       }
+      if (this._isVideoBusy && this._isVideoBusy()) {
+        this.log('[保活] 当前视频出片处于并发高峰，本轮后台保活自动避让');
+        return;
+      }
       this._sweeping = true;
       await this.#runSerial('keepalive_sweep', async () => {
-      let done = 0;
-      let failed = 0;
-      let consecutiveFails = 0;
-      try {
-        const now = Date.now();
-        for (const acc of this.accounts.slice()) {
-          // 巡检被暂停（timer 已清空）就不再往下跑：否则「暂停」按钮要等整轮跑完才生效。
-          if (!this.timer) {
-            this.log('[保活] 巡检已暂停，本轮中止');
-            break;
-          }
-          // 每轮最多 N 个
-          if (done >= SWEEP_MAX_PER_ROUND) {
-            this.log(`[保活] 本轮已达上限 ${SWEEP_MAX_PER_ROUND} 个，剩余账号下一轮再处理`);
-            break;
-          }
-          // 连续失败熔断
-          if (consecutiveFails >= SWEEP_MAX_CONSECUTIVE_FAILS) {
-            this.log(`[保活] 连续失败 ${consecutiveFails} 次，熔断本轮（${FAIL_BACKOFF_MS / 60000}min 后重试）`);
-            break;
-          }
-          if (this.clusterManager && !this.clusterManager.isEnabled()) {
-            break;
-          }
-          if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) {
-            continue;
-          }
-          if (acc.invalid || acc.disabled || !acc.cookies || !acc.cookies.sessionid) continue;
+        let done = 0;
+        let failed = 0;
+        let consecutiveFails = 0;
+        try {
+          const now = Date.now();
+          for (const acc of this.accounts.slice()) {
+            if (!this.timer) {
+              this.log('[保活] 巡检已暂停，本轮中止');
+              break;
+            }
+            if (this._isVideoBusy && this._isVideoBusy()) {
+              this.log('[保活] 视频出片进入并发高峰，中止本轮剩余保活');
+              break;
+            }
+            if (done >= SWEEP_MAX_PER_ROUND) {
+              this.log(`[保活] 本轮已达温柔错峰上限 ${SWEEP_MAX_PER_ROUND} 个，剩余账号下一轮再处理`);
+              break;
+            }
+            if (consecutiveFails >= SWEEP_MAX_CONSECUTIVE_FAILS) {
+              this.log(`[保活] 连续失败 ${consecutiveFails} 次，熔断本轮（${FAIL_BACKOFF_MS / 60000}min 后重试）`);
+              break;
+            }
+            if (this.clusterManager && !this.clusterManager.isEnabled()) {
+              break;
+            }
+            if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) {
+              continue;
+            }
+            if (acc.invalid || acc.disabled || !acc.cookies || !acc.cookies.sessionid) continue;
 
-          const guard = parseSidGuard(acc.cookies && acc.cookies.sid_guard);
-          if (!isSmsKeepaliveAccount(acc)) {
-            // 非短信账号不做主动续期；仅在 sid_guard 显示已过期或不足 1 天时做只读临期核验（每 12h 至多 1 次）
-            const passiveDue = guard && (guard.expiresAt <= now || (guard.expiresAt - now < DAY_MS));
-            const lastPassive = Number(acc._lastPassiveCheckAt || 0);
-            if (passiveDue && (now - lastPassive) >= 12 * 3600 * 1000) {
-              acc._lastPassiveCheckAt = now;
+            // 新注册/新登录 2 小时静默保护期内绝不从后台发起机房 IP 探活
+            const ageMs = acc.createdAt ? (Date.now() - Number(acc.createdAt)) : Infinity;
+            if (ageMs >= 0 && ageMs < 2 * 3600 * 1000) continue;
+
+            const curNow = Date.now();
+            const guard = parseSidGuard(acc.cookies && acc.cookies.sid_guard);
+            if (!isDoubaoKeepaliveAccount(acc, this.inspector)) {
+              const passiveDue = guard && (guard.expiresAt <= curNow || (guard.expiresAt - curNow < DAY_MS));
+              const lastPassive = Number(this._passiveCheckAtById.get(acc.id) || 0);
+              if (passiveDue && (curNow - lastPassive) >= 12 * 3600 * 1000) {
+                this._passiveCheckAtById.set(acc.id, curNow);
+                done += 1;
+                if (this.clusterManager && this.clusterManager.paceOutboundRequest) {
+                  await this.clusterManager.paceOutboundRequest(2000);
+                }
+                await this.#passiveSessionCheck(acc).catch(() => {});
+                await sleepAbortable(20_000 + Math.floor(Math.random() * 25_000));
+              }
+              continue;
+            }
+
+            const sessionUrgent = Boolean(
+              guard && guard.expiresAt - curNow > 0 && guard.expiresAt - curNow < SESSION_THRESHOLD_MS,
+            );
+            const lastVideoAt = this.healthTracker && typeof this.healthTracker.getLastVideoAt === 'function'
+              ? Number(this.healthTracker.getLastVideoAt(acc.id) || 0)
+              : 0;
+            if (!sessionUrgent && lastVideoAt > 0 && (curNow - lastVideoAt) < 5 * DAY_MS) {
+              // 近 5 天内有真实画布出片活动且会话剩余 >=10 天：自动免检顺延，避免多余探活
+              const deferredDue = lastVideoAt + KEEPALIVE_MIN_MS + Math.floor(Math.random() * DAY_MS);
+              if ((acc.nextDueAt || 0) < deferredDue) acc.nextDueAt = deferredDue;
+              continue;
+            }
+
+            const due = acc.nextDueAt || 0;
+            if (curNow >= due || sessionUrgent) {
+              if (sessionUrgent) this.log(`[保活] 账号「${acc.name || acc.id}」会话剩余不足 10 天，进入温柔滑动续期`);
               done += 1;
               if (this.clusterManager && this.clusterManager.paceOutboundRequest) {
-                await this.clusterManager.paceOutboundRequest(1500);
+                await this.clusterManager.paceOutboundRequest(2000);
               }
-              await this.#passiveSessionCheck(acc).catch(() => {});
-              await new Promise((r) => setTimeout(r, 1000 + Math.floor(Math.random() * 1500)));
+              try {
+                await this.keepalive(acc.id);
+                consecutiveFails = 0;
+              } catch (err) {
+                if (err && err.code === 'KEEPALIVE_EXPIRED_CONFIRM_PENDING') {
+                  this.log(`[保活] ${err.message}`);
+                } else {
+                  failed += 1;
+                  consecutiveFails += 1;
+                  this.log(`[保活] 账号「${acc.name || acc.id}」保活失败：${err.message}`);
+                  const backoff = FAIL_BACKOFF_MS + Math.floor(Math.random() * FAIL_BACKOFF_MS);
+                  acc.nextDueAt = Date.now() + backoff;
+                  acc.lastError = err.message;
+                  await this.saveOne(acc).catch(() => {});
+                }
+              }
+              await sleepAbortable(20_000 + Math.floor(Math.random() * 25_000));
             }
-            continue;
           }
-
-          const sessionUrgent =
-            guard && guard.expiresAt - now > 0 && guard.expiresAt - now < SESSION_THRESHOLD_MS;
-          const due = acc.nextDueAt || 0;
-          if (now >= due || sessionUrgent) {
-            if (sessionUrgent) this.log(`[保活] 账号「${acc.name || acc.id}」会话临近过期，提前保活`);
-            done += 1;
-            if (this.clusterManager && this.clusterManager.paceOutboundRequest) {
-              await this.clusterManager.paceOutboundRequest(1500);
-            }
-            try {
-              await this.keepalive(acc.id);
-              consecutiveFails = 0;
-            } catch (err) {
-              failed += 1;
-              consecutiveFails += 1;
-              this.log(`[保活] 账号「${acc.name || acc.id}」保活失败：${err.message}`);
-              // 失败退避：推后 nextDueAt，保证下一轮不会立刻重试同一个坏号
-              const backoff = FAIL_BACKOFF_MS + Math.floor(Math.random() * FAIL_BACKOFF_MS);
-              acc.nextDueAt = Date.now() + backoff;
-              acc.lastError = err.message;
-              await this.saveOne(acc).catch(() => {});
-            }
-            await new Promise((r) => setTimeout(r, 1000 + Math.floor(Math.random() * 1500)));
-          }
+          if (done) this.log(`[保活] 本轮结束：处理 ${done} 个（成功 ${done - failed}，失败 ${failed}）`);
+        } finally {
+          this._sweeping = false;
         }
-        if (done) this.log(`[保活] 本轮结束：处理 ${done} 个（成功 ${done - failed}，失败 ${failed}）`);
-      } finally {
-        this._sweeping = false;
-      }
       });
     };
-    const first = setTimeout(run, 60 * 1000);
+    const first = setTimeout(run, 90 * 1000);
     if (first.unref) first.unref();
     this._firstTimer = first;
     this.timer = setInterval(run, SWEEP_INTERVAL_MS);
     if (this.timer.unref) this.timer.unref();
-    const eligible = this.accounts.filter(isSmsKeepaliveAccount).length;
-    this.log(`[账号] 保活巡检已启动：仅豆包验证码登录 ${eligible} 个（飞书授权不保活），错峰 3~5 天/账号，每轮最多 ${SWEEP_MAX_PER_ROUND} 个、连续失败 ${SWEEP_MAX_CONSECUTIVE_FAILS} 次熔断、失败退避 ${FAIL_BACKOFF_MS / 3600000}h、单号超时 ${KEEPALIVE_TIMEOUT_MS / 1000}s`);
+    const eligible = this.accounts.filter((a) => isDoubaoKeepaliveAccount(a, this.inspector)).length;
+    this.log(`[账号] 温柔保活巡检已启动：原生豆包账号 ${eligible} 个（飞书授权不主动保活），闲置错峰 5~7 天/号、提前 10 天滑动续期，每轮至多 ${SWEEP_MAX_PER_ROUND} 个、号间间隔 20~45s、连续失败 ${SWEEP_MAX_CONSECUTIVE_FAILS} 次熔断`);
   }
 
   stop() {
-    // 首跑 Timer 也要清：启动后 60s 内点暂停，否则它还会触发一轮
     if (this._firstTimer) {
       clearTimeout(this._firstTimer);
       this._firstTimer = null;
@@ -1352,4 +1556,12 @@ class AccountStore {
   }
 }
 
-module.exports = { AccountStore, DpopSigner, BIZ_AUTH_CLIENT_ID, BIZ_AUTH_PATH, isSmsKeepaliveAccount };
+module.exports = {
+  AccountStore,
+  DpopSigner,
+  BIZ_AUTH_CLIENT_ID,
+  BIZ_AUTH_PATH,
+  isSmsKeepaliveAccount,
+  isDoubaoKeepaliveAccount,
+  isLarkBoundAccount,
+};

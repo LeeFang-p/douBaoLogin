@@ -1157,6 +1157,31 @@ class Db {
     return r.rowCount > 0;
   }
 
+  /**
+   * 仅原子更新单个账号的 cookies 与 cookie_count 列（绝不触碰 disabled / invalid / bound_node_id 等状态列），
+   * 彻底根除后台巡检/出片回写旧快照把管理员刚停用的账号复活的竞态。
+   * bumpUpdatedAt 仅在核心会话凭证（sessionid / sid_guard / s_v_web_id）轮换时传 true，避免普通 msToken 刷新惊动全集群每 15s 重拉全表。
+   */
+  async patchDoubaoAccountCookies(accId, cookiesObj, { bumpUpdatedAt = false } = {}) {
+    await this.ready;
+    const key = String(accId || '').trim();
+    if (!key || !cookiesObj || typeof cookiesObj !== 'object') return false;
+    const json = JSON.stringify(cookiesObj);
+    const cnt = Object.keys(cookiesObj).length;
+    if (bumpUpdatedAt) {
+      const r = await this.#query(
+        'UPDATE dl_doubao_accounts SET cookies = $1, cookie_count = $2, updated_at = $3 WHERE acc_id = $4',
+        [json, cnt, Date.now(), key],
+      );
+      return (r.rowCount || 0) > 0;
+    }
+    const r = await this.#query(
+      'UPDATE dl_doubao_accounts SET cookies = $1, cookie_count = $2 WHERE acc_id = $3',
+      [json, cnt, key],
+    );
+    return (r.rowCount || 0) > 0;
+  }
+
   /** 只更新单个账号的去水印状态，不动其他字段。status: '' | 'done' | 'failed' | 'expired' */
   async setWatermarkStatus(accId, status, at = Date.now()) {
     await this.ready;
@@ -2289,12 +2314,16 @@ class Db {
     const deviceCut = now - 90 * 86_400_000;
     const taskCut = taskRetentionDays > 0 ? now - taskRetentionDays * 86_400_000 : 0;
 
+    const smsCut = now - 30 * 86_400_000;
     const queries = [
       this.#query(`DELETE FROM dl_node_commands WHERE status IN ('done','failed') AND created_at < $1`, [cmdCut]).catch(() => ({ rowCount: 0 })),
       this.#query(`DELETE FROM dl_video_quota_ledger WHERE created_at < $1`, [ledgerCut]).catch(() => ({ rowCount: 0 })),
       this.#query(`DELETE FROM dl_video_quota_blocks WHERE blocked_until < $1`, [blockCut]).catch(() => ({ rowCount: 0 })),
       this.#query(`DELETE FROM dl_user_sessions WHERE expires_at < $1`, [now]).catch(() => ({ rowCount: 0 })),
       this.#query(`DELETE FROM dl_device_states WHERE updated_at IS NOT NULL AND updated_at < $1`, [deviceCut]).catch(() => ({ rowCount: 0 })),
+      this.#query(`DELETE FROM dl_sms_list_items WHERE status NOT IN ('queued','running','retry_slow') AND created_at < $1`, [smsCut]).catch(() => ({ rowCount: 0 })),
+      this.#query(`DELETE FROM dl_sms_list_jobs WHERE status NOT IN ('queued','running') AND created_at < $1`, [smsCut]).catch(() => ({ rowCount: 0 })),
+      this.#query(`DELETE FROM dl_sms_batch_tasks WHERE status NOT IN ('queued','running') AND created_at < $1`, [smsCut]).catch(() => ({ rowCount: 0 })),
     ];
     if (taskCut > 0) {
       queries.push(
@@ -2303,7 +2332,7 @@ class Db {
       );
     }
     const results = await Promise.all(queries);
-    const [c1, c2, c3, c4, c5, c6, c7] = results;
+    const [c1, c2, c3, c4, c5, c8, c9, c10, c6, c7] = results;
     return {
       commandsDeleted: Number(c1?.rowCount || 0),
       quotaLedgerDeleted: Number(c2?.rowCount || 0),
@@ -2311,7 +2340,7 @@ class Db {
       sessionsDeleted: Number(c4?.rowCount || 0),
       deviceStatesDeleted: Number(c5?.rowCount || 0),
       videoTasksDeleted: Number(c6?.rowCount || 0),
-      batchTasksDeleted: Number(c7?.rowCount || 0),
+      batchTasksDeleted: Number(c7?.rowCount || 0) + Number(c8?.rowCount || 0) + Number(c9?.rowCount || 0) + Number(c10?.rowCount || 0),
     };
   }
 

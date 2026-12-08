@@ -37,6 +37,7 @@ class ClusterScheduler {
     this.rrCursor = 0;
     this.lastFailoverSweepAt = 0;
     this.nodeNextDispatchAt = new Map(); // nodeId -> 下一次允许派单时间戳（实现 dispatchJitter）
+    this.accLastAssignedAt = new Map(); // accId -> Leader 内存最近派单时间戳（防 2s 相邻轮次连击穿透 perAccountMinGapSec）
     this.unassignedReasons = new Map(); // taskId -> 最近一轮未能分配的原因（透出到前端）
   }
 
@@ -179,11 +180,24 @@ class ClusterScheduler {
 
       for (const task of unassigned) {
         if (assignedCount >= maxRound) break;
+        const nextTaskDispatchAt = Number(task.params?.extra?.nextDispatchAfter || 0);
+        if (nextTaskDispatchAt > now) {
+          this.unassignedReasons.set(String(task.id), '正在重新错峰匹配健康账号...');
+          continue;
+        }
         const tried = new Set((Array.isArray(task.triedAccounts) ? task.triedAccounts : []).map(String));
         if (tried.size >= maxSwitches) {
           await this.videoTasks.fail(task.id, `已连续换号 ${tried.size} 次仍失败，请检查提示词或号池状态`).catch(() => {});
           this.unassignedReasons.delete(String(task.id));
           continue;
+        }
+
+        const rawBounce = task.params?.extra?.bounceSkipAccounts;
+        const bounceSkip = new Set();
+        if (rawBounce && typeof rawBounce === 'object') {
+          for (const [bid, bts] of Object.entries(rawBounce)) {
+            if (bid && (now - Number(bts || 0)) < 45_000) bounceSkip.add(String(bid));
+          }
         }
 
         const is25 = /2\.?5|v2\.?5/i.test(String(task.model || ''));
@@ -192,7 +206,13 @@ class ClusterScheduler {
 
         // 筛选绑定在「在线+已启用+未熔断+有空闲并发槽位」节点上的健康账号（允许同节点同轮按空闲槽位并发分配不同账号）
         let pool = allAccounts.filter((acc) => {
-          if (tried.has(String(acc.id))) return false;
+          if (tried.has(String(acc.id)) || bounceSkip.has(String(acc.id))) return false;
+          // 纯画布出片硬门槛：必须具备真实字节签发的 s_v_web_id，缺证号先静默等待补采，严禁裸奔或伪造 verify_
+          const svid = String(acc.cookies?.s_v_web_id || '').trim();
+          if (!svid || /^verify_\d+$/.test(svid)) {
+            reasonCounts.warm += 1;
+            return false;
+          }
           const prof = this.inspector ? this.inspector.getProfile(acc.id) : null;
           if (is25 && !prof?.canSeedance25) { reasonCounts.model += 1; return false; }
           if (!is25 && prof?.canSeedance25) { reasonCounts.model += 1; return false; }
@@ -206,10 +226,13 @@ class ClusterScheduler {
               reasonCounts.quota += 1;
               return false;
             }
-            if (minGapMs > 0) {
-              const lastV = this.health.getLastVideoAt(acc.id);
-              if (lastV > 0 && (now - lastV) < minGapMs) { reasonCounts.gap += 1; return false; }
-            }
+          }
+          if (minGapMs > 0) {
+            const lastV = Math.max(
+              Number(this.health ? this.health.getLastVideoAt(acc.id) : 0),
+              Number(this.accLastAssignedAt.get(String(acc.id)) || 0),
+            );
+            if (lastV > 0 && (now - lastV) < minGapMs) { reasonCounts.gap += 1; return false; }
           }
           const blk = blocks[String(acc.accId || acc.id || acc.userId)];
           if (blk && Number(blk.blockedUntil || 0) > now) { reasonCounts.cool += 1; return false; }
@@ -284,6 +307,7 @@ class ClusterScheduler {
           pick.slot.free -= 1;
           pick.slot.used += 1;
           accActiveCount.set(String(pick.acc.id), (accActiveCount.get(String(pick.acc.id)) || 0) + 1);
+          this.accLastAssignedAt.set(String(pick.acc.id), now);
           const jMin = Math.max(0, Number(this.cluster.config.dispatchJitterMinSec) || 0);
           const jMax = Math.max(jMin, Number(this.cluster.config.dispatchJitterMaxSec) || 0);
           if (jMax > 0) {

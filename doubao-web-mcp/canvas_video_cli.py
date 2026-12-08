@@ -121,10 +121,20 @@ class ResultWriter:
 
 
 def image_size_bytes(data: bytes):
-    """从内存 bytes 读 PNG/JPEG/WEBP 头拿宽高，避免依赖 PIL。"""
+    """读取图片真实宽高（优先 PIL + EXIF 方向校正，兜底 PNG/JPEG/WEBP 二进制头解析）。"""
     if not data:
         return 0, 0
-    if data[:8] == b"\x89PNG\r\n\x1a\n":
+    try:
+        import io as _io
+        from PIL import Image as _Image, ImageOps as _ImageOps
+        with _Image.open(_io.BytesIO(data)) as _im:
+            _im = _ImageOps.exif_transpose(_im)
+            w, h = _im.size
+            if w > 0 and h > 0:
+                return int(w), int(h)
+    except Exception:
+        pass
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
         w, h = struct.unpack(">II", data[16:24])
         return int(w), int(h)
     if data[:2] == b"\xff\xd8":  # JPEG
@@ -139,8 +149,21 @@ def image_size_bytes(data: bytes):
                 return int(w), int(h)
             seg = struct.unpack(">H", data[i + 2:i + 4])[0]
             i += 2 + seg
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return 0, 0
+    if len(data) >= 30 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        chunk = data[12:16]
+        if chunk == b"VP8X" and len(data) >= 30:
+            w = 1 + int.from_bytes(data[24:27], "little")
+            h = 1 + int.from_bytes(data[27:30], "little")
+            return int(w), int(h)
+        if chunk == b"VP8 " and len(data) >= 30 and data[23:26] == b"\x9d\x01\x2a":
+            w = int.from_bytes(data[26:28], "little") & 0x3FFF
+            h = int.from_bytes(data[28:30], "little") & 0x3FFF
+            return int(w), int(h)
+        if chunk == b"VP8L" and len(data) >= 25 and data[20] == 0x2F:
+            bits = int.from_bytes(data[21:25], "little")
+            w = (bits & 0x3FFF) + 1
+            h = ((bits >> 14) & 0x3FFF) + 1
+            return int(w), int(h)
     return 0, 0
 
 
@@ -158,6 +181,7 @@ class CanvasClient:
         self.device_id = device_id
         self.web_id = web_id
         self.fp = resolve_web_fp(cookies, str(device_id or cookies.get("sessionid") or ""))
+        self.web_tab_id = str(uuid.uuid4())
         self.cookie_file = cookie_file
         self.sign_profile = load_sign_profile_from_fp_file(fp_file, str(device_id or cookies.get("sessionid") or ""))
         on_ck = lambda inc: absorb_cookie_updates(inc, self.cookies, cookie_file=self.cookie_file)
@@ -169,6 +193,13 @@ class CanvasClient:
                 on_cookies=on_ck,
                 timeout=120.0,
             )
+            # 跨域上传/CDN拉流专用浏览器 TLS 会话：同款 Chrome 指纹，但零豆包 Cookie 外发、零第三方 Set-Cookie 污染
+            self.upload_http = CurlSyncCompatClient(
+                proxy=proxy or None,
+                trust_env=bool(proxy),
+                on_cookies=None,
+                timeout=180.0,
+            )
         except Exception as exc:
             if os.environ.get("DOUBAO_ALLOW_STDLIB_TLS") != "1":
                 raise RuntimeError(f"curl_cffi Chrome 146 TLS 初始化失败，拒绝静默降级 httpx：{exc}") from exc
@@ -178,12 +209,21 @@ class CanvasClient:
                 proxy=proxy or None,
                 trust_env=bool(proxy),
             )
+            self.upload_http = self.http
         self._sign_cache = None
         self.raw_events = []
 
+    def close(self):
+        for h in (getattr(self, "http", None), getattr(self, "upload_http", None)):
+            if h is not None and hasattr(h, "close"):
+                try:
+                    h.close()
+                except Exception:
+                    pass
+
     # ---------------- 基础设施 ----------------
     def _params(self):
-        return {
+        params = {
             "version_code": "20800",
             "language": "zh",
             "device_platform": "web",
@@ -202,9 +242,11 @@ class CanvasClient:
             "samantha_web": "1",
             "web_platform": "browser",
             "use-olympus-account": "1",
-            "fp": self.fp,
-            "web_tab_id": str(uuid.uuid4()),
+            "web_tab_id": self.web_tab_id,
         }
+        if self.fp:
+            params["fp"] = self.fp
+        return params
 
     def _headers(self, cws=None):
         return build_web_headers(
@@ -335,18 +377,31 @@ class CanvasClient:
         return item_id, d.get("workspace_version") or version
 
     # ---------------- 素材上传 ----------------
-    def upload_image(self, path):
+    def _cross_site_headers(self, content_type: str = "", extra: dict = None):
+        return build_web_headers(
+            referer=f"{BASE}/",
+            origin=BASE,
+            sec_fetch_site="cross-site",
+            content_type=content_type,
+            cookie_header="",
+            extra=extra or {},
+        )
+
+    def upload_image(self, path, cws=None):
         """从本地路径上传图片。"""
         p = Path(path)
-        return self.upload_image_bytes(p.read_bytes(), p.name)
+        return self.upload_image_bytes(p.read_bytes(), p.name, cws=cws)
 
-    def upload_image_bytes(self, data: bytes, name: str):
+    def upload_image_bytes(self, data: bytes, name: str, cws=None):
         """纯内存直传图片：prepare_upload(rt=2) → ApplyImageUpload → PUT → Commit，返回 tos uri。"""
+        w, h = image_size_bytes(data)
+        if w <= 0 or h <= 0:
+            raise CanvasError("material_error", f"参考图片损坏或无法识别有效宽高({w}x{h})：{name}")
         ext = name.rsplit(".", 1)[-1].lower() if "." in name else "jpg"
         crc = format(zlib.crc32(data) & 0xFFFFFFFF, "08x")
 
         j = self.post("/alice/resource/prepare_upload",
-                      {"tenant_id": "5", "scene_id": "5", "resource_type": 2})
+                      {"tenant_id": "5", "scene_id": "5", "resource_type": 2}, cws=cws)
         self._check(j, "prepare_upload(image)")
         d = j["data"]
         service_id = d["service_id"]
@@ -357,7 +412,10 @@ class CanvasClient:
             f"&ServiceId={service_id}&NeedFallback=true"
             f"&FileSize={len(data)}&FileExtension=.{ext}&s=jdnfglwfkl"
         )
-        r = self.http.get(apply_url, headers=self._aws_headers("GET", apply_url, "", tok))
+        apply_hdrs = self._headers(cws)
+        apply_hdrs.pop("Content-Type", None)
+        apply_hdrs.update(self._aws_headers("GET", apply_url, "", tok))
+        r = self.http.get(apply_url, headers=apply_hdrs)
         body = r.json()
         res = body.get("Result")
         if not res:
@@ -368,10 +426,14 @@ class CanvasClient:
         store_uri, tos_auth, session_key = store["StoreUri"], store["Auth"], addr["SessionKey"]
         hosts = addr.get("UploadHosts") or ["tos-mya2lf.vodupload.com"]
 
-        up = self.http.post(
+        tos_hdrs = self._cross_site_headers(
+            content_type="application/octet-stream",
+            extra={"Authorization": tos_auth, "Content-CRC32": crc},
+        )
+        up = self.upload_http.post(
             f"https://{hosts[0]}/upload/v1/{store_uri}",
             content=data,
-            headers={"Authorization": tos_auth, "Content-CRC32": crc},
+            headers=tos_hdrs,
             timeout=httpx.Timeout(300.0, connect=30.0),
         )
         try:
@@ -383,7 +445,8 @@ class CanvasClient:
 
         commit_url = f"{BASE}/top/v1?Action=CommitImageUpload&Version=2018-08-01&ServiceId={service_id}"
         cbody = json.dumps({"SessionKey": session_key})
-        hh = self._aws_headers("POST", commit_url, cbody, tok)
+        hh = self._headers(cws)
+        hh.update(self._aws_headers("POST", commit_url, cbody, tok))
         hh["Content-Type"] = "application/json"
         cr = self.http.post(commit_url, content=cbody, headers=hh)
         cj = cr.json()
@@ -391,7 +454,6 @@ class CanvasClient:
         if not results or results[0].get("UriStatus") != 2000:
             raise CanvasError("error", f"CommitImageUpload 失败：{str(cj)[:300]}")
 
-        w, h = image_size_bytes(data)
         # 注册资源：抓包里上传完必须 register 一次（scene_id=148），否则提交生成时
         # 服务端拿不到资源归属，会直接回「生成失败，请重试」
         import hashlib
@@ -409,7 +471,7 @@ class CanvasClient:
                                    "size": len(data), "file_name": name},
                 }},
             }],
-        })
+        }, cws=cws)
         rid = None
         if isinstance(reg, dict) and reg.get("code") == 0:
             rid = ((reg.get("data") or {}).get(store_uri) or {}).get("resource_id")
@@ -420,18 +482,18 @@ class CanvasClient:
         log(f"图片已上传：{store_uri} ({w}x{h}) resource_id={rid or '-'}")
         return {"uri": store_uri, "width": w, "height": h, "name": name, "resource_id": rid}
 
-    def upload_video(self, path):
+    def upload_video(self, path, cws=None):
         """从本地路径上传视频。"""
         p = Path(path)
-        return self.upload_video_bytes(p.read_bytes(), p.name)
+        return self.upload_video_bytes(p.read_bytes(), p.name, cws=cws)
 
-    def upload_video_bytes(self, data: bytes, name: str):
+    def upload_video_bytes(self, data: bytes, name: str, cws=None):
         """纯内存直传视频：prepare_upload(rt=4, tenant=4/scene=133) → VOD ApplyUploadInner(2020-11-19) → TOS → CommitUploadInner。"""
         ext = name.rsplit(".", 1)[-1].lower() if "." in name else "mp4"
         crc = format(zlib.crc32(data) & 0xFFFFFFFF, "08x")
 
         j = self.post("/alice/resource/prepare_upload",
-                      {"tenant_id": "4", "scene_id": "133", "resource_type": 4})
+                      {"tenant_id": "4", "scene_id": "133", "resource_type": 4}, cws=cws)
         self._check(j, "prepare_upload(video)")
         d = j["data"]
         service_id = d["service_id"]
@@ -442,7 +504,11 @@ class CanvasClient:
             f"&SpaceName={service_id}&FileType=video&IsInner=1"
             f"&FileSize={len(data)}&FileExtension=.{ext}"
         )
-        r = self.http.get(apply_url, headers=self._aws_headers("GET", apply_url, "", tok, service="vod"))
+        vod_apply_hdrs = self._cross_site_headers(
+            content_type="",
+            extra=self._aws_headers("GET", apply_url, "", tok, service="vod"),
+        )
+        r = self.upload_http.get(apply_url, headers=vod_apply_hdrs)
         body = r.json()
         res = body.get("Result")
         if not res:
@@ -460,10 +526,14 @@ class CanvasClient:
         host = node.get("UploadHost") or "tos-cn-v-3640cb.snssdk.com"
         pre_vid = node.get("Vid") or ""
 
-        up = self.http.post(
+        vod_tos_hdrs = self._cross_site_headers(
+            content_type="application/octet-stream",
+            extra={"Authorization": auth, "Content-CRC32": crc},
+        )
+        up = self.upload_http.post(
             f"https://{host}/upload/v1/{store_uri}",
             content=data,
-            headers={"Authorization": auth, "Content-CRC32": crc},
+            headers=vod_tos_hdrs,
             timeout=httpx.Timeout(600.0, connect=30.0),
         )
         try:
@@ -475,9 +545,11 @@ class CanvasClient:
 
         commit_url = f"https://vod.bytedanceapi.com/?Action=CommitUploadInner&Version=2020-11-19&SpaceName={service_id}"
         cbody = json.dumps({"SessionKey": session_key, "Functions": []})
-        hh = self._aws_headers("POST", commit_url, cbody, tok, service="vod")
-        hh["Content-Type"] = "application/json"
-        cr = self.http.post(commit_url, content=cbody, headers=hh)
+        hh = self._cross_site_headers(
+            content_type="application/json",
+            extra=self._aws_headers("POST", commit_url, cbody, tok, service="vod"),
+        )
+        cr = self.upload_http.post(commit_url, content=cbody, headers=hh)
         cj = cr.json()
         results = (cj.get("Result") or {}).get("Results") or []
         vid = (results[0].get("Vid") if results else "") or pre_vid
@@ -486,7 +558,7 @@ class CanvasClient:
         log(f"视频已上传：vid={vid} ({name})")
         return {"vid": vid, "store_uri": store_uri, "name": name}
 
-    def upload_audio_as_video(self, path, tmp_dir):
+    def upload_audio_as_video(self, path, tmp_dir, cws=None):
         """豆包画布原生仅支持图片(1)与视频(3)，用 ffmpeg 将音频封装为带原声音轨的 MP4 后走参考视频通道上传（限制 ≤ 5MB）。"""
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
@@ -496,7 +568,7 @@ class CanvasClient:
             except Exception:
                 ffmpeg = None
         if not ffmpeg:
-            raise CanvasError("error", "未检测到 ffmpeg，无法将参考音频封装为 MP4")
+            raise CanvasError("material_error", "未检测到 ffmpeg，无法将参考音频封装为 MP4")
         src = Path(path)
         out_mp4 = Path(tmp_dir) / f"aud_{uuid.uuid4().hex[:10]}.mp4"
         out_mp4.parent.mkdir(parents=True, exist_ok=True)
@@ -507,7 +579,7 @@ class CanvasClient:
         except Exception:
             a_kbps = 96
         cmd = [
-            ffmpeg, "-y", "-loglevel", "error",
+            ffmpeg, "-y", "-loglevel", "error", "-threads", "1",
             "-f", "lavfi", "-i", "color=c=black:s=640x360:r=15",
             "-i", str(src),
             "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage", "-pix_fmt", "yuv420p",
@@ -517,9 +589,9 @@ class CanvasClient:
         ]
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         if p.returncode != 0 or not out_mp4.exists():
-            raise CanvasError("error", f"参考音频转封装 MP4 失败：{(p.stderr or '')[:300]}")
+            raise CanvasError("material_error", f"参考音频转封装 MP4 失败：{(p.stderr or '')[:300]}")
         try:
-            info = self.upload_video(str(out_mp4))
+            info = self.upload_video(str(out_mp4), cws=cws)
             log(f"参考音频已封装并上传：{src.name} -> vid={info['vid']}")
             return info
         finally:
@@ -796,12 +868,116 @@ def main():
             except Exception:
                 pass
 
+        def _acquire_ffmpeg_lock(timeout_s=240.0):
+            """跨进程文件互斥锁：同机同一时刻最多只允许 1 个 ffmpeg 压缩进程，防 8 并发打爆 2C2G 云服务器。"""
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            lock_file = cache_dir / ".ffmpeg_transcode.lock"
+            deadline = time.time() + timeout_s
+            while time.time() < deadline:
+                try:
+                    if lock_file.exists() and (time.time() - lock_file.stat().st_mtime) > 180:
+                        lock_file.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                try:
+                    fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    os.write(fd, str(os.getpid()).encode("ascii"))
+                    os.close(fd)
+                    return lock_file
+                except FileExistsError:
+                    time.sleep(0.5 + random.uniform(0.0, 0.4))
+                except Exception:
+                    return None
+            return None
+
+        def _ensure_compliant_cached_file(kind_: str, src_file: Path, logical_name: str):
+            """校验并对超限参考素材自动压缩（图 ≤ 2MB/2560px，音视频 ≤ 5MB），消除超限导致豆包报 code=3 误判风控。"""
+            from media_compress import (
+                IMG_MAX_BYTES,
+                IMG_MAX_DIM,
+                MEDIA_MAX_BYTES,
+                prepare_image,
+                prepare_video,
+                prepare_audio,
+            )
+            try:
+                if not src_file.exists() or not src_file.is_file():
+                    raise CanvasError("material_error", f"参考{kind_}文件不存在：{logical_name}")
+                st_info = src_file.stat()
+                st_sz = st_info.st_size
+            except CanvasError:
+                raise
+            except Exception as exc:
+                raise CanvasError("material_error", f"读取参考{kind_}文件失败({exc})：{logical_name}") from exc
+            if st_sz <= 0:
+                raise CanvasError("material_error", f"参考{kind_}文件为空(0字节)：{logical_name}")
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cache_sig = _hashlib.sha256(
+                f"{src_file.resolve()}|{st_sz}|{int(st_info.st_mtime)}".encode("utf-8", "ignore")
+            ).hexdigest()[:24]
+            if kind_ == "image":
+                raw_b = src_file.read_bytes()
+                w0, h0 = image_size_bytes(raw_b)
+                if w0 <= 0 or h0 <= 0:
+                    raise CanvasError("material_error", f"参考图片格式无效或无法读取宽高：{logical_name}")
+                if st_sz <= IMG_MAX_BYTES and max(w0, h0) <= IMG_MAX_DIM:
+                    return raw_b, logical_name
+                comp_cache = cache_dir / f"norm_img_{cache_sig}.jpg"
+                if comp_cache.exists() and comp_cache.stat().st_size > 0:
+                    return comp_cache.read_bytes(), f"{Path(logical_name).stem}.jpg"
+                tmp_dst = cache_dir / f".imgc_{os.getpid()}_{uuid.uuid4().hex[:8]}.jpg"
+                try:
+                    prepare_image(str(src_file), str(tmp_dst))
+                    try:
+                        os.replace(tmp_dst, comp_cache)
+                        out_b = comp_cache.read_bytes()
+                    except Exception:
+                        out_b = tmp_dst.read_bytes() if tmp_dst.exists() else comp_cache.read_bytes()
+                    log(f"[material] 参考图片超限自动压缩：{logical_name} ({st_sz // 1024}KB, {w0}x{h0}) -> {len(out_b) // 1024}KB")
+                    return out_b, f"{Path(logical_name).stem}.jpg"
+                except Exception as exc:
+                    raise CanvasError("material_error", f"参考图片压缩失败({exc})：{logical_name}") from exc
+                finally:
+                    tmp_dst.unlink(missing_ok=True)
+
+            if st_sz <= MEDIA_MAX_BYTES:
+                return src_file.read_bytes(), logical_name
+
+            out_ext = ".mp4" if kind_ == "video" else ".m4a"
+            comp_cache = cache_dir / f"norm_{kind_}_{cache_sig}{out_ext}"
+            if comp_cache.exists() and comp_cache.stat().st_size > 0:
+                return comp_cache.read_bytes(), f"{Path(logical_name).stem}{out_ext}"
+            lk = _acquire_ffmpeg_lock()
+            tmp_dst = cache_dir / f".medc_{os.getpid()}_{uuid.uuid4().hex[:8]}{out_ext}"
+            try:
+                if comp_cache.exists() and comp_cache.stat().st_size > 0:
+                    return comp_cache.read_bytes(), f"{Path(logical_name).stem}{out_ext}"
+                if kind_ == "video":
+                    prepare_video(str(src_file), str(tmp_dst))
+                else:
+                    prepare_audio(str(src_file), str(tmp_dst))
+                try:
+                    os.replace(tmp_dst, comp_cache)
+                    out_b = comp_cache.read_bytes()
+                except Exception:
+                    out_b = tmp_dst.read_bytes() if tmp_dst.exists() else comp_cache.read_bytes()
+                log(f"[material] 参考{kind_}超限自动限核压缩：{logical_name} ({st_sz // 1024}KB) -> {len(out_b) // 1024}KB")
+                return out_b, f"{Path(logical_name).stem}{out_ext}"
+            except Exception as exc:
+                raise CanvasError("material_error", f"参考{kind_}超限压缩失败({exc})：{logical_name}") from exc
+            finally:
+                tmp_dst.unlink(missing_ok=True)
+                if lk is not None:
+                    try:
+                        lk.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+
         def _fetch_remote_bytes(kind_, url_):
-            """直连拉取远程参考素材（带 2h 本地原子文件缓存 + 3 次指数退避直连重试，严禁回退死代理，失败抛 material_error）。"""
+            """直连拉取远程参考素材（带 2h 本地原子文件缓存 + 超限自动压缩 + 3 次指数退避直连重试，失败抛 material_error）。"""
             parsed_u = _urlparse(url_)
             name_ = Path(parsed_u.path or "").name or f"remote_{kind_}.bin"
             ext_ = Path(name_).suffix[:12] or ".bin"
-            # 用去掉预签名动态时间戳之前的稳定路径+查询或完整 URL 做键（同批次同 URL 完全命中）
             url_hash = _hashlib.sha256(url_.encode("utf-8", "ignore")).hexdigest()[:28]
             cache_dir.mkdir(parents=True, exist_ok=True)
             cache_file = cache_dir / f"{kind_}_{url_hash}{ext_}"
@@ -810,12 +986,19 @@ def main():
                 try:
                     st = cache_file.stat()
                     if st.st_size > 0 and (now_ts - st.st_mtime) < MEDIA_CACHE_TTL_SEC:
-                        return cache_file.read_bytes(), name_
+                        return _ensure_compliant_cached_file(kind_, cache_file, name_)
+                except CanvasError:
+                    raise
                 except Exception:
                     pass
 
             last_err = None
             backoffs = [0.0, 1.2 + random.uniform(0.0, 0.8), 2.8 + random.uniform(0.0, 1.4)]
+            dl_headers = {
+                "User-Agent": UA,
+                "Accept": "*/*",
+                "Accept-Language": "zh-CN,zh;q=0.9",
+            }
             for attempt_idx, wait_s in enumerate(backoffs):
                 if wait_s > 0:
                     time.sleep(wait_s)
@@ -826,6 +1009,7 @@ def main():
                         follow_redirects=True,
                         proxy=None,
                         trust_env=False,
+                        headers=dl_headers,
                     ) as hc:
                         with hc.stream("GET", url_) as resp:
                             if resp.status_code >= 300:
@@ -844,16 +1028,15 @@ def main():
                                     wf.write(chunk)
                             if total <= 0:
                                 raise RuntimeError("下载字节数为 0")
+                    target_path = cache_file
                     try:
                         os.replace(tmp_file, cache_file)
-                        raw_bytes = cache_file.read_bytes()
                     except Exception:
-                        # Windows 并发读同一缓存文件时若 replace 撞锁，直接读已下载完整的 tmp_file 或已有 cache_file
-                        if cache_file.exists() and cache_file.stat().st_size > 0:
-                            raw_bytes = cache_file.read_bytes()
-                        else:
-                            raw_bytes = tmp_file.read_bytes()
-                    return raw_bytes, name_
+                        if not (cache_file.exists() and cache_file.stat().st_size > 0):
+                            target_path = tmp_file
+                    return _ensure_compliant_cached_file(kind_, target_path, name_)
+                except CanvasError:
+                    raise
                 except Exception as ex:
                     last_err = ex
                     log(f"[material] 拉取参考{kind_}第 {attempt_idx + 1}/3 次异常：{ex}")
@@ -864,15 +1047,17 @@ def main():
                         pass
             raise CanvasError("material_error", f"节点拉取参考{kind_}失败({last_err})：{url_[:120]}")
 
-        # ① 前置预拉取全部远程参考素材到本地缓存：若 OSS/网络抖动，在创建豆包画布前直接退出，0 空画布残留、0 账号污染！
-        prefetched_remote = {}
+        # ① 前置预拉取与超限压缩全部参考素材（含远程 URL 与本地大文件）：若损坏/抖动，在创建豆包画布前直接退出，0 空画布残留、0 账号污染！
+        prefetched_media = {}
         if ordered_unique:
             _purge_expired_media_cache()
-            remote_items = [(idx_, k_, s_) for (idx_, k_, s_) in ordered_unique if s_.lower().startswith(("http://", "https://"))]
-            if remote_items:
-                progress.write(phase="submitting", note=f"预检并缓存 {len(remote_items)} 个参考素材")
-                for idx_, k_, s_ in remote_items:
-                    prefetched_remote[idx_] = _fetch_remote_bytes(k_, s_)
+            progress.write(phase="submitting", note=f"预检并规范化 {len(ordered_unique)} 个参考素材")
+            for idx_, k_, s_ in ordered_unique:
+                if s_.lower().startswith(("http://", "https://")):
+                    prefetched_media[idx_] = _fetch_remote_bytes(k_, s_)
+                else:
+                    local_p = Path(s_)
+                    prefetched_media[idx_] = _ensure_compliant_cached_file(k_, local_p, local_p.name)
 
         # ② 素材就绪后再创建画布 + 拟人化微停顿（模拟真人打开画布 → 建节点 → 上传素材 → 点击生成的自然节奏）
         progress.write(phase="submitting", note="创建画布")
@@ -893,38 +1078,32 @@ def main():
 
             def _upload_one(item):
                 idx_, kind_, src_ = item
-                worker_cli = CanvasClient(ck, device_id, web_id, proxy=proxy_val)
                 data = None
                 tmp_aud = None
                 try:
-                    is_remote = src_.lower().startswith(("http://", "https://"))
+                    if idx_ in prefetched_media:
+                        data, name_ = prefetched_media.pop(idx_)
+                    elif src_.lower().startswith(("http://", "https://")):
+                        data, name_ = _fetch_remote_bytes(kind_, src_)
+                    else:
+                        lp = Path(src_)
+                        data, name_ = _ensure_compliant_cached_file(kind_, lp, lp.name)
+
                     if kind_ == "image":
-                        if is_remote:
-                            data, name_ = prefetched_remote.pop(idx_, None) or _fetch_remote_bytes("image", src_)
-                            info = worker_cli.upload_image_bytes(data, name_)
-                        else:
-                            info = worker_cli.upload_image(src_)
+                        info = cli.upload_image_bytes(data, name_, cws=cws)
                         return idx_, {
                             "attachment_type": 1,
                             "image": {"uri": info["uri"], "width": info["width"], "height": info["height"]},
                         }
                     if kind_ == "video":
-                        if is_remote:
-                            data, name_ = prefetched_remote.pop(idx_, None) or _fetch_remote_bytes("video", src_)
-                            info = worker_cli.upload_video_bytes(data, name_)
-                        else:
-                            info = worker_cli.upload_video(src_)
+                        info = cli.upload_video_bytes(data, name_, cws=cws)
                         return idx_, {"attachment_type": 3, "video": {"vid": info["vid"]}}
-                    if is_remote:
-                        data, name_ = prefetched_remote.pop(idx_, None) or _fetch_remote_bytes("audio", src_)
-                        tmp_media_dir.mkdir(parents=True, exist_ok=True)
-                        tmp_aud = tmp_media_dir / f"audin_{uuid.uuid4().hex[:8]}_{name_}"
-                        tmp_aud.write_bytes(data)
-                        del data
-                        data = None
-                        info = worker_cli.upload_audio_as_video(str(tmp_aud), tmp_media_dir)
-                    else:
-                        info = worker_cli.upload_audio_as_video(src_, tmp_media_dir)
+                    tmp_media_dir.mkdir(parents=True, exist_ok=True)
+                    tmp_aud = tmp_media_dir / f"audin_{uuid.uuid4().hex[:8]}_{name_}"
+                    tmp_aud.write_bytes(data)
+                    del data
+                    data = None
+                    info = cli.upload_audio_as_video(str(tmp_aud), tmp_media_dir, cws=cws)
                     return idx_, {"attachment_type": 3, "video": {"vid": info["vid"]}}
                 finally:
                     if data is not None:
@@ -934,10 +1113,6 @@ def main():
                             tmp_aud.unlink(missing_ok=True)
                         except Exception:
                             pass
-                    try:
-                        worker_cli.http.close()
-                    except Exception:
-                        pass
 
             results_by_idx = {}
             for idx_i, it in enumerate(ordered_unique):
@@ -946,7 +1121,7 @@ def main():
                 if idx_i < len(ordered_unique) - 1:
                     time.sleep(random.uniform(0.45, 1.05))
 
-            prefetched_remote.clear()
+            prefetched_media.clear()
             for i in range(len(ordered_unique)):
                 if i in results_by_idx:
                     attachments.append(results_by_idx[i])
@@ -1031,12 +1206,13 @@ def main():
         if not oss_url:
             progress.write(phase="downloading", vid=vid, note="下载无水印成品")
             fpath = out_dir / f"{args.base}_{stamp}.mp4"
-            download(cli.http, url, fpath, progress)
+            cdn_dl_headers = cli._cross_site_headers(content_type="")
+            download(cli.upload_http, url, fpath, progress, headers=cdn_dl_headers)
             video_path = str(fpath)
             if poster:
                 cp = out_dir / f"{args.base}_{stamp}.jpg"
                 try:
-                    download(cli.http, poster, cp, progress=None)
+                    download(cli.upload_http, poster, cp, progress=None, headers=cdn_dl_headers)
                     cover_path = str(cp)
                 except Exception as e:
                     log(f"封面下载失败（忽略）：{e}")
@@ -1088,6 +1264,8 @@ def main():
         })
         log(f"异常：{e}\n{tb_str[:2000]}")
         return 1
+    finally:
+        cli.close()
 
 
 def pick_unwatermarked(vi):
@@ -1116,10 +1294,13 @@ def pick_unwatermarked(vi):
     return best or vi.get("download_url") or ""
 
 
-def download(http, url, dest, progress=None):
+def download(http, url, dest, progress=None, headers=None):
     tmp = Path(str(dest) + ".part")
     total = 0
-    with http.stream("GET", url, timeout=httpx.Timeout(300.0, connect=30.0)) as r:
+    kw = {"timeout": httpx.Timeout(300.0, connect=30.0)}
+    if headers:
+        kw["headers"] = headers
+    with http.stream("GET", url, **kw) as r:
         r.raise_for_status()
         with open(tmp, "wb") as f:
             for chunk in r.iter_bytes(65536):

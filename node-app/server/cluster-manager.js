@@ -196,20 +196,36 @@ class ClusterManager {
     const threshold = Number(this.config.nodeCircuitRiskThreshold) || 0;
     if (!nid || threshold <= 0) return { tripped: false, circuitUntil: 0 };
     const cur = this.db && typeof this.db.getNodeCircuit === 'function'
-      ? await this.db.getNodeCircuit(nid).catch(() => ({ events: [], circuitUntil: 0 }))
-      : ((this.circuits && this.circuits[nid]) || { events: [], circuitUntil: 0 });
+      ? await this.db.getNodeCircuit(nid).catch(() => ({ events: [], circuitUntil: 0, lastClearedAt: 0 }))
+      : ((this.circuits && this.circuits[nid]) || { events: [], circuitUntil: 0, lastClearedAt: 0 });
     const winMs = Math.max(1, Number(this.config.nodeCircuitWindowMin) || 10) * 60_000;
     const coolMs = Math.max(1, Number(this.config.nodeCircuitCooldownMin) || 20) * 60_000;
-    const events = [...(cur.events || []).filter((e) => now - Number(e.at || 0) <= winMs), { accId: String(accId), at: now }].slice(-20);
-    const distinctAccs = new Set(events.map((e) => e.accId).filter(Boolean)).size;
-    let circuitUntil = Number(cur.circuitUntil || 0);
+    const prevUntil = Number(cur.circuitUntil || 0);
+    // 上一轮熔断自然恢复后，不把熔断前的历史旧风控事件带入新一轮计数，防止恢复后第 1 个风控瞬间二次复熔断
+    const lastClearedAt = prevUntil > 0 && prevUntil <= now
+      ? Math.max(Number(cur.lastClearedAt || 0), prevUntil)
+      : Number(cur.lastClearedAt || 0);
+    const cutoff = Math.max(now - winMs, lastClearedAt);
+    const byAcc = new Map();
+    for (const e of (cur.events || [])) {
+      const eat = Number(e?.at || 0);
+      const eid = String(e?.accId || '');
+      if (eid && eat > cutoff) byAcc.set(eid, eat);
+    }
+    if (accId) byAcc.set(String(accId), now);
+    const events = [...byAcc.entries()]
+      .map(([id, at]) => ({ accId: id, at }))
+      .sort((a, b) => a.at - b.at)
+      .slice(-20);
+    const distinctAccs = events.length;
+    let circuitUntil = prevUntil > now ? prevUntil : 0;
     let tripped = false;
     if (distinctAccs >= threshold && circuitUntil <= now) {
       circuitUntil = now + coolMs;
       tripped = true;
       this.log(`[节点熔断] 节点 ${nid} 在 ${this.config.nodeCircuitWindowMin} 分钟内有 ${distinctAccs} 个不同账号触发风控，暂停派单 ${this.config.nodeCircuitCooldownMin} 分钟`);
     }
-    const nextObj = { events, circuitUntil };
+    const nextObj = { events, circuitUntil, lastClearedAt };
     this.circuits = { ...(this.circuits || {}), [nid]: nextObj };
     await this.#saveNodeCircuit(nid, nextObj);
     return { tripped, circuitUntil, distinctAccs };
@@ -218,7 +234,7 @@ class ClusterManager {
   async clearNodeCircuit(nodeId) {
     const nid = String(nodeId || '');
     if (!nid) return;
-    const nextObj = { events: [], circuitUntil: 0 };
+    const nextObj = { events: [], circuitUntil: 0, lastClearedAt: Date.now() };
     this.circuits = { ...(this.circuits || {}), [nid]: nextObj };
     await this.#saveNodeCircuit(nid, nextObj);
     this.log(`[节点熔断] 已手动解除节点 ${nid} 的 IP 熔断`);

@@ -117,7 +117,7 @@ def prepare_video(src_path, dst_path=None, max_bytes=MEDIA_MAX_BYTES):
         a_kbps = 64 if total_kbps >= 320 else 48
         v_kbps = max(110, total_kbps - a_kbps)
         cmd = [
-            ffmpeg, "-y", "-loglevel", "error", "-i", str(src),
+            ffmpeg, "-y", "-loglevel", "error", "-threads", "1", "-i", str(src),
             "-vf", "scale='min(1280,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
             "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
             "-b:v", f"{v_kbps}k", "-maxrate", f"{int(v_kbps * 1.25)}k", "-bufsize", f"{v_kbps * 2}k",
@@ -161,7 +161,7 @@ def prepare_audio(src_path, dst_path=None, max_bytes=MEDIA_MAX_BYTES):
     eff_dur = max(1.0, dur or 15.0)
     a_kbps = max(32, min(192, int((max_bytes * 8 * 0.85) / eff_dur / 1000)))
     cmd = [
-        ffmpeg, "-y", "-loglevel", "error", "-i", str(src),
+        ffmpeg, "-y", "-loglevel", "error", "-threads", "1", "-i", str(src),
         "-vn", "-c:a", "aac", "-b:a", f"{a_kbps}k", "-movflags", "+faststart", str(dst),
     ]
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)

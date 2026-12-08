@@ -69,10 +69,10 @@ function isLarkAccount(acc) {
   return false;
 }
 
-/** 登录方式 + 账号类型 → 配额档位。只有原生豆包号才是日 2；飞书号一律周 1；未知从严。 */
+/** 登录方式 + 账号类型 → 配额档位。所有非飞书原生豆包号（短信/扫码/CK导入）均为日 2；飞书号一律周 1；未知从严。 */
 function classifyLoginMethod(raw, account = null) {
   const method = String(raw || '').trim().toLowerCase();
-  if (isLarkAccount(account) || method === 'feishu_auto_doubao' || method === 'feishu_qr') {
+  if (isLarkAccount(account) || method === 'feishu_auto_doubao' || method === 'feishu_qr' || method.startsWith('feishu_')) {
     return {
       quotaClass: 'feishu_auth_weekly',
       label: isLarkAccount(account) && method === 'doubao_sms' ? '飞书号（周配额）' : '飞书授权扫码',
@@ -81,11 +81,12 @@ function classifyLoginMethod(raw, account = null) {
       unclassified: false,
     };
   }
-  if (method === 'doubao_sms') {
+  const kind = String(account?.accountKind || account?.profile?.accountKind || '').trim().toLowerCase();
+  if (['doubao_sms', 'doubao_sms_register', 'doubao_qr', 'ck_import'].includes(method) || kind === 'doubao') {
     const limit = envInt('VIDEO_QUOTA_SMS_DAILY_LIMIT', 2);
     return {
       quotaClass: 'doubao_sms_daily',
-      label: '豆包验证码直登（每日 2 条）',
+      label: '原生豆包号（每日 2 条）',
       period: 'day',
       limit,
       unclassified: false,
