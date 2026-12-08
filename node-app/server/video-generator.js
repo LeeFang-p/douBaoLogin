@@ -253,6 +253,12 @@ class VideoGenerator {
     if (task.status === 'canceled') throw new Error('任务已取消');
     if (task.stage === 'failed') throw new Error('失败任务请先重试');
     if (options.forceAccountId && (task.stage === 'unassigned' || task.stage === 'queued')) {
+      if (task.stage === 'unassigned') {
+        await store.transition(task.id, 'queued', {
+          note: `指定账号 ${options.forceAccountId} 直通入队`,
+          operator: 'force-generate',
+        }).catch(() => {});
+      }
       await store.transition(task.id, 'script', {
         note: `指定账号 ${options.forceAccountId} 直通生成（跳过集群分配）`,
         operator: 'force-generate',
@@ -595,17 +601,36 @@ class VideoGenerator {
           return;
         }
 
-        // 🔴 画布 code=3 = 当日画布额度墙：标记今日画布耗尽 + 同步写入共享 PG dl_video_quota_blocks，
-        // 让跨节点 Leader 0ms 感知该账号今日画布额度已满，彻底消除 60s 运行态同步盲区内的二次派单！
+        // 🔴 画布 code=3 按「当日真实已成功出片数 vs 账号配额上限（原生豆包号每日 2 条）」精准分流：
+        //   - 若 usedToday >= quotaLimit（原生号已满 2/2，飞书号已满 1/1）：属真实额度耗尽 → daily_quota 封至今日 23:59:59；
+        //   - 若 usedToday < quotaLimit（0/2 或 1/2 未满 2 条就报 code=3）：属豆包画布隐性风控/临时生成拒单（实测休息 40~60 分钟可恢复出片），
+        //     绝不锁死到半夜！改为 canvas_code3_risk 拟人静默短休（35~50m → 90m → 4h）+ 排入 s_v_web_id 低频重刷，且不记整机 IP 熔断防连坐！
+        let code3UsedToday = 0;
+        let code3Limit = 2;
         if (resultFromCanvas && result.code === 'render_failed'
             && /code=3|code = ?3/.test(String(result.error || '') + String(result.reply || ''))) {
-          await this.healthTracker?.recordCanvasQuotaExhausted?.(acc.id).catch(() => {});
-          result = {
-            ...result,
-            code: 'daily_quota',
-            error: `画布额度已用完（gen_task_info.code=3）：${String(result.error || '').slice(0, 150)}`,
-          };
-          this.log(`[video-gen] 画布 code=3 判定为画布额度墙（${acc.name || acc.id}），已标记今日画布耗尽并按额度类换号`);
+          const qList = (this.quota && typeof this.quota.describeMany === 'function')
+            ? await this.quota.describeMany([acc]).catch(() => [])
+            : [];
+          const qInfo = qList && qList[0];
+          code3UsedToday = Number(qInfo?.used ?? 0);
+          code3Limit = Math.max(1, Number(qInfo?.limit ?? 2));
+          if (code3UsedToday >= code3Limit) {
+            await this.healthTracker?.recordCanvasQuotaExhausted?.(acc.id).catch(() => {});
+            result = {
+              ...result,
+              code: 'daily_quota',
+              error: `今日画布额度已满（${code3UsedToday}/${code3Limit} 条，gen_task_info.code=3）：${String(result.error || '').slice(0, 140)}`,
+            };
+            this.log(`[video-gen] 账号 ${acc.name || acc.id} 今日已满 ${code3UsedToday}/${code3Limit} 条后报 code=3，判定为真实额度耗尽`);
+          } else {
+            result = {
+              ...result,
+              code: 'canvas_code3_risk',
+              error: `画布未满额拒单/疑似隐性风控（今日已出 ${code3UsedToday}/${code3Limit} 条却报 code=3）：${String(result.error || '').slice(0, 140)}`,
+            };
+            this.log(`[video-gen] ⚠️ 账号 ${acc.name || acc.id} 今日仅出 ${code3UsedToday}/${code3Limit} 条却报 code=3，判定为疑似账号隐性风控/临时拒单（短休恢复，不锁全天）`);
+          }
         }
 
         lastError = result.error || '未知错误';
@@ -614,16 +639,16 @@ class VideoGenerator {
         const isPromptSuspectedRisk = result.code === 'risk' && priorTried >= 2;
         let riskStreak = 0;
         if (this.healthTracker) {
-          // 仅非额度墙类错误计入健康度负反馈（正常用完每日额度不扣账号健康分）
+          // 仅非额度墙类错误计入健康度负反馈（正常用完每日 2 条额度不扣账号健康分）
           if (result.code !== 'daily_quota') {
             await this.healthTracker.recordOutcome(acc.id, false).catch(() => {});
           }
-          if (result.code === 'risk' && !isPromptSuspectedRisk) {
+          if ((result.code === 'risk' && !isPromptSuspectedRisk) || result.code === 'canvas_code3_risk') {
             riskStreak = await this.healthTracker.recordRisk(acc.id).catch(() => 1);
             this.protocolMonitor?.recordRiskEvent({ accountId: acc.id, code: result.code, detail: result.error || '' });
           }
         }
-        // 同一任务已在 >=2 个不同号触发风控 → 高度疑似提示词自身问题，不计入节点 IP 熔断（防误伤正常节点）
+        // 仅网关级 710022004（risk）计入节点出口 IP 熔断；单账号未满额 code=3 属账号级隐性限制，不触发整机 IP 熔断连坐
         if (result.code === 'risk' && this.clusterManager && acc.boundNodeId && !isPromptSuspectedRisk) {
           await this.clusterManager.recordNodeRisk(acc.boundNodeId, acc.id).catch(() => {});
         }
@@ -633,25 +658,22 @@ class VideoGenerator {
         // 每次失败落盘：完整请求 + 失败原因 + 命中特征，供补充分支路径。
         await this.#logFailure(store, task, acc, { ...result, channel: 'canvas' }, attempt);
 
-        // 画布侧额度耗尽（daily_quota / code=3）：同时写内存画布耗尽标记 + 共享 PG 封锁表（跨节点 Leader 0ms 可见）
+        // 真实额度耗尽（usedToday >= limit）：写内存画布耗尽标记 + 共享 PG 封锁至今日 23:59:59
         if (result.code === 'daily_quota') {
           await this.healthTracker?.recordCanvasQuotaExhausted?.(acc.id).catch(() => {});
           if (this.quota && this.quota.blockDoubaoQuota) {
             const replyText = String(result.reply || result.error || '');
-            // 画布 code=3 实测按自然日重置：封锁到今晚 23:59:59（若距午夜不足 quotaCooldownMinutes 则至少按冷却分钟算）
             const endOfToday = new Date();
             endOfToday.setHours(23, 59, 59, 999);
             const minCoolUntil = Date.now() + Math.max(15, Number(cfg.quotaCooldownMinutes) || 15) * 60 * 1000;
-            const until = /code=3|画布额度/.test(replyText)
-              ? Math.max(minCoolUntil, endOfToday.getTime())
-              : minCoolUntil;
+            const until = Math.max(minCoolUntil, endOfToday.getTime());
             await this.quota.blockDoubaoQuota(acc, {
               resetAt: until,
               reason: `[canvas-quota] ${replyText.slice(0, 140) || '今日画布额度已用完'}`,
               reply: replyText.slice(0, 500),
             }, Date.now()).catch((e) => this.log(`[video-quota] 记录画布额度封锁失败：${e.message}`));
             this.log(
-              `[video-gen] 账号 ${acc.name || acc.id} 今日画布额度耗尽，跨节点封锁至 ${new Date(until).toLocaleString('zh-CN')}`,
+              `[video-gen] 账号 ${acc.name || acc.id} 今日额度已满（${code3UsedToday}/${code3Limit}），跨节点封锁至 ${new Date(until).toLocaleString('zh-CN')}`,
             );
           }
         }
@@ -663,20 +685,25 @@ class VideoGenerator {
         const cooldownLabel = cooldownMs >= 60 * 60 * 1000
           ? `${Math.round(cooldownMs / (60 * 60 * 1000))} 小时`
           : `${Math.round(cooldownMs / 60000)} 分钟`;
-        const COOLDOWN_CODES = ['server_busy', 'risk'];
+        const COOLDOWN_CODES = ['server_busy', 'risk', 'canvas_code3_risk'];
         if (COOLDOWN_CODES.includes(result.code) && this.quota && this.quota.blockDoubaoQuota) {
-          // 风控规则：静默冷却随机 28~35 分钟不接单，期满后自动随机对话养号 1 次，无风控即恢复接单
           let actualCoolMs = cooldownMs;
-          if (result.code === 'risk') {
+          if (result.code === 'canvas_code3_risk') {
+            // 未满 2 条即报 code=3：按 35~50m → 85~115m → 3.5~4.5h 阶梯静默休息，休息期后仍可继续跑满当日剩余配额
+            if (riskStreak >= 3) {
+              actualCoolMs = (210 * 60 + Math.floor(Math.random() * (60 * 60 + 1))) * 1000;
+            } else if (riskStreak === 2) {
+              actualCoolMs = (85 * 60 + Math.floor(Math.random() * (30 * 60 + 1))) * 1000;
+            } else {
+              actualCoolMs = (35 * 60 + Math.floor(Math.random() * (15 * 60 + 1))) * 1000;
+            }
+          } else if (result.code === 'risk') {
             const escalate = this.clusterManager?.config?.riskEscalationEnabled !== false;
             if (escalate && riskStreak >= 4) {
-              // 连续 4 次及以上风控：拟人化长休 3.7~4.4 小时
               actualCoolMs = (220 * 60 + Math.floor(Math.random() * (45 * 60 + 1))) * 1000;
             } else if (escalate && riskStreak === 3) {
-              // 连续 3 次风控：拟人化休息 1.8~2.25 小时
               actualCoolMs = (110 * 60 + Math.floor(Math.random() * (25 * 60 + 1))) * 1000;
             } else if (escalate && riskStreak === 2) {
-              // 连续 2 次风控：稍微拉长至 35~48 分钟
               actualCoolMs = (35 * 60 + Math.floor(Math.random() * (13 * 60 + 1))) * 1000;
             } else {
               actualCoolMs = (this.nurture && typeof this.nurture.randomRiskCooldownMs === 'function')
@@ -688,15 +715,18 @@ class VideoGenerator {
             ? `${Math.round(actualCoolMs / (60 * 60_000))} 小时`
             : `${Math.round(actualCoolMs / 60_000)} 分钟`;
           const until = Date.now() + actualCoolMs;
+          const tagPrefix = result.code === 'canvas_code3_risk'
+            ? 'code3-risk-cooldown'
+            : (result.code === 'risk' ? 'risk-cooldown' : 'cooldown');
           await this.quota.blockDoubaoQuota(acc, {
             resetAt: until,
-            reason: `[${result.code === 'risk' ? 'risk-cooldown' : 'cooldown'}-${actualLabel}${riskStreak >= 3 ? `-x${riskStreak}` : ''}] ${result.code}: ${(result.rawError || result.reply || result.error || '').slice(0, 300)}`,
+            reason: `[${tagPrefix}-${actualLabel}${riskStreak >= 2 ? `-x${riskStreak}` : ''}] ${result.code}: ${(result.error || result.rawError || result.reply || '').slice(0, 260)}`,
             reply: String(result.rawError || result.reply || '').slice(0, 1500),
           }, Date.now()).catch((e) => this.log(`[video-quota] 记录账号冷却失败：${e.message}`));
-          if (result.code === 'risk' && this.nurture && typeof this.nurture.scheduleRiskCooldown === 'function') {
+          if ((result.code === 'risk' || result.code === 'canvas_code3_risk') && this.nurture && typeof this.nurture.scheduleRiskCooldown === 'function') {
             await this.nurture.scheduleRiskCooldown(acc, { until, reason: String(result.error || '') }).catch(() => {});
           }
-          this.log(`[video-gen] 账号 ${acc.name || acc.id} ${result.code === 'risk' ? '触发风控，静默冷却' : '冷却'} ${actualLabel} 至 ${new Date(until).toLocaleString('zh-CN')}（${result.code}${riskStreak >= 2 ? ` 连续第${riskStreak}次` : ''}）`);
+          this.log(`[video-gen] 账号 ${acc.name || acc.id} ${result.code === 'risk' || result.code === 'canvas_code3_risk' ? '疑似风控/未满额拒单，静默休息' : '冷却'} ${actualLabel} 至 ${new Date(until).toLocaleString('zh-CN')}（${result.code}${riskStreak >= 2 ? ` 连续第${riskStreak}次` : ''}）`);
         }
 
         // 审核/渲染拒绝（content_rejected / 画布 code=3 render_failed）不算风控：
@@ -721,7 +751,7 @@ class VideoGenerator {
         // render_failed / content_rejected = 审核类失败，最多允许重试 1 次（一共 2 次），已在上方封顶。
         // no-runner → 执行器没领单（掉线/被安全软件杀），换号重试并尝试拉起执行器。
         // auth=画布链路返回的 cookie 失效（710012000 用户不合法），必须换号。
-        const SWITCHABLE_CODES = ['paid_wall', 'daily_quota', 'risk', 'auth', 'still_rendering', 'server_busy', 'render_failed', 'content_rejected', 'no-runner', 'executor_error'];
+        const SWITCHABLE_CODES = ['paid_wall', 'daily_quota', 'canvas_code3_risk', 'risk', 'auth', 'still_rendering', 'server_busy', 'render_failed', 'content_rejected', 'no-runner', 'executor_error'];
         const switchable = SWITCHABLE_CODES.includes(result.code);
         // 鉴权失败（cookie 已过期、710012000 用户不合法等）：不能只是换号了事 ——
         // 该号在候选池里仍是「有效」，之后每个任务都要白撞它一次并白吃一个换号名额。
@@ -806,7 +836,7 @@ class VideoGenerator {
     }
     // 换号次数耗尽：若全部失败都是「资源暂缺」类（账号额度用完 / 配额预占失败 /
     // 豆包服务端繁忙），说明此刻没有可用资源 → 待调度等待后重试；否则才判失败。
-    const RESOURCE_CODES = new Set(['daily_quota', 'paid_wall', 'quota_reserve', 'server_busy']);
+    const RESOURCE_CODES = new Set(['daily_quota', 'canvas_code3_risk', 'paid_wall', 'quota_reserve', 'server_busy']);
     const allResourceShortage = failureCodes.length > 0 && failureCodes.every((c) => RESOURCE_CODES.has(c));
     if (allResourceShortage) {
       await this.#defer(store, id, `连续 ${maxAttempts} 次均无资源可用：${String(lastError).slice(0, 160)}`);

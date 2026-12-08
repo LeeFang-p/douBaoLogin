@@ -82,14 +82,10 @@ function classifyLoginMethod(raw, account = null) {
     };
   }
   if (method === 'doubao_sms') {
-    const baseLimit = envInt('VIDEO_QUOTA_SMS_DAILY_LIMIT', 2);
-    // 防风控轻载放量：新入池不足 24 小时的新号首日先跑 1 条试水，次日自动放开跑满 2 条
-    const createdAt = Number(account?.createdAt || account?.created_at || 0);
-    const isDayOneNew = createdAt > 0 && (Date.now() - createdAt) < 24 * 60 * 60 * 1000;
-    const limit = isDayOneNew ? Math.min(baseLimit, 1) : baseLimit;
+    const limit = envInt('VIDEO_QUOTA_SMS_DAILY_LIMIT', 2);
     return {
       quotaClass: 'doubao_sms_daily',
-      label: isDayOneNew ? '豆包验证码直登（首日轻载）' : '豆包验证码直登',
+      label: '豆包验证码直登（每日 2 条）',
       period: 'day',
       limit,
       unclassified: false,
