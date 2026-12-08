@@ -78,13 +78,18 @@ export default function NurturePage() {
                 onChange={(v) => toggleConfig({ nurtureAfterWarmup: v }, v ? '已开启老号日常定时养号' : '已切换为：养好后仅做视频前复检')}
               />
               <Popconfirm
-                title={selectedRowKeys.length > 0 ? `确认对已勾选的 ${selectedRowKeys.length} 个账号立即执行养号？` : '未勾选账号，将对号池执行一轮养号（默认 5 个），确认继续？'}
-                okText="确认养号"
+                title={st.config?.enabled ? '确认关闭全局自动养号？' : '确认开启全局自动养号？'}
+                description={st.config?.enabled ? '关闭后将暂停新号预热与老号定时串行养号' : '开启后将按串行间隔自动完成新号预热与日常养号'}
+                okText={st.config?.enabled ? '确认关闭' : '确认开启'}
                 cancelText="取消"
-                onConfirm={onRunNow}
+                onConfirm={() => toggleConfig({ enabled: !st.config?.enabled }, st.config?.enabled ? '已关闭全局自动养号' : '已开启全局自动养号')}
               >
-                <Button type="primary" icon={<ThunderboltOutlined />} loading={runBusy}>
-                  {selectedRowKeys.length > 0 ? `批量养号 (${selectedRowKeys.length})` : '立即养号一轮'}
+                <Button
+                  type={st.config?.enabled ? 'primary' : 'default'}
+                  ghost={Boolean(st.config?.enabled)}
+                  icon={<ThunderboltOutlined />}
+                >
+                  {st.config?.enabled ? '自动养号：已开启' : '开启自动养号'}
                 </Button>
               </Popconfirm>
               <Button icon={<ReloadOutlined />} onClick={() => { statusQ.refetch(); listQ.refetch(); }}>

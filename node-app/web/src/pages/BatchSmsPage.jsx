@@ -99,6 +99,7 @@ export default function BatchSmsPage() {
   );
 
   useEffect(() => {
+    if (activeChannelId === 'sms_list_5slot') return;
     if (activeChannel && activeChannel.id !== activeChannelId) {
       setActiveChannelId(activeChannel.id);
     }
