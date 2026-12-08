@@ -141,13 +141,36 @@ class AccountNurtureService {
     return Boolean(this.serialRunning || this.dailyRunning || this.warmupRunning || this.recheckRunning);
   }
 
+  #enforceZeroChatGuard(cfg) {
+    const out = { ...DEFAULT_CONFIG, ...(cfg || {}) };
+    if (process.env.ALLOW_CHAT_NURTURE !== '1') {
+      // 纯画布 + 零对话路线硬锁：物理禁止机房 /chat/completion 对话养号与对话复检，仅保留新号 2h 静默期与风控静默冷却计时
+      out.enabled = false;
+      out.warmupMinChats = 0;
+      out.warmupMaxChats = 0;
+      out.nurtureAfterWarmup = false;
+    }
+    return out;
+  }
+
+  #sanitizeRuntimeStates(rawStates) {
+    const out = {};
+    for (const [k, v] of Object.entries(rawStates || {})) {
+      if (!v || typeof v !== 'object') continue;
+      out[k] = { ...v, svidResignNeeded: false, svidResignReason: '' };
+    }
+    return out;
+  }
+
   async init() {
     if (this.db) {
       try {
         const cfg = await this.db.getSetting(CONFIG_KEY, null);
-        if (cfg && typeof cfg === 'object') this.config = { ...DEFAULT_CONFIG, ...cfg };
+        this.config = this.#enforceZeroChatGuard(cfg);
         const { nurtureStates } = await this.db.loadAccountRuntimeStates();
-        if (nurtureStates && typeof nurtureStates === 'object') this.state = { ...nurtureStates };
+        if (nurtureStates && typeof nurtureStates === 'object') {
+          this.state = this.#sanitizeRuntimeStates(nurtureStates);
+        }
       } catch (e) {
         this.log(`[养号] 读取配置/状态失败：${e.message}`);
       }
@@ -162,7 +185,7 @@ class AccountNurtureService {
     try {
       const cfg = await this.db.getSetting(CONFIG_KEY, null);
       if (cfg && typeof cfg === 'object') {
-        this.config = { ...DEFAULT_CONFIG, ...cfg };
+        this.config = this.#enforceZeroChatGuard(cfg);
       }
     } catch { /* ignore */ }
     return this.config;
@@ -172,7 +195,9 @@ class AccountNurtureService {
     if (!this.db) return this.state;
     try {
       const { nurtureStates } = await this.db.loadAccountRuntimeStates();
-      if (nurtureStates && typeof nurtureStates === 'object') this.state = { ...nurtureStates };
+      if (nurtureStates && typeof nurtureStates === 'object') {
+        this.state = this.#sanitizeRuntimeStates(nurtureStates);
+      }
     } catch { /* ignore */ }
     return this.state;
   }
@@ -218,13 +243,16 @@ class AccountNurtureService {
     if (typeof patch.run24h === 'boolean') {
       next.run24h = patch.run24h;
     }
+    if (Number.isFinite(Number(patch.cooldownMinutes))) {
+      next.cooldownMinutes = Math.max(5, Math.min(360, Math.round(Number(patch.cooldownMinutes))));
+    }
     if (Number.isFinite(Number(patch.serialGapMinMin))) {
       next.serialGapMinMin = Math.max(1, Math.min(60, Number(patch.serialGapMinMin)));
     }
     if (Number.isFinite(Number(patch.serialGapMaxMin))) {
       next.serialGapMaxMin = Math.max(next.serialGapMinMin, Math.min(120, Number(patch.serialGapMaxMin)));
     }
-    this.config = next;
+    this.config = this.#enforceZeroChatGuard(next);
     if (this.db) await this.db.setSetting(CONFIG_KEY, this.config).catch(() => {});
     return this.config;
   }
@@ -473,22 +501,18 @@ class AccountNurtureService {
         const until = now + coolMs;
         next.riskRecheckPending = true;
         next.riskCooldownUntil = until;
-        // 风控复检仍受限（或距离上次复签已超过 2 小时）：标记待强制复签 s_v_web_id 共生批次，防旧凭证被降权/吊销导致死循环
-        const lastRefreshAt = Number(prev.lastSvidRefreshAt || 0);
-        if (reason === 'risk-recheck' || (now - lastRefreshAt) >= 2 * 3600 * 1000) {
-          next.svidResignNeeded = true;
-          next.svidResignReason = reason === 'risk-recheck' ? '风控复检仍受限' : '养号触发风控';
-        }
+        next.svidResignNeeded = false;
+        next.svidResignReason = '';
         this.state[acc.id] = next;
         await this.#saveAccountState(acc.id, next);
         if (this.videoQuota && typeof this.videoQuota.blockDoubaoQuota === 'function') {
           await this.videoQuota.blockDoubaoQuota(acc, {
-            reason: `${reason === 'risk-recheck' ? '风控冷却复检仍受限' : '日常养号触发风控'}，静默冷却 ${coolMin} 分钟${next.svidResignNeeded ? '（已排入自动复签队列）' : ''}`,
+            reason: `${reason === 'risk-recheck' ? '风控冷却复检仍受限' : '日常养号触发风控'}，静默冷却 ${coolMin} 分钟`,
             resetAt: until,
           }, now).catch(() => {});
         }
         this.riskWatch.set(String(acc.id), until);
-        this.log(`[养号] ${acc.name || acc.id}（${reason}）命中风控，已静默冷却 ${coolMin} 分钟${next.svidResignNeeded ? '，并排入 s_v_web_id 自动复签' : ''}（至 ${new Date(until).toLocaleString('zh-CN')}）`);
+        this.log(`[养号] ${acc.name || acc.id}（${reason}）命中风控，已静默冷却 ${coolMin} 分钟（至 ${new Date(until).toLocaleString('zh-CN')}）`);
       } else if (res.ok) {
         this.log(`[养号] ${acc.name || acc.id}（${reason}）成功${reason === 'risk-recheck' ? '（风控解除，恢复接单）' : ''}：问「${res.question}」→ 复「${(res.reply || '').slice(0, 30)}」`);
       } else {
@@ -594,19 +618,19 @@ class AccountNurtureService {
     return (28 * 60 + Math.floor(Math.random() * (7 * 60 + 1))) * 1000;
   }
 
-  /** 登记账号进入风控静默冷却：期满前不接单，期满后必须先过 1 次随机闲聊养号复检才恢复接单。 */
+  /** 登记账号进入风控静默冷却：纯静默休息自愈（严禁标记 svidResignNeeded 在云机房开浏览器清 Cookie 强刷，防止游客 Cookie 覆盖 30 天登录态）。 */
   async scheduleRiskCooldown(acc, { until = 0, reason = '' } = {}) {
     if (!acc || !acc.id) return 0;
     const now = Date.now();
     const targetUntil = Number(until) > now ? Number(until) : (now + this.randomRiskCooldownMs());
     const prev = this.state[acc.id] || {};
-    const needResign = (now - Number(prev.lastSvidRefreshAt || 0)) >= 2 * 3600 * 1000;
     this.state[acc.id] = {
       ...prev,
-      riskRecheckPending: true,
+      riskRecheckPending: Boolean(this.config.enabled),
       riskCooldownUntil: targetUntil,
       lastRiskReason: String(reason || '').slice(0, 200),
-      ...(needResign ? { svidResignNeeded: true, svidResignReason: '生视频命中风控自动复签' } : {}),
+      svidResignNeeded: false,
+      svidResignReason: '',
     };
     this.riskWatch.set(String(acc.id), targetUntil);
     await this.#saveAccountState(acc.id, this.state[acc.id]);

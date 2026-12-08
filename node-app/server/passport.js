@@ -249,18 +249,18 @@ class PassportClient {
     this.timeout = Math.min(Math.max(Number(timeout) || 20, 5), 60) * 1000;
     this.proxy = normalizeProxy(proxy);
     this.cookies = new CookieJar(cookies);
-    // 设备身份跟着 profile 走：一个账号一份 device_id，不再是全池共用一个。
-    this.deviceFile = deviceFile || deviceFileFor(profileDir);
-    this.device = loadDevice(this.deviceFile, { profileDir });
-    this.dispatcher = this.proxy ? new undici.ProxyAgent(this.proxy) : null;
     this.mode = transport === 'direct' ? 'direct' : 'browser';
+    // 纯 direct Web 探活未指定手机号/profileDir 时不触碰根目录共享 .doubao-device.json，按需懒加载
+    this.deviceFile = (deviceFile || profileDir) ? (deviceFile || deviceFileFor(profileDir)) : '';
+    this.device = this.deviceFile ? loadDevice(this.deviceFile, { profileDir }) : null;
+    this.dispatcher = this.proxy ? new undici.ProxyAgent(this.proxy) : null;
     this.browser =
       this.mode === 'browser'
         ? getSharedTransport({
             profileDir,
             proxy: this.proxy,
             // 硬件画像与 device_id 同源，保证「这台设备」的指纹前后一致
-            fpFile: fingerprintFileFor(this.deviceFile),
+            fpFile: fingerprintFileFor(this.deviceFile || deviceFileFor(profileDir)),
             logger: (line) => this.log(line),
           })
         : null;
@@ -323,6 +323,10 @@ class PassportClient {
   }
 
   async request(method, apiPath, data, { referer = 'https://www.doubao.com/' } = {}) {
+    if (!this.device) {
+      this.deviceFile = this.deviceFile || deviceFileFor(undefined);
+      this.device = loadDevice(this.deviceFile);
+    }
     const ts = commonTs();
     const traceId = crypto.randomBytes(4).toString('hex');
     const url = new URL(API_HOST + apiPath);
@@ -546,7 +550,20 @@ class PassportClient {
   async fetchWebAccountInfo({ domain = API_HOST } = {}) {
     const host = String(domain || API_HOST).replace(/\/+$/, '');
     const isMainSite = host.includes('www.doubao.com');
-    const url = `${host}/passport/account/info/v2/?aid=497858&account_sdk_source=web&account_app_language=zh-CN&language=zh&is_from_ttaccountsdk=1`;
+    const qs = new URLSearchParams({
+      aid: '497858',
+      account_sdk_source: 'web',
+      sdk_version: '2.2.12-beta.3',
+      account_app_language: 'zh-CN',
+      language: 'zh',
+      is_from_ttaccountsdk: '1',
+    });
+    const svid = String(this.cookies.get('s_v_web_id') || '').trim();
+    if (svid && !/^verify_\d+$/.test(svid)) {
+      qs.set('verifyFp', svid);
+      qs.set('fp', svid);
+    }
+    const url = `${host}/passport/account/info/v2/?${qs.toString()}`;
     const csrf =
       this.cookies.get('passport_csrf_token')
       || this.cookies.get('passport_csrf_token_default')

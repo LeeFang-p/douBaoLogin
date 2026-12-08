@@ -1200,6 +1200,53 @@ class Db {
     );
   }
 
+  /** 一次性将已完成去水印但漏标 gen_confirm_status 的存量号对齐为 done，免去每个号首单前 2 次冗余 HTTP 预检。 */
+  async alignWatermarkGenConfirmDone() {
+    await this.ready;
+    const r = await this.#query(
+      `UPDATE dl_doubao_accounts
+       SET gen_confirm_status = 'done',
+           gen_confirm_at = CASE WHEN gen_confirm_at > 0 THEN gen_confirm_at ELSE COALESCE(NULLIF(watermark_at, 0), $1) END
+       WHERE watermark_status = 'done'
+         AND (gen_confirm_status IS NULL OR gen_confirm_status = '')`,
+      [Date.now()],
+    );
+    return Number(r.rowCount || 0);
+  }
+
+  /**
+   * 仅原子更新保活调度元数据列（绝不触碰 disabled / bound_node_id / cookies 列），
+   * 彻底杜绝保活写库把刚停用的账号复活，且常规探活不刷 updated_at 避免触发三节点 15s 全表重拉风暴。
+   */
+  async patchDoubaoAccountKeepalive(accId, fields = {}, { bumpUpdatedAt = false } = {}) {
+    await this.ready;
+    const key = String(accId || '').trim();
+    if (!key || !fields || typeof fields !== 'object') return false;
+    const sets = [];
+    const params = [];
+    const addCol = (col, val) => {
+      params.push(val);
+      sets.push(`${col} = $${params.length}`);
+    };
+    if (fields.lastKeepAliveAt !== undefined) addCol('last_keepalive_at', Number(fields.lastKeepAliveAt) || 0);
+    if (fields.nextDueAt !== undefined) addCol('next_due_at', Number(fields.nextDueAt) || 0);
+    if (fields.invalid !== undefined) addCol('invalid', fields.invalid ? 1 : 0);
+    if (fields.lastError !== undefined) addCol('last_error', String(fields.lastError || ''));
+    if (fields.watermarkStatus !== undefined) addCol('watermark_status', String(fields.watermarkStatus || ''));
+    if (fields.genConfirmStatus !== undefined) addCol('gen_confirm_status', String(fields.genConfirmStatus || ''));
+    if (fields.name !== undefined && String(fields.name)) addCol('name', String(fields.name));
+    if (fields.userId !== undefined && String(fields.userId)) addCol('user_id', String(fields.userId));
+    if (fields.lark !== undefined) addCol('lark_json', fields.lark ? JSON.stringify(fields.lark) : '');
+    if (!sets.length) return false;
+    if (bumpUpdatedAt) addCol('updated_at', Date.now());
+    params.push(key);
+    const r = await this.#query(
+      `UPDATE dl_doubao_accounts SET ${sets.join(', ')} WHERE acc_id = $${params.length}`,
+      params,
+    );
+    return Number(r.rowCount || 0) > 0;
+  }
+
   /** 批量/单个启停账号：disabled=1 停用（暂停调度、养号、保活与巡检，不改动 Cookie，不占用节点配额）。 */
   async setDoubaoAccountsDisabled({ ids = [], all = false, disabled = true } = {}) {
     await this.ready;

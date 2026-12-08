@@ -44,6 +44,16 @@ _CDN_PULL_HEADERS = {
     "sec-fetch-dest": "video",
 }
 
+def _build_cdn_pull_headers(key: str = "", src_url: str = "") -> dict:
+    probe = f"{key} {src_url.split('?', 1)[0]}".lower()
+    is_img = any(probe.endswith(ext) or f"{ext} " in probe for ext in (".jpg", ".jpeg", ".png", ".webp", ".gif"))
+    hdrs = dict(_CDN_PULL_HEADERS)
+    if is_img:
+        hdrs["sec-fetch-dest"] = "image"
+        hdrs["Accept"] = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+    return hdrs
+
+
 DEFAULT_ENDPOINT = "https://cn-nb2.rains3.com"
 DEFAULT_REGION = "cn-nb2"
 # SigV4 预签名 URL 最长 7 天
@@ -269,7 +279,8 @@ async def transfer_file(endpoint, bucket, key, src_url, ak, sk,
     async with aiohttp.ClientSession() as s:
         for px in _proxy_candidates(proxy):
             try:
-                async with s.get(src_url, headers=_CDN_PULL_HEADERS, timeout=aiohttp.ClientTimeout(
+                pull_hdrs = _build_cdn_pull_headers(key, src_url)
+                async with s.get(src_url, headers=pull_hdrs, timeout=aiohttp.ClientTimeout(
                         total=None, sock_connect=25, sock_read=180)) as r:
                     if r.status >= 300:
                         return r.status, "", f"源拉取失败 HTTP {r.status}"

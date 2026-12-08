@@ -105,7 +105,7 @@ async function call(cookies, apiPath, body, opts = {}) {
 }
 
 /** 对单个账号应用完整设置（3 个写接口）。cookies 为该账号完整 cookie 对象。 */
-async function applySetup(cookies, { log } = {}) {
+async function applySetup(cookies, opts = {}) {
   const steps = [
     ['无水印', '/privacy/watermark_config/set', { configs: [{ object: 150, value: 1, version: 0 }] }],
     ['去水印确认', '/creativity/user_config/set', { config_type: 1, config_value: { watermark_option: { is_on: true } } }],
@@ -114,8 +114,8 @@ async function applySetup(cookies, { log } = {}) {
   const results = [];
   for (let i = 0; i < steps.length; i += 1) {
     if (i > 0) await jitter(1500, 4000); // 消除“毫秒级三连写”机器特征
-    const [name, path, body] = steps[i];
-    const r = await call(cookies, path, body, { log });
+    const [name, apiPath, body] = steps[i];
+    const r = await call(cookies, apiPath, body, opts);
     results.push({ name, ...r });
     if (!r.ok) break; // 任一步失败（如登录过期）后续大概率也失败，提前中止
   }
@@ -130,10 +130,10 @@ async function applySetup(cookies, { log } = {}) {
 }
 
 /** 检测单个账号当前设置状态（2 个读接口）。 */
-async function checkStatus(cookies, { log } = {}) {
-  const wm = await call(cookies, '/privacy/watermark_config/get', { objects: [150] }, { log });
+async function checkStatus(cookies, opts = {}) {
+  const wm = await call(cookies, '/privacy/watermark_config/get', { objects: [150] }, opts);
   await jitter(500, 1200);
-  const uc = await call(cookies, '/creativity/user_config/get', {}, { log });
+  const uc = await call(cookies, '/creativity/user_config/get', {}, opts);
   const expired = wm.code === 710012001 || wm.code === 710012000
     || uc.code === 710012001 || uc.code === 710012000;
   if (!wm.ok && !expired) {

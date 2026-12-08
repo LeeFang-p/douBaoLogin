@@ -153,7 +153,7 @@ function createNewApiRouter({ videoTasks, videoGenerator, getApiKey }) {
         task = await videoTasks.get(Number(rawId));
       } else {
         const list = await videoTasks.list({ q: rawId, limit: 5 });
-        task = (list.items || []).find((t) => t.taskKey === rawId) || null;
+        task = (list.tasks || list.items || []).find((t) => t.taskKey === rawId) || null;
       }
       if (!task) {
         return res.status(404).json({ error: { message: 'Video task not found', type: 'invalid_request_error' } });

@@ -45,7 +45,9 @@ function buildPassportWebInfoQs(cookies) {
     aid: '497858',
     account_sdk_source: 'web',
     sdk_version: '2.2.12-beta.3',
+    account_app_language: 'zh-CN',
     language: 'zh',
+    is_from_ttaccountsdk: '1',
   });
   const svid = String(ck.s_v_web_id || '').trim();
   if (svid && !/^verify_\d+$/.test(svid)) {
@@ -597,16 +599,35 @@ class AccountInspector {
     if (typeof this.memberSyncTimer.unref === 'function') this.memberSyncTimer.unref();
   }
 
-  /** 批量检测（拟人化严格串行并发=1 + TTL 跳扫 + 连续限流熔断，避免同一 IP 突发请求）。 */
-  async inspectBatch(accounts, { onlyUnchecked = false, minAgeMs = 0, minDelayMs = 2500, maxDelayMs = 6000, maxConsecutiveFails = 3, shouldYield = null } = {}) {
+  /** 批量检测（拟人化严格串行并发=1 + 单轮个数上限 + TTL 跳扫 + 连续限流熔断，避免同一 IP 突发请求）。 */
+  async inspectBatch(
+    accounts,
+    {
+      onlyUnchecked = false,
+      minAgeMs = 0,
+      maxPerRound = 0,
+      minDelayMs = 2500,
+      maxDelayMs = 6000,
+      maxConsecutiveFails = 3,
+      shouldYield = null,
+    } = {},
+  ) {
     const now = Date.now();
-    const valid = (Array.isArray(accounts) ? accounts : []).filter((a) => {
+    let valid = (Array.isArray(accounts) ? accounts : []).filter((a) => {
       if (!a || a.invalid || a.disabled || !a.cookies || !a.cookies.sessionid) return false;
       const prev = this.profiles[String(a.id)];
       if (onlyUnchecked && prev) return false;
       if (minAgeMs > 0 && prev && Number(prev.checkedAt || 0) > 0 && (now - Number(prev.checkedAt)) < minAgeMs) return false;
       return true;
     });
+    valid.sort((a, b) => {
+      const pa = Number(this.profiles[String(a.id)]?.checkedAt || 0);
+      const pb = Number(this.profiles[String(b.id)]?.checkedAt || 0);
+      return pa - pb;
+    });
+    if (maxPerRound > 0 && valid.length > maxPerRound) {
+      valid = valid.slice(0, maxPerRound);
+    }
     const results = [];
     let consecutiveFails = 0;
     for (let i = 0; i < valid.length; i += 1) {
@@ -708,12 +729,13 @@ class AccountInspector {
         if (clusterManager && clusterManager.paceOutboundRequest) {
           await clusterManager.paceOutboundRequest(2000);
         }
-        const minDelayMs = Math.max(3, Number(clusterManager?.config?.inspectDelayMinSec) || 4) * 1000;
-        const maxDelayMs = Math.max(minDelayMs, Number(clusterManager?.config?.inspectDelayMaxSec || 8) * 1000);
-        const minAgeMs = onlyUnchecked ? 0 : 10 * 3600 * 1000;
+        const minDelayMs = Math.max(8, Number(clusterManager?.config?.inspectDelayMinSec) || 10) * 1000;
+        const maxDelayMs = Math.max(minDelayMs, Number(clusterManager?.config?.inspectDelayMaxSec || 18) * 1000);
+        const minAgeMs = onlyUnchecked ? 0 : 12 * 3600 * 1000;
         const { summary } = await this.inspectBatch(list, {
           onlyUnchecked,
           minAgeMs,
+          maxPerRound: 8,
           minDelayMs,
           maxDelayMs,
           maxConsecutiveFails: 3,
@@ -732,9 +754,11 @@ class AccountInspector {
         this.sweeping = false;
       }
     };
-    this.initSweepTimer = setTimeout(() => runSweep(true), 90_000);
+    // 与 T+90s 保活巡检错开到 T+180s 启动，并按每 2 小时最多小步巡检 8 个过期缓存号平摊全天负载（杜绝 77 号同轮 231 请求突发）
+    this.initSweepTimer = setTimeout(() => runSweep(true), 180_000);
     if (typeof this.initSweepTimer.unref === 'function') this.initSweepTimer.unref();
-    this.sweepTimer = setInterval(() => runSweep(false), Math.max(30 * 60 * 1000, intervalMs));
+    const effectiveIntervalMs = Math.min(2 * 3600 * 1000, Math.max(30 * 60 * 1000, intervalMs));
+    this.sweepTimer = setInterval(() => runSweep(false), effectiveIntervalMs);
     if (typeof this.sweepTimer.unref === 'function') this.sweepTimer.unref();
   }
 

@@ -85,6 +85,11 @@ class AccountHealthTracker {
     this.stats = {}; // accId -> { outcomes: number[] (max 10), risks: number[] (max 10) }
     this.cleanupTimer = null;
     this.firstCleanupTimer = null;
+    this._isNurtureEnabled = () => false;
+  }
+
+  setNurtureEnabledChecker(fn) {
+    this._isNurtureEnabled = typeof fn === 'function' ? fn : () => false;
   }
 
   async init() {
@@ -249,13 +254,17 @@ class AccountHealthTracker {
       reasons.push('缺少设备指纹');
     }
 
-    // 5) 养号活跃度
+    // 5) 养号活跃度（仅在开启对话养号模式时考核未养号扣分；纯画布零对话模式下绝不误扣 -10 分）
     const today = new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10);
     const nurturedToday = nurtureState && nurtureState.dayKey === today && Number(nurtureState.dayCount || 0) > 0;
     if (nurturedToday) {
       score = Math.min(100, score + 5);
-    } else {
-      const lastAct = Math.max(Number(nurtureState?.lastNurtureAt || 0), Number(acc.createdAt || 0));
+    } else if (this._isNurtureEnabled && this._isNurtureEnabled()) {
+      const lastAct = Math.max(
+        Number(nurtureState?.lastNurtureAt || 0),
+        Number(st?.lastVideoAt || 0),
+        Number(acc.createdAt || 0),
+      );
       if (lastAct > 0 && now - lastAct > THREE_DAYS_MS) {
         score -= 10;
         reasons.push('超过3天未养号');

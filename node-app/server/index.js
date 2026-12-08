@@ -478,13 +478,14 @@ app.post('/api/auth/change-password', asyncRoute(async (req, res) => {
 }));
 
 app.get('/api/keepalive/status', (_req, res) => {
-  const accounts = accountStore.list();
+  const rawAccounts = accountStore.accounts || [];
+  const eligible = rawAccounts.filter((acc) => isSmsKeepaliveAccount(acc, accountInspector)).length;
   res.json({
     ok: true,
     paused: keepalivePaused,
-    policy: 'doubao_sms_only',
-    eligible: accounts.filter(isSmsKeepaliveAccount).length,
-    excluded: accounts.filter((acc) => !isSmsKeepaliveAccount(acc)).length,
+    policy: 'doubao_native_gentle_renewal',
+    eligible,
+    excluded: Math.max(0, rawAccounts.length - eligible),
   });
 });
 
@@ -681,6 +682,7 @@ const accountNurture = new AccountNurtureService({
   logger: (line) => console.log(line),
 });
 accountStore.setNurtureService(accountNurture);
+healthTracker.setNurtureEnabledChecker(() => Boolean(accountNurture && accountNurture.config && accountNurture.config.enabled));
 
 // 集群统一调度器（仅在 Leader 节点运行：待分配 → 统一选号派单 + 故障秒级换号 + 租约回收）
 const clusterScheduler = new ClusterScheduler({
@@ -796,10 +798,9 @@ clusterManager.init()
     }, 10 * 60 * 1000);
     if (typeof wmPickupTimer.unref === 'function') wmPickupTimer.unref();
 
-    // 低频串行补采 & 风控后按需复签 s_v_web_id（每 5 分钟至多处理 1 个本机绑定号，严格串行防并发）：
-    //   ① 优先级 1：缺失真实 s_v_web_id 的账号按需补采；
-    //   ② 优先级 2：真实命中 710022004 风控标记 svidResignNeeded 的账号冷却后复签（同号间隔 >= 2h）；
-    //   （已永久移除 10 天健康号预防性清空 Cookie 强刷，保护健康号原生共生凭证与住宅注册指纹不被无显卡云机覆盖）
+    // 低频串行按需补采缺失 s_v_web_id（每 5 分钟至多处理 1 个本机绑定号，严格串行防并发）：
+    //   - 严格遵守新号 2 小时静默期（入池满 95 分钟后才允许直连补采，彻底杜绝家宽注册 2 分钟后瞬移机房 IP 开浏览器）；
+    //   - 已彻底废除“风控后清 Cookie 强制复签”与“10 天预防性复签”，从根源杜绝无显卡云机游客 Cookie(21600s) 覆盖真实 30 天登录态。
     let svidBackfillBusy = false;
     const svidBackfillTimer = setInterval(async () => {
       if (svidBackfillBusy || !clusterManager.isEnabled()) return;
@@ -808,37 +809,22 @@ clusterManager.init()
       const ownActive = (accountStore.accounts || []).filter(
         (a) => a && !a.invalid && !a.disabled && a.cookies?.sessionid
           && clusterManager.isAccountOwnedBySelf(a)
-          && (!a.createdAt || (now - Number(a.createdAt)) >= 120_000),
+          && (!a.createdAt || (now - Number(a.createdAt)) >= 95 * 60_000),
       );
       if (!ownActive.length) return;
 
-      // ① 缺真实 s_v_web_id 按需补采
-      let target = ownActive.find((a) => {
+      const target = ownActive.find((a) => {
         const svid = String(a.cookies?.s_v_web_id || '').trim();
         return !svid || /^verify_\d+$/.test(svid);
       });
-      let force = false;
-      let reason = '缺失s_v_web_id补采';
-
-      // ② 真实命中 710022004 网关风控且已过风控静默期的账号按需复签
-      if (!target) {
-        target = ownActive.find((a) => {
-          const st = accountNurture.state?.[a.id];
-          if (!st || !st.svidResignNeeded) return false;
-          if (accountNurture.isRiskCooldownPending && accountNurture.isRiskCooldownPending(a.id, now)) return false;
-          const lastAt = Number(st.lastSvidRefreshAt || 0);
-          return (now - lastAt) >= 2 * 3600 * 1000;
-        });
-        if (target) {
-          force = true;
-          reason = accountNurture.state?.[target.id]?.svidResignReason || '风控后自动复签';
-        }
-      }
-
       if (!target) return;
+
       svidBackfillBusy = true;
       try {
-        const res = await accountStore.harvestDeviceVerify(target.id, { force, reason }).catch(() => null);
+        const res = await accountStore.harvestDeviceVerify(target.id, {
+          force: false,
+          reason: '缺失s_v_web_id安全补采',
+        }).catch(() => null);
         if (res && res.ok) {
           const prevSt = accountNurture.state?.[target.id] || {};
           const nextSt = { ...prevSt, svidResignNeeded: false, svidResignReason: '', lastSvidRefreshAt: Date.now() };
@@ -2594,10 +2580,10 @@ app.post(
   '/api/accounts/keepalive-all',
   asyncRoute(async (req, res) => {
     const results = [];
-    const allAccounts = accountStore.list();
+    const allAccounts = accountStore.accounts || [];
     const maxBatch = Math.min(15, Math.max(1, Number(req.body?.limit) || 10));
     const eligibleTargets = allAccounts
-      .filter((a) => !a.invalid && !a.disabled && isSmsKeepaliveAccount(a, accountInspector))
+      .filter((a) => a && !a.invalid && !a.disabled && isSmsKeepaliveAccount(a, accountInspector))
       .sort((a, b) => Number(a.nextDueAt || 0) - Number(b.nextDueAt || 0));
     const targets = eligibleTargets.slice(0, maxBatch);
     let consecutiveFails = 0;
@@ -2932,7 +2918,6 @@ app.get('/api/accounts/list', asyncRoute(async (req, res) => {
       name: acc.name || '未命名',
       phone: acc.phone || '',
       doubaoMobile: prof?.doubaoMobile || '',
-      createdAt: acc.createdAt || null,
       accountKind,
       pool: prof?.pool || 'seedance_2.0_fast',
       boundNodeId: acc.boundNodeId || '',
@@ -3808,7 +3793,10 @@ app.get(
         phoneCount: Number(row.phone_count) || 0,
           source: row.source || '',
           loginMethod: row.login_method || '',
-          keepaliveEligible: isSmsKeepaliveAccount({ loginMethod: row.login_method }),
+          keepaliveEligible: isSmsKeepaliveAccount(
+            { id: row.acc_id, loginMethod: row.login_method, lark, accountKind: prof?.accountKind },
+            accountInspector,
+          ),
           watermarkStatus: row.watermark_status || '',
           // 保活信息：上次保活时间 / 下次计划保活时间 / 保活错误
           lastKeepaliveAt: Number(row.last_keepalive_at) || 0,

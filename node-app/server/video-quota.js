@@ -241,7 +241,8 @@ class VideoQuotaService {
   #buildStatus(acc, now, cls, keys, used, inFlight = 0) {
     const key = accountKey(acc);
     const periodKey = cls.period === 'week' ? keys.weekKey : keys.dayKey;
-    const remaining = Math.max(0, cls.limit - used);
+    const activeInFlight = Math.max(0, Number(inFlight) || 0);
+    const remaining = Math.max(0, cls.limit - used - activeInFlight);
     return {
       accountId: key,
       name: String((acc && acc.name) || ''),
@@ -253,8 +254,8 @@ class VideoQuotaService {
       limit: cls.limit,
       // used = 已真正出片数（仅 success），即「额度 -1」的唯一口径。
       used,
-      // inFlight = 正在渲染、尚未出片的预占数，只作观察，不参与扣减判断。
-      inFlight,
+      // inFlight = 正在渲染或有效预占数，同步扣入 remaining 以保证调度器 eligible() 与执行器 reserve() 100% 一致防弹回循环。
+      inFlight: activeInFlight,
       remaining,
       paused: remaining === 0,
       resetAt: resetAt(now, cls.period),
@@ -289,7 +290,9 @@ class VideoQuotaService {
       const prof = this.inspector && rawAcc && rawAcc.id ? this.inspector.getProfile(rawAcc.id) : null;
       const vip25Limit = envInt('VIDEO_QUOTA_25_DAILY_LIMIT', 1);
       const vip25Used = key ? (dayUsed[key] || 0) : 0;
-      const vip25Remaining = Math.max(0, vip25Limit - vip25Used);
+      const vip25Occupied = key ? (dayActive[key] || 0) : 0;
+      const vip25InFlight = Math.max(0, vip25Occupied - vip25Used);
+      const vip25Remaining = Math.max(0, vip25Limit - vip25Used - vip25InFlight);
       if (prof && prof.canSeedance25) {
         status.dedicatedTo25 = true;
         status.paused = true; // 2.0 Fast 池跳过

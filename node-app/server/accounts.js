@@ -54,7 +54,8 @@ function isLarkBoundAccount(acc, inspector = null) {
   if (acc.lark && (acc.lark.larkUid || acc.lark.token || acc.lark.has === true)) return true;
   const multiSids = String((acc.cookies && acc.cookies.multi_sids) || '');
   if (multiSids && multiSids.split('|').filter(Boolean).length >= 2) return true;
-  const kind = String(acc.accountKind || (inspector && inspector.getProfile(acc.id)?.accountKind) || '').toLowerCase();
+  const prof = (inspector && typeof inspector.getProfile === 'function') ? inspector.getProfile(acc.id) : null;
+  const kind = String(acc.accountKind || prof?.accountKind || '').toLowerCase();
   if (kind === 'lark' || kind === 'feishu') return true;
   return false;
 }
@@ -64,7 +65,8 @@ function isDoubaoKeepaliveAccount(acc, inspector = null) {
   if (isLarkBoundAccount(acc, inspector)) return false;
   const method = String(acc.loginMethod || '').trim().toLowerCase();
   if (['doubao_sms', 'doubao_sms_register', 'doubao_qr', 'ck_import'].includes(method)) return true;
-  const kind = String(acc.accountKind || (inspector && inspector.getProfile(acc.id)?.accountKind) || '').toLowerCase();
+  const prof = (inspector && typeof inspector.getProfile === 'function') ? inspector.getProfile(acc.id) : null;
+  const kind = String(acc.accountKind || prof?.accountKind || '').toLowerCase();
   return kind === 'doubao';
 }
 
@@ -204,6 +206,14 @@ class AccountStore {
     this._isVideoBusy = typeof fn === 'function' ? fn : null;
   }
 
+  get(idOrKey) {
+    const key = String(idOrKey || '').trim();
+    if (!key) return null;
+    return this.accounts.find(
+      (a) => a && (String(a.id) === key || String(a.accId || '') === key || String(a.userId || '') === key || a.name === key),
+    ) || null;
+  }
+
   #mergeAccountsInPlace(freshList) {
     const incoming = Array.isArray(freshList) ? freshList : [];
     if (!this.accounts.length) {
@@ -220,7 +230,20 @@ class AccountStore {
       const key = String(fresh.id || fresh.accId || '');
       const prev = key ? existingById.get(key) : null;
       if (prev) {
+        const prevCookies = prev.cookies && typeof prev.cookies === 'object' ? prev.cookies : {};
+        const freshCookies = fresh.cookies && typeof fresh.cookies === 'object' ? fresh.cookies : {};
+        const keepNextDue = (!fresh.invalid && Number(prev.nextDueAt || 0) > Number(fresh.nextDueAt || 0))
+          ? Number(prev.nextDueAt)
+          : Number(fresh.nextDueAt || 0);
         Object.assign(prev, fresh);
+        // 原地合并键值并保持 prev.cookies 引用不变，防止在途 HTTP 巡检 absorbSetCookies 丢失新吸收的 Cookie
+        Object.assign(prevCookies, freshCookies);
+        if (!freshCookies.fp && prevCookies.fp && (!prevCookies.s_v_web_id || /^verify_\d+$/.test(String(prevCookies.s_v_web_id)))) {
+          delete prevCookies.fp;
+        }
+        prev.cookies = prevCookies;
+        prev.cookieCount = Object.keys(prevCookies).length;
+        prev.nextDueAt = keepNextDue;
         merged.push(prev);
       } else {
         merged.push(fresh);
@@ -232,6 +255,9 @@ class AccountStore {
   async load() {
     if (this.db) {
       await this.db.repairDoubaoAccIds();
+      if (typeof this.db.alignWatermarkGenConfirmDone === 'function') {
+        await this.db.alignWatermarkGenConfirmDone().catch(() => 0);
+      }
       // 同飞书侧：LIMIT 只防内存异常膨胀，不作为业务上限（原来 1000 会导致静默截断）
       this.#mergeAccountsInPlace(await this.db.listDoubaoAccounts(5000));
       // 快照只「补缺」：先比对内存里的 DB 行，只把缺失/关键字段为空的那几条批量写回，
@@ -388,6 +414,14 @@ class AccountStore {
       await this.#writeSnapshot().catch(() => {});
     }
     return changed;
+  }
+
+  async #saveKeepaliveMeta(acc, fields = {}, { bumpUpdatedAt = false } = {}) {
+    if (!acc) return false;
+    if (this.db && typeof this.db.patchDoubaoAccountKeepalive === 'function') {
+      return this.db.patchDoubaoAccountKeepalive(acc.id, fields, { bumpUpdatedAt }).catch(() => false);
+    }
+    return false;
   }
 
   async setDisabled({ ids = [], all = false, disabled = true } = {}) {
@@ -591,8 +625,18 @@ class AccountStore {
     }
     acc.watermarkStatus = result.status;
     acc.watermarkAt = Date.now();
+    if (result.status === 'done') {
+      acc.genConfirmStatus = 'done';
+      acc.genConfirmAt = acc.watermarkAt;
+    } else if (result.status === 'expired') {
+      acc.genConfirmStatus = 'expired';
+      acc.genConfirmAt = acc.watermarkAt;
+    }
     if (this.db) {
       await this.db.setWatermarkStatus(acc.id, result.status, acc.watermarkAt);
+      if (result.status === 'done' || result.status === 'expired') {
+        await this.db.setGenConfirmStatus(acc.id, result.status, acc.watermarkAt).catch(() => {});
+      }
       if (JSON.stringify(acc.cookies || {}) !== cookiesSnap) {
         await this.patchCookiesOnly(acc, acc.cookies).catch(() => {});
       }
@@ -753,24 +797,29 @@ class AccountStore {
    * 保留登录态（sessionid），清除旧 s_v_web_id/fp/msToken，用原硬件画像重新访问豆包首页，
    * 让 sec-sdk 签发整套全新共生 s_v_web_id + ttwid + odin_tt + msToken。
    */
-  async harvestDeviceVerify(id, { force = false, reason = '' } = {}) {
+  async harvestDeviceVerify(id, { force = false, allowForceClear = false, reason = '' } = {}) {
     return this.#runSerial('harvest_svid', async () => {
     const acc = this.accounts.find((a) => a.id === String(id));
     if (!acc) throw new LoginError('账号不存在', 'NOT_FOUND');
     this.#assertOwnedBySelf(acc, '设备指纹(s_v_web_id)采集');
-    if (!force && acc.cookies && acc.cookies.s_v_web_id) {
-      return { ok: true, svid: acc.cookies.s_v_web_id, skipped: true };
+    const existingSvid = String(acc.cookies?.s_v_web_id || '').trim();
+    const hasRealSvid = Boolean(existingSvid && !/^verify_\d+$/.test(existingSvid));
+    if (hasRealSvid && (!force || !allowForceClear)) {
+      if (force && !allowForceClear) {
+        this.log(`[账号] ${acc.name || acc.id} 已具备真实 s_v_web_id，拦截云机房强制清 Cookie 重刷（${reason || 'protect-session'}），保护 30 天原生登录态`);
+      }
+      return { ok: true, svid: existingSvid, skipped: true, protected: true };
     }
-    const oldSvid = String(acc.cookies?.s_v_web_id || '');
+    const effectiveForce = Boolean(force && allowForceClear);
+    const oldSvid = existingSvid;
     const seedCookies = { ...(acc.cookies || {}) };
-    if (force) {
+    if (effectiveForce) {
       delete seedCookies.s_v_web_id;
       delete seedCookies.fp;
       delete seedCookies.msToken;
     }
     const { getSharedTransport, closeSharedTransport } = require('./browser-transport');
     const profileDir = this.#profileOf(acc);
-    // 尽量沿用登录期按手机号（或账号唯一键）归档的硬件画像，避免直连补采时切换成另一套屏幕/CPU 指纹
     let fpFile = '';
     if (this.deviceProfileStore && typeof this.deviceProfileStore.resolveAccountPaths === 'function') {
       await this.deviceProfileStore.ensureAccountLocal(acc).catch(() => {});
@@ -781,22 +830,34 @@ class AccountStore {
     if (!fpFile && /^1\d{10}$/.test(String(acc.phone || '').trim())) {
       fpFile = fingerprintFileFor(deviceFileForPhone(String(acc.phone).trim()));
     }
-    // 浏览器启动受批量任务/代理波动影响较大，整段重试并强制换新实例（重开浏览器才会换代理）
+    const CORE_PROTECTED_AUTH_KEYS = [
+      'sessionid',
+      'sessionid_ss',
+      'sid_tt',
+      'uid_tt',
+      'uid_tt_ss',
+      'sid_ucp_v1',
+      'ssid_ucp_v1',
+      'passport_auth_status',
+      'passport_auth_status_ss',
+      'd_ticket',
+      'odin_tt',
+    ];
     let lastErr = null;
     for (let attempt = 1; attempt <= 3; attempt += 1) {
       await closeSharedTransport(profileDir).catch(() => {});
       const t = getSharedTransport({
         profileDir,
         fpFile,
-        // 实测：走代理池时 sec-sdk 不签发 s_v_web_id，直连 3 秒即签发 → 采集必须直连
         proxy: process.env.HARVEST_PROXY !== undefined ? process.env.HARVEST_PROXY : '',
         logger: (l) => this.log(l),
       });
       try {
-        if (force && typeof t.clearCookies === 'function') {
+        if (effectiveForce && typeof t.clearCookies === 'function') {
           await t.clearCookies();
         }
         await t.setCookiesForDomain(seedCookies, '.doubao.com');
+        await t.setCookiesForDomain(seedCookies, 'accounts.doubao.com').catch(() => {});
         await t.navigateAny('https://www.doubao.com/', 20000);
         let svid = '';
         let freshCookies = {};
@@ -805,7 +866,7 @@ class AccountStore {
           const ck = await t.cookies();
           freshCookies = ck || {};
           const cand = freshCookies.s_v_web_id || '';
-          if (cand && (!force || !oldSvid || cand !== oldSvid)) {
+          if (cand && (!effectiveForce || !oldSvid || cand !== oldSvid)) {
             svid = cand;
           }
         }
@@ -814,26 +875,37 @@ class AccountStore {
           this.log(`[账号] ${acc.name || acc.id} 第 ${attempt} 次采集未拿到 s_v_web_id`);
           continue;
         }
-        // s_v_web_id / ttwid / odin_tt / sid_guard 是同一签发批次的共生 token，
-        // 只写回 svid 会让新 svid 与旧 ttwid 不匹配 → 710022004。
-        // 因此把浏览器刷新后的整套 cookie 合并写回（浏览器值优先，原账号独有字段保留）。
-        const merged = { ...(acc.cookies || {}), ...freshCookies };
+        // 🛡️ 核心登录态防降级硬护栏：严禁无显卡云机 Chrome 下发的 6h(21600s) 游客 sid_guard / 游客 sessionid 覆盖真实 30 天登录态！
+        const freshSgRaw = String(freshCookies.sid_guard || '');
+        const isGuest21600 = freshSgRaw.includes('|21600|') || /%7C21600%7C/i.test(freshSgRaw);
+        const origSid = String(acc.cookies?.sessionid || '');
+        const freshSid = String(freshCookies.sessionid || '');
+        if (isGuest21600 && freshSid !== origSid) {
+          this.log(`[账号] ⚠️ ${acc.name || acc.id} 补采页面处于未登录游客态(21600s)，仅提取 s_v_web_id/ttwid，严禁覆盖任何核心 Passport 登录凭证`);
+        }
+        const merged = { ...(acc.cookies || {}) };
+        for (const [fk, fv] of Object.entries(freshCookies)) {
+          if (!fk || fv === undefined || fv === null || String(fv) === '') continue;
+          if (CORE_PROTECTED_AUTH_KEYS.includes(fk) && acc.cookies && acc.cookies[fk]) {
+            continue;
+          }
+          if (fk === 'sid_guard' && acc.cookies && acc.cookies.sid_guard) {
+            const origG = parseSidGuard(acc.cookies.sid_guard);
+            const freshG = parseSidGuard(fv);
+            if (isGuest21600 || !freshG || (origG && freshG.expiresAt <= origG.expiresAt)) {
+              continue;
+            }
+          }
+          merged[fk] = fv;
+        }
         merged.s_v_web_id = svid;
-        // 真实 s_v_web_id 必须同步覆盖掉历史占位 fp（如 verify_<纯数字>）
         merged.fp = svid;
-        // sessionid 是登录凭据，绝不能被浏览器空值覆盖
-        if (!merged.sessionid && acc.cookies && acc.cookies.sessionid) {
-          merged.sessionid = acc.cookies.sessionid;
-        }
-        if (!merged.sessionid_ss && acc.cookies && acc.cookies.sessionid_ss) {
-          merged.sessionid_ss = acc.cookies.sessionid_ss;
-        }
         await this.patchCookiesOnly(acc, merged, { persistDisk: true, forceBump: true });
-        const tag = force
+        const tag = effectiveForce
           ? `已完成设备验证复签（${reason || 'force'}，${oldSvid ? `旧 ${oldSvid.slice(-6)} → ` : ''}新 ${svid.slice(-8)}，共 ${acc.cookieCount} 项）`
-          : `已采集设备验证并同步整套 cookie（svid 尾号 ${svid.slice(-8)}，共 ${acc.cookieCount} 项）`;
+          : `已安全补采设备验证（svid 尾号 ${svid.slice(-8)}，核心登录态已锁定保护，共 ${acc.cookieCount} 项）`;
         this.log(`[账号] ${acc.name || acc.id} ${tag}`);
-        return { ok: true, svid, cookieCount: acc.cookieCount, forced: Boolean(force) };
+        return { ok: true, svid, cookieCount: acc.cookieCount, forced: effectiveForce };
       } catch (err) {
         lastErr = err;
         this.log(`[账号] ${acc.name || acc.id} 第 ${attempt} 次采集失败：${err.message}`);
@@ -872,33 +944,34 @@ class AccountStore {
     };
   }
 
-  /** 批量补设：对所有未完成的账号应用设置，严格串行防风控（仅处理本机绑定号，且跳过入池不足 30 秒的新号以保持冷启动错峰）。 */
-  async setupWatermarkAll({ onlyPending = true, minAgeMs = 0 } = {}) {
-    return this.#runSerial('watermark_all', async () => {
+  /** 批量补设：对未完成的本机账号低频小步应用设置（单轮上限 5 个，按单号加锁，睡眠期间释放串行锁）。 */
+  async setupWatermarkAll({ onlyPending = true, minAgeMs = 0, limit = 5 } = {}) {
     const now = Date.now();
-    // 已失效的号与非本机绑定的号不再本地直接发包（保证单号单 IP）
-    const targets = this.accounts.filter(
+    const maxBatch = Math.max(1, Number(limit) || 5);
+    const allTargets = this.accounts.filter(
       (a) => !a.invalid && !a.disabled
-        && (!onlyPending || a.watermarkStatus !== 'done')
+        && (!onlyPending || a.watermarkStatus !== 'done' || a.genConfirmStatus !== 'done')
         && (!minAgeMs || !a.createdAt || (now - Number(a.createdAt)) >= minAgeMs)
         && (!this.clusterManager || this.clusterManager.isAccountOwnedBySelf(a)),
     );
+    const targets = allTargets.slice(0, maxBatch);
     const results = [];
     for (let i = 0; i < targets.length; i += 1) {
+      if (this._isVideoBusy && this._isVideoBusy()) break;
       if (this.clusterManager && this.clusterManager.paceOutboundRequest) {
-        await this.clusterManager.paceOutboundRequest(1200);
+        await this.clusterManager.paceOutboundRequest(1500);
       }
       const r = await this.setupWatermark(targets[i].id).catch((err) => ({ id: targets[i].id, ok: false, status: 'failed', error: err.message }));
       results.push(r);
-      if (i < targets.length - 1) await new Promise((res) => setTimeout(res, 3500 + Math.floor(Math.random() * 4500)));
+      if (i < targets.length - 1) await new Promise((res) => setTimeout(res, 6000 + Math.floor(Math.random() * 6000)));
     }
     return {
-      total: targets.length,
+      total: results.length,
+      pendingTotal: allTargets.length,
       done: results.filter((r) => r.ok).length,
       failed: results.filter((r) => !r.ok).length,
       results,
     };
-    });
   }
 
   /** 登录成功后自动注册 / 更新账号（按 userId 幂等）。meta 可携带 com/phone/source。 */
@@ -1134,6 +1207,7 @@ class AccountStore {
           }
         : { has: false },
       lastKeepAliveAt: acc.lastKeepAliveAt ? new Date(acc.lastKeepAliveAt).toISOString() : null,
+      nextDueAt: Number(acc.nextDueAt || 0),
       nextCheckAt: acc.nextDueAt ? new Date(acc.nextDueAt).toISOString() : null,
     };
   }
@@ -1278,7 +1352,7 @@ class AccountStore {
         );
       if (!valid && !expired) {
         acc.lastError = `保活探活异常（message=${(payload && payload.message) || 'unknown'}, error_code=${info.error_code || '-'}）`;
-        await this.saveOne(acc);
+        await this.#saveKeepaliveMeta(acc, { lastError: acc.lastError });
         throw new LoginError(
           `账号 ${acc.name || id} 保活探活异常（非会话过期，稍后重试）：${acc.lastError}`,
           'KEEPALIVE_TRANSIENT',
@@ -1290,7 +1364,7 @@ class AccountStore {
         if (strikes < 2) {
           acc.lastError = `保活首次检出会话异常（第1/2次核验，2h后复核，error_code=${info.error_code || 'unknown'}）`;
           acc.nextDueAt = Date.now() + 2 * 3600 * 1000;
-          await this.saveOne(acc);
+          await this.#saveKeepaliveMeta(acc, { lastError: acc.lastError, nextDueAt: acc.nextDueAt });
           throw new LoginError(
             `账号 ${acc.name || id} 首次检出会话过期信号，已延后 2h 二次复核确认`,
             'KEEPALIVE_EXPIRED_CONFIRM_PENDING',
@@ -1360,7 +1434,18 @@ class AccountStore {
         }
       }
 
-      await this.saveOne(acc);
+      // 仅更新保活调度元数据列（绝不触碰 disabled / bound_node_id / cookies，杜绝旧快照复活停用号与 15s 全表重载风暴）
+      await this.#saveKeepaliveMeta(acc, {
+        invalid: false,
+        lastError: '',
+        watermarkStatus: acc.watermarkStatus || '',
+        genConfirmStatus: acc.genConfirmStatus || '',
+        lastKeepAliveAt: acc.lastKeepAliveAt,
+        nextDueAt: acc.nextDueAt,
+        name: acc.name,
+        userId: acc.userId,
+        ...(lark ? { lark: acc.lark } : {}),
+      });
       const status = this.#enrich(acc);
       return {
         ok: true,
@@ -1438,102 +1523,107 @@ class AccountStore {
         return;
       }
       this._sweeping = true;
-      await this.#runSerial('keepalive_sweep', async () => {
-        let done = 0;
-        let failed = 0;
-        let consecutiveFails = 0;
-        try {
-          const now = Date.now();
-          for (const acc of this.accounts.slice()) {
-            if (!this.timer) {
-              this.log('[保活] 巡检已暂停，本轮中止');
-              break;
-            }
-            if (this._isVideoBusy && this._isVideoBusy()) {
-              this.log('[保活] 视频出片进入并发高峰，中止本轮剩余保活');
-              break;
-            }
-            if (done >= SWEEP_MAX_PER_ROUND) {
-              this.log(`[保活] 本轮已达温柔错峰上限 ${SWEEP_MAX_PER_ROUND} 个，剩余账号下一轮再处理`);
-              break;
-            }
-            if (consecutiveFails >= SWEEP_MAX_CONSECUTIVE_FAILS) {
-              this.log(`[保活] 连续失败 ${consecutiveFails} 次，熔断本轮（${FAIL_BACKOFF_MS / 60000}min 后重试）`);
-              break;
-            }
-            if (this.clusterManager && !this.clusterManager.isEnabled()) {
-              break;
-            }
-            if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) {
-              continue;
-            }
-            if (acc.invalid || acc.disabled || !acc.cookies || !acc.cookies.sessionid) continue;
+      let done = 0;
+      let failed = 0;
+      let consecutiveFails = 0;
+      try {
+        for (const acc of this.accounts.slice()) {
+          if (!this.timer) {
+            this.log('[保活] 巡检已暂停，本轮中止');
+            break;
+          }
+          if (this._isVideoBusy && this._isVideoBusy()) {
+            this.log('[保活] 视频出片进入并发高峰，中止本轮剩余保活');
+            break;
+          }
+          if (done >= SWEEP_MAX_PER_ROUND) {
+            this.log(`[保活] 本轮已达温柔错峰上限 ${SWEEP_MAX_PER_ROUND} 个，剩余账号下一轮再处理`);
+            break;
+          }
+          if (consecutiveFails >= SWEEP_MAX_CONSECUTIVE_FAILS) {
+            this.log(`[保活] 连续失败 ${consecutiveFails} 次，熔断本轮（${FAIL_BACKOFF_MS / 60000}min 后重试）`);
+            break;
+          }
+          if (this.clusterManager && !this.clusterManager.isEnabled()) {
+            break;
+          }
+          if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(acc)) {
+            continue;
+          }
+          if (acc.invalid || acc.disabled || !acc.cookies || !acc.cookies.sessionid) continue;
 
-            // 新注册/新登录 2 小时静默保护期内绝不从后台发起机房 IP 探活
-            const ageMs = acc.createdAt ? (Date.now() - Number(acc.createdAt)) : Infinity;
-            if (ageMs >= 0 && ageMs < 2 * 3600 * 1000) continue;
+          // 新注册/新登录 2 小时静默保护期内绝不从后台发起机房 IP 探活
+          const ageMs = acc.createdAt ? (Date.now() - Number(acc.createdAt)) : Infinity;
+          if (ageMs >= 0 && ageMs < 2 * 3600 * 1000) continue;
 
-            const curNow = Date.now();
-            const guard = parseSidGuard(acc.cookies && acc.cookies.sid_guard);
-            if (!isDoubaoKeepaliveAccount(acc, this.inspector)) {
-              const passiveDue = guard && (guard.expiresAt <= curNow || (guard.expiresAt - curNow < DAY_MS));
-              const lastPassive = Number(this._passiveCheckAtById.get(acc.id) || 0);
-              if (passiveDue && (curNow - lastPassive) >= 12 * 3600 * 1000) {
-                this._passiveCheckAtById.set(acc.id, curNow);
-                done += 1;
+          const curNow = Date.now();
+          const guard = parseSidGuard(acc.cookies && acc.cookies.sid_guard);
+          if (!isDoubaoKeepaliveAccount(acc, this.inspector)) {
+            const passiveDue = guard && (guard.expiresAt <= curNow || (guard.expiresAt - curNow < DAY_MS));
+            const lastPassive = Number(this._passiveCheckAtById.get(acc.id) || 0);
+            if (passiveDue && (curNow - lastPassive) >= 12 * 3600 * 1000) {
+              this._passiveCheckAtById.set(acc.id, curNow);
+              done += 1;
+              await this.#runSerial('passive_keepalive', async () => {
                 if (this.clusterManager && this.clusterManager.paceOutboundRequest) {
                   await this.clusterManager.paceOutboundRequest(2000);
                 }
                 await this.#passiveSessionCheck(acc).catch(() => {});
-                await sleepAbortable(20_000 + Math.floor(Math.random() * 25_000));
-              }
-              continue;
-            }
-
-            const sessionUrgent = Boolean(
-              guard && guard.expiresAt - curNow > 0 && guard.expiresAt - curNow < SESSION_THRESHOLD_MS,
-            );
-            const lastVideoAt = this.healthTracker && typeof this.healthTracker.getLastVideoAt === 'function'
-              ? Number(this.healthTracker.getLastVideoAt(acc.id) || 0)
-              : 0;
-            if (!sessionUrgent && lastVideoAt > 0 && (curNow - lastVideoAt) < 5 * DAY_MS) {
-              // 近 5 天内有真实画布出片活动且会话剩余 >=10 天：自动免检顺延，避免多余探活
-              const deferredDue = lastVideoAt + KEEPALIVE_MIN_MS + Math.floor(Math.random() * DAY_MS);
-              if ((acc.nextDueAt || 0) < deferredDue) acc.nextDueAt = deferredDue;
-              continue;
-            }
-
-            const due = acc.nextDueAt || 0;
-            if (curNow >= due || sessionUrgent) {
-              if (sessionUrgent) this.log(`[保活] 账号「${acc.name || acc.id}」会话剩余不足 10 天，进入温柔滑动续期`);
-              done += 1;
-              if (this.clusterManager && this.clusterManager.paceOutboundRequest) {
-                await this.clusterManager.paceOutboundRequest(2000);
-              }
-              try {
-                await this.keepalive(acc.id);
-                consecutiveFails = 0;
-              } catch (err) {
-                if (err && err.code === 'KEEPALIVE_EXPIRED_CONFIRM_PENDING') {
-                  this.log(`[保活] ${err.message}`);
-                } else {
-                  failed += 1;
-                  consecutiveFails += 1;
-                  this.log(`[保活] 账号「${acc.name || acc.id}」保活失败：${err.message}`);
-                  const backoff = FAIL_BACKOFF_MS + Math.floor(Math.random() * FAIL_BACKOFF_MS);
-                  acc.nextDueAt = Date.now() + backoff;
-                  acc.lastError = err.message;
-                  await this.saveOne(acc).catch(() => {});
-                }
-              }
+              });
+              // 休眠期间释放 _nonGenLock，不阻塞跨机指令与特惠单号巡检
               await sleepAbortable(20_000 + Math.floor(Math.random() * 25_000));
             }
+            continue;
           }
-          if (done) this.log(`[保活] 本轮结束：处理 ${done} 个（成功 ${done - failed}，失败 ${failed}）`);
-        } finally {
-          this._sweeping = false;
+
+          const sessionUrgent = Boolean(
+            guard && guard.expiresAt - curNow > 0 && guard.expiresAt - curNow < SESSION_THRESHOLD_MS,
+          );
+          const lastVideoAt = this.healthTracker && typeof this.healthTracker.getLastVideoAt === 'function'
+            ? Number(this.healthTracker.getLastVideoAt(acc.id) || 0)
+            : 0;
+          if (!sessionUrgent && lastVideoAt > 0 && (curNow - lastVideoAt) < 5 * DAY_MS) {
+            // 近 5 天内有真实画布出片活动且会话剩余 >=10 天：自动免检顺延并持久化 next_due_at，避免多余探活
+            const deferredDue = lastVideoAt + KEEPALIVE_MIN_MS + Math.floor(Math.random() * DAY_MS);
+            if ((acc.nextDueAt || 0) + 3600 * 1000 < deferredDue) {
+              acc.nextDueAt = deferredDue;
+              await this.#saveKeepaliveMeta(acc, { nextDueAt: deferredDue });
+            }
+            continue;
+          }
+
+          const due = acc.nextDueAt || 0;
+          if (curNow >= due || sessionUrgent) {
+            if (sessionUrgent) this.log(`[保活] 账号「${acc.name || acc.id}」会话剩余不足 10 天，进入温柔滑动续期`);
+            done += 1;
+            if (this.clusterManager && this.clusterManager.paceOutboundRequest) {
+              await this.clusterManager.paceOutboundRequest(2000);
+            }
+            try {
+              // keepalive() 内部按单号持有 #runSerial('keepalive')，请求结束即释放锁
+              await this.keepalive(acc.id);
+              consecutiveFails = 0;
+            } catch (err) {
+              if (err && err.code === 'KEEPALIVE_EXPIRED_CONFIRM_PENDING') {
+                this.log(`[保活] ${err.message}`);
+              } else {
+                failed += 1;
+                consecutiveFails += 1;
+                this.log(`[保活] 账号「${acc.name || acc.id}」保活失败：${err.message}`);
+                const backoff = FAIL_BACKOFF_MS + Math.floor(Math.random() * FAIL_BACKOFF_MS);
+                acc.nextDueAt = Date.now() + backoff;
+                acc.lastError = err.message;
+                await this.#saveKeepaliveMeta(acc, { nextDueAt: acc.nextDueAt, lastError: acc.lastError });
+              }
+            }
+            // 号间休眠 20~45s 期间不持有 _nonGenLock，彻底消除 4.5 分钟锁饥饿
+            await sleepAbortable(20_000 + Math.floor(Math.random() * 25_000));
+          }
         }
-      });
+        if (done) this.log(`[保活] 本轮结束：处理 ${done} 个（成功 ${done - failed}，失败 ${failed}）`);
+      } finally {
+        this._sweeping = false;
+      }
     };
     const first = setTimeout(run, 90 * 1000);
     if (first.unref) first.unref();

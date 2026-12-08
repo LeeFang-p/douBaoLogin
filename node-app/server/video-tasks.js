@@ -395,12 +395,26 @@ class VideoTaskStore {
     const at = Date.now();
     const accKey = failedAccountId ? String(failedAccountId) : '';
     const prevTried = Array.isArray(task.triedAccounts) ? task.triedAccounts.map(String) : [];
-    const nextTried = (countAsSwitch !== false && accKey && !prevTried.includes(accKey))
+    const prevParams = task.params && typeof task.params === 'object' ? task.params : {};
+    const prevExtra = prevParams.extra && typeof prevParams.extra === 'object' ? prevParams.extra : {};
+    const prevBounceCounts = prevExtra.bounceCounts && typeof prevExtra.bounceCounts === 'object'
+      ? prevExtra.bounceCounts
+      : {};
+    const nextBounceCounts = { ...prevBounceCounts };
+    let effectiveCountAsSwitch = countAsSwitch !== false;
+    if (!effectiveCountAsSwitch && accKey) {
+      const hits = Number(nextBounceCounts[accKey] || 0) + 1;
+      nextBounceCounts[accKey] = hits;
+      // 同一任务在同一账号上连续 >=2 次本地预检/预占弹回（如持续去水印 failed）：自动升级记入 triedAccounts 换其他健康号，根除 45s 死循环
+      if (hits >= 2) {
+        effectiveCountAsSwitch = true;
+      }
+    }
+
+    const nextTried = (effectiveCountAsSwitch && accKey && !prevTried.includes(accKey))
       ? [...prevTried, accKey]
       : prevTried;
 
-    const prevParams = task.params && typeof task.params === 'object' ? task.params : {};
-    const prevExtra = prevParams.extra && typeof prevParams.extra === 'object' ? prevParams.extra : {};
     const prevRiskTried = Array.isArray(prevExtra.riskTriedAccounts) ? prevExtra.riskTriedAccounts.map(String) : [];
     const prevModTried = Array.isArray(prevExtra.modTriedAccounts) ? prevExtra.modTriedAccounts.map(String) : [];
     const nextRiskTried = (isRisk && accKey && !prevRiskTried.includes(accKey))
@@ -414,7 +428,7 @@ class VideoTaskStore {
       ? prevExtra.bounceSkipAccounts
       : {};
     const nextBounce = {};
-    if (countAsSwitch === false) {
+    if (!effectiveCountAsSwitch) {
       for (const [k, ts] of Object.entries(rawBounce)) {
         if (k && (at - Number(ts || 0)) < 60_000) nextBounce[k] = Number(ts);
       }
@@ -426,10 +440,11 @@ class VideoTaskStore {
       riskTriedAccounts: nextRiskTried,
       modTriedAccounts: nextModTried,
       bounceSkipAccounts: nextBounce,
+      bounceCounts: nextBounceCounts,
       nextDispatchAfter: Number(delayMs) > 0 ? (at + Number(delayMs)) : 0,
     };
 
-    const tag = countAsSwitch === false ? '预检避让退回待分配' : `已退回待分配并自动换号（已试 ${nextTried.length} 个号）`;
+    const tag = !effectiveCountAsSwitch ? '预检避让退回待分配' : `已退回待分配并自动换号（已试 ${nextTried.length} 个号）`;
     await this.db.updateVideoTask(task.id, {
       status: 'unassigned',
       stage: 'unassigned',
@@ -1038,6 +1053,7 @@ class VideoTaskStore {
         riskTriedAccounts: [],
         modTriedAccounts: [],
         bounceSkipAccounts: {},
+        bounceCounts: {},
         nextDispatchAfter: 0,
       },
     };
