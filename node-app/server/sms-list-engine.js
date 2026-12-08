@@ -600,8 +600,8 @@ class SmsListEngine {
       message: passNum === 1 ? '获取动态代理并预检豆包连通性...' : '二轮复核：获取新代理并预留 90s 等码...',
     });
 
-    // 1. 严格获取动态代理（4.5s 豆包预检 + 24h 去重 + 多池顺延，绝不降级直连）
-    const pRes = await this.proxyPool.acquireStrict({ requireDoubao: true, dedupe24h: true, doubaoTimeoutMs: 4500 });
+    // 1. 严格获取动态代理（6s 豆包预检 + 24h 去重 + 多池顺延，绝不降级直连）
+    const pRes = await this.proxyPool.acquireStrict({ requireDoubao: true, dedupe24h: true, doubaoTimeoutMs: 6000 });
     if (!pRes.ok) {
       await this.db.updateSmsListItem(item.id, {
         status: 'failed',
@@ -713,16 +713,20 @@ class SmsListEngine {
         }
       } catch { /* 非致命，后台 svidBackfillTimer 仍可兜底 */ }
 
-      // 7. 落库入池 + 同步设备指纹到 PG
+      // 7. 落库入池（注意 upsertFromLogin 为 4 个位置参数）+ 同步设备指纹到 PG
       const desc = describeUser(user || {});
-      const saved = await this.accountStore.upsertFromLogin({
-        user: user || {},
+      const saved = await this.accountStore.upsertFromLogin(
+        desc,
         cookies,
-        phone: item.phone,
-        com: item.com,
-        source: job.sourceTag || '清单接码',
-        cookieFile: path.join(this.cookieDir, `doubao_${item.phone}.json`),
-      });
+        `doubao_${item.phone}.json`,
+        {
+          phone: item.phone,
+          com: item.com,
+          source: job.sourceTag || '清单接码',
+          loginMethod: 'doubao_sms',
+          targetNodeId: job.targetNodeId || '',
+        },
+      );
       if (this.deviceProfileStore) {
         await this.deviceProfileStore.pushPhoneToDb(item.phone).catch(() => {});
       }

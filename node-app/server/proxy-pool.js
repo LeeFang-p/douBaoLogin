@@ -619,7 +619,7 @@ class ProxyPool {
    * - 强制 24h 出口 IP 去重 + TCP 验活 + 4.5s doubao.com 连通性预检；
    * - 成功后原子自增 used_count；全部不可用返回 ok:false（绝不降级直连）。
    */
-  async acquireStrict({ requireDoubao = true, dedupe24h = true, doubaoTimeoutMs = 4500 } = {}) {
+  async acquireStrict({ requireDoubao = true, dedupe24h = true, doubaoTimeoutMs = 6000 } = {}) {
     await this.#ensureLoaded();
     this.#pruneUsedExitIps();
 
@@ -642,7 +642,7 @@ class ProxyPool {
 
     let lastErr = '';
     for (const pool of pools) {
-      for (let round = 0; round < 2; round++) {
+      for (let round = 0; round < 5; round++) {
         let candidates;
         try {
           candidates = await this.#fetchCandidatesFromPool(pool);
