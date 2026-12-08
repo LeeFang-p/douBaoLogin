@@ -800,19 +800,71 @@ clusterManager.init()
     }, 10 * 60 * 1000);
     if (typeof wmPickupTimer.unref === 'function') wmPickupTimer.unref();
 
-    // 低频串行补采缺失真实 s_v_web_id 的本机绑定号（每 5 分钟至多 1 个号，纯本机 IP 错峰运行；养号队列在未采到前会自动延后等待）
+    // 低频串行补采 & 自动复签 s_v_web_id（每 5 分钟至多处理 1 个本机绑定号，严格串行防并发）：
+    //   ① 优先级 1：缺失真实 s_v_web_id 的新号补采；
+    //   ② 优先级 2：命中 710022004 风控标记 svidResignNeeded 的号强制复签（同账号距上次复签至少间隔 2h）；
+    //   ③ 优先级 3：预防性周期复签（活跃号每 10 天低频轮换一次，且每 30 分钟至多预防性复签 1 个号，防长期运行凭证降权/吊销）。
     let svidBackfillBusy = false;
+    let lastPreventiveResignAt = 0;
+    const PREVENTIVE_RESIGN_AGE_MS = 10 * 24 * 3600 * 1000;
+    const PREVENTIVE_RESIGN_GAP_MS = 30 * 60 * 1000;
     const svidBackfillTimer = setInterval(async () => {
       if (svidBackfillBusy || !clusterManager.isEnabled()) return;
-      const missing = (accountStore.accounts || []).find(
-        (a) => !a.invalid && !a.disabled && a.cookies?.sessionid && !a.cookies?.s_v_web_id
+      const now = Date.now();
+      const ownActive = (accountStore.accounts || []).filter(
+        (a) => a && !a.invalid && !a.disabled && a.cookies?.sessionid
           && clusterManager.isAccountOwnedBySelf(a)
-          && (!a.createdAt || (Date.now() - Number(a.createdAt)) >= 120_000),
+          && (!a.createdAt || (now - Number(a.createdAt)) >= 120_000),
       );
-      if (!missing) return;
+      if (!ownActive.length) return;
+
+      // ① 缺 s_v_web_id 补采
+      let target = ownActive.find((a) => !a.cookies?.s_v_web_id);
+      let force = false;
+      let reason = '';
+
+      // ② 风控后自动强制复签
+      if (!target) {
+        target = ownActive.find((a) => {
+          const st = accountNurture.state?.[a.id];
+          if (!st || !st.svidResignNeeded) return false;
+          const lastAt = Number(st.lastSvidRefreshAt || 0);
+          return (now - lastAt) >= 2 * 3600 * 1000;
+        });
+        if (target) {
+          force = true;
+          reason = accountNurture.state?.[target.id]?.svidResignReason || '风控后自动复签';
+        }
+      }
+
+      // ③ 预防性 10 天周期低频复签（每 30 分钟至多 1 个，避开正在养号的账号）
+      if (!target && (now - lastPreventiveResignAt) >= PREVENTIVE_RESIGN_GAP_MS) {
+        target = ownActive.find((a) => {
+          if (accountNurture.busyAccounts?.has(String(a.id))) return false;
+          if (accountNurture.isWarmingUp?.(a, now)) return false;
+          const st = accountNurture.state?.[a.id];
+          const baseTs = Number(st?.lastSvidRefreshAt || a.createdAt || 0);
+          return baseTs > 0 && (now - baseTs) >= PREVENTIVE_RESIGN_AGE_MS;
+        });
+        if (target) {
+          force = true;
+          reason = '预防性周期复签(10d)';
+        }
+      }
+
+      if (!target) return;
       svidBackfillBusy = true;
       try {
-        await accountStore.harvestDeviceVerify(missing.id).catch(() => {});
+        const res = await accountStore.harvestDeviceVerify(target.id, { force, reason }).catch(() => null);
+        if (res && res.ok) {
+          const prevSt = accountNurture.state?.[target.id] || {};
+          const nextSt = { ...prevSt, svidResignNeeded: false, svidResignReason: '', lastSvidRefreshAt: Date.now() };
+          accountNurture.state[target.id] = nextSt;
+          if (db && typeof db.upsertAccountRuntime === 'function') {
+            await db.upsertAccountRuntime(target.id, { nurture: nextSt }).catch(() => {});
+          }
+          if (reason.startsWith('预防性')) lastPreventiveResignAt = Date.now();
+        }
       } finally {
         svidBackfillBusy = false;
       }

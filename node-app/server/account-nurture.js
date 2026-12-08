@@ -456,16 +456,22 @@ class AccountNurtureService {
         const until = now + coolMs;
         next.riskRecheckPending = true;
         next.riskCooldownUntil = until;
+        // 风控复检仍受限（或距离上次复签已超过 2 小时）：标记待强制复签 s_v_web_id 共生批次，防旧凭证被降权/吊销导致死循环
+        const lastRefreshAt = Number(prev.lastSvidRefreshAt || 0);
+        if (reason === 'risk-recheck' || (now - lastRefreshAt) >= 2 * 3600 * 1000) {
+          next.svidResignNeeded = true;
+          next.svidResignReason = reason === 'risk-recheck' ? '风控复检仍受限' : '养号触发风控';
+        }
         this.state[acc.id] = next;
         await this.#saveAccountState(acc.id, next);
         if (this.videoQuota && typeof this.videoQuota.blockDoubaoQuota === 'function') {
           await this.videoQuota.blockDoubaoQuota(acc, {
-            reason: `${reason === 'risk-recheck' ? '风控冷却复检仍受限' : '日常养号触发风控'}，静默冷却 ${coolMin} 分钟`,
+            reason: `${reason === 'risk-recheck' ? '风控冷却复检仍受限' : '日常养号触发风控'}，静默冷却 ${coolMin} 分钟${next.svidResignNeeded ? '（已排入自动复签队列）' : ''}`,
             resetAt: until,
           }, now).catch(() => {});
         }
         this.riskWatch.set(String(acc.id), until);
-        this.log(`[养号] ${acc.name || acc.id}（${reason}）命中风控，已静默冷却 ${coolMin} 分钟（至 ${new Date(until).toLocaleString('zh-CN')}）`);
+        this.log(`[养号] ${acc.name || acc.id}（${reason}）命中风控，已静默冷却 ${coolMin} 分钟${next.svidResignNeeded ? '，并排入 s_v_web_id 自动复签' : ''}（至 ${new Date(until).toLocaleString('zh-CN')}）`);
       } else if (res.ok) {
         this.log(`[养号] ${acc.name || acc.id}（${reason}）成功${reason === 'risk-recheck' ? '（风控解除，恢复接单）' : ''}：问「${res.question}」→ 复「${(res.reply || '').slice(0, 30)}」`);
       } else {
@@ -577,11 +583,13 @@ class AccountNurtureService {
     const now = Date.now();
     const targetUntil = Number(until) > now ? Number(until) : (now + this.randomRiskCooldownMs());
     const prev = this.state[acc.id] || {};
+    const needResign = (now - Number(prev.lastSvidRefreshAt || 0)) >= 2 * 3600 * 1000;
     this.state[acc.id] = {
       ...prev,
       riskRecheckPending: true,
       riskCooldownUntil: targetUntil,
       lastRiskReason: String(reason || '').slice(0, 200),
+      ...(needResign ? { svidResignNeeded: true, svidResignReason: '生视频命中风控自动复签' } : {}),
     };
     this.riskWatch.set(String(acc.id), targetUntil);
     await this.#saveAccountState(acc.id, this.state[acc.id]);

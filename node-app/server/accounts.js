@@ -625,18 +625,26 @@ class AccountStore {
   }
 
   /**
-   * 采集设备验证 cookie（s_v_web_id，verify_xxx 格式）。
-   * 🔑 豆包 /chat/completion 网关校验 URL 参数 fp 与 cookie s_v_web_id 一致，
-   * 浏览器扫码登录只落 passport 域 cookie，没有这个值 → 提交渲染必被 710022004 拦。
-   * 做法：用账号 profile 开浏览器 → 注入登录态 → 访问豆包首页让 sec-sdk 签发 → 读回。
+   * 采集/复签设备验证 cookie（s_v_web_id，verify_xxx 格式）。
+   * 🔑 豆包 /chat/completion 网关校验 URL 参数 fp 与 cookie s_v_web_id 一致；
+   * 若账号触发 710022004 风控或长期运行出现凭证降权，可传 { force: true } 强制复签：
+   * 保留登录态（sessionid），清除旧 s_v_web_id/fp/msToken，用原硬件画像重新访问豆包首页，
+   * 让 sec-sdk 签发整套全新共生 s_v_web_id + ttwid + odin_tt + msToken。
    */
-  async harvestDeviceVerify(id) {
+  async harvestDeviceVerify(id, { force = false, reason = '' } = {}) {
     return this.#runSerial('harvest_svid', async () => {
     const acc = this.accounts.find((a) => a.id === String(id));
     if (!acc) throw new LoginError('账号不存在', 'NOT_FOUND');
     this.#assertOwnedBySelf(acc, '设备指纹(s_v_web_id)采集');
-    if (acc.cookies && acc.cookies.s_v_web_id) {
+    if (!force && acc.cookies && acc.cookies.s_v_web_id) {
       return { ok: true, svid: acc.cookies.s_v_web_id, skipped: true };
+    }
+    const oldSvid = String(acc.cookies?.s_v_web_id || '');
+    const seedCookies = { ...(acc.cookies || {}) };
+    if (force) {
+      delete seedCookies.s_v_web_id;
+      delete seedCookies.fp;
+      delete seedCookies.msToken;
     }
     const { getSharedTransport, closeSharedTransport } = require('./browser-transport');
     const profileDir = this.#profileOf(acc);
@@ -657,7 +665,7 @@ class AccountStore {
         logger: (l) => this.log(l),
       });
       try {
-        await t.setCookiesForDomain(acc.cookies || {}, '.doubao.com');
+        await t.setCookiesForDomain(seedCookies, '.doubao.com');
         await t.navigateAny('https://www.doubao.com/', 20000);
         let svid = '';
         let freshCookies = {};
@@ -688,9 +696,15 @@ class AccountStore {
         }
         acc.cookies = merged;
         acc.cookieCount = Object.keys(acc.cookies).length;
+        // 同步刷新本地 Cookie 文件，确保下一次养号/生视频立即读到新签发的 s_v_web_id 共生批次
+        await fs.mkdir(this.cookieDir, { recursive: true }).catch(() => {});
+        await fs.writeFile(this.#cookieFilePath(acc), `${JSON.stringify(acc.cookies, null, 2)}\n`, 'utf8').catch(() => {});
         await this.saveOne(acc);
-        this.log(`[账号] ${acc.name || acc.id} 已采集设备验证并同步整套 cookie（svid 尾号 ${svid.slice(-8)}，共 ${acc.cookieCount} 项）`);
-        return { ok: true, svid, cookieCount: acc.cookieCount };
+        const tag = force
+          ? `已完成设备验证复签（${reason || 'force'}，${oldSvid ? `旧 ${oldSvid.slice(-6)} → ` : ''}新 ${svid.slice(-8)}，共 ${acc.cookieCount} 项）`
+          : `已采集设备验证并同步整套 cookie（svid 尾号 ${svid.slice(-8)}，共 ${acc.cookieCount} 项）`;
+        this.log(`[账号] ${acc.name || acc.id} ${tag}`);
+        return { ok: true, svid, cookieCount: acc.cookieCount, forced: Boolean(force) };
       } catch (err) {
         lastErr = err;
         this.log(`[账号] ${acc.name || acc.id} 第 ${attempt} 次采集失败：${err.message}`);
