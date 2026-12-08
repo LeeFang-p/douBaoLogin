@@ -23,8 +23,8 @@ const DEFAULTS = Object.freeze({
   conciseLogs: true,          // true = 只记关键日志；false = 记录每次阶段流转与进度
   logLimit: 60,               // 单任务日志保留条数上限
 
-  // ---- 链路选择（默认纯画布链路，不降级撞 /chat/completion 对话接口防机房风控）----
-  chain: 'canvas',            // canvas（纯画布，不走对话）| canvas-first | conversation
+  // ---- 链路选择（硬锁纯画布链路，彻底阻断 /chat/completion 对话降级防机房风控连坐）----
+  chain: 'canvas',            // 唯一合法值：canvas（纯画布，绝不走对话）
   // ---- 画布链路参数（2026-12-06 抓包实证的取值）----
   canvasModel: 'seedance_v2.0',
   canvasDuration: 15,         // 秒
@@ -49,7 +49,7 @@ const SPEC = {
 };
 
 const ENUMS = {
-  chain: ['canvas-first', 'canvas', 'conversation'],
+  chain: ['canvas'],
   canvasRatio: ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'],
 };
 

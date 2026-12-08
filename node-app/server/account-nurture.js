@@ -157,6 +157,17 @@ class AccountNurtureService {
     return this.getStatus();
   }
 
+  async reloadConfig() {
+    if (!this.db) return this.config;
+    try {
+      const cfg = await this.db.getSetting(CONFIG_KEY, null);
+      if (cfg && typeof cfg === 'object') {
+        this.config = { ...DEFAULT_CONFIG, ...cfg };
+      }
+    } catch { /* ignore */ }
+    return this.config;
+  }
+
   async reloadFromDb() {
     if (!this.db) return this.state;
     try {

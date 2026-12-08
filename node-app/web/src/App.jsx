@@ -2679,13 +2679,12 @@ function MainWorkspace({ authUser, onLogout }) {
                       label="链路"
                       name="chain"
                       className="grid-item"
-                      tooltip="画布优先（推荐）：先走画布接口，失败自动用对话链路兜底。画布链路：POST /creativity/canvas_workspace/tool/exec（自带无水印直链）。对话链路：POST /chat/completion + ability_type=17（原有稳定链路）"
+                      tooltip="已硬锁纯画布链路（POST /creativity/canvas_workspace/tool/exec，自带无水印直链）；豆包对话窗口已停用 Seedance 2.0 Fast 且机房 IP 易触发 710022004 风控，彻底禁用对话兜底。"
                     >
                       <Select
+                        disabled
                         options={[
-                          { value: 'canvas-first', label: '画布优先，失败对话兜底（推荐）' },
-                          { value: 'canvas', label: '仅画布链路（canvas tool/exec）' },
-                          { value: 'conversation', label: '仅对话链路（chat/completion）' },
+                          { value: 'canvas', label: '纯画布链路（已锁定 · 禁用对话兜底防风控）' },
                         ]}
                       />
                     </Form.Item>

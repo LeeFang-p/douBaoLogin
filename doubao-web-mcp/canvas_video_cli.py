@@ -742,41 +742,15 @@ def main():
 
     cli = CanvasClient(ck, device_id, web_id, proxy=proxy_val, cookie_file=args.cookies, fp_file=args.fp_file)
 
-    # 做视频前先发 1 句日常闲聊复检（既养号又测风控，命中 710022004 立刻退出进 30 分钟冷却换号）
-    if not args.no_precheck:
-        try:
-            import asyncio as _asyncio
-            from nurture_questions import pick_question as _pick_q
-            from chat_nurture_cli import run as _run_chat_probe
-            probe_q = _pick_q()
-            progress.write(phase="submitting", note=f"做视频前闲聊复检（{probe_q}）")
-            probe_res = _asyncio.run(_run_chat_probe(args.cookies, probe_q, 25))
-            if probe_res.get("risk"):
-                msg = f"做视频前闲聊复检命中风控（710022004），暂停接单并冷却 30 分钟（问：{probe_q}）"
-                log(f"[precheck] {msg}")
-                result.write({"ok": False, "code": "risk", "error": msg, "reply": msg})
-                progress.write(phase="failed", note=msg)
-                return 1
-            log(f"[precheck] 闲聊复检通过（{probe_q}）")
-        except Exception as _pe:
-            log(f"[precheck] 复检异常（不阻断，继续提交）：{_pe}")
-
-    progress.write(phase="submitting", note="创建画布")
+    # 纯画布模式下彻底禁用做视频前 /chat/completion 闲聊复检，杜绝机房 IP 撞对话网关被降权风控
     try:
-        cws, conv = cli.create_workspace()
-        progress.write(phase="submitting", conversationId=conv, note="画布已创建")
-        log(f"画布：{cws}  会话：{conv}")
-
-        idgen, version = cli.get_idgen(cws, conv)
-        item_id, version = cli.add_video_node(cws, conv, idgen, version)
-        log(f"节点：{item_id}  version={version}")
-
-        # 按上传顺序汇总素材（http(s):// 走纯内存直转不落盘，限并发与单文件上限防 OOM）+ 去重 + 严格保序
         import gc as _gc
-        import io as _io
+        import hashlib as _hashlib
         from urllib.parse import urlparse as _urlparse
 
-        MAX_REMOTE_MEM_BYTES = 15 * 1024 * 1024  # 单素材内存上限 15MB（4 并发峰值 < 60MB，2C2G 安全）
+        MAX_REMOTE_MEM_BYTES = 25 * 1024 * 1024  # 单素材上限 25MB（配合本地磁盘缓存，避免并发重拉）
+        MEDIA_CACHE_TTL_SEC = 2 * 3600           # 同 URL 参考素材本机磁盘缓存 2 小时，8 并发只拉取一次
+        cache_dir = out_dir.parent / ".tmp_media_cache"
 
         raw_specs = []
         for spec in args.ref_media:
@@ -808,47 +782,113 @@ def main():
             seen_keys.add(dedup_key)
             ordered_unique.append((len(ordered_unique), kind, raw_src))
 
-        def _fetch_remote_bytes(kind_, url_):
-            """流式拉取远程素材到内存 bytes，严格限制最大字节数防止 OOM。"""
-            parsed_u = _urlparse(url_)
-            name_ = Path(parsed_u.path or "").name or f"remote_{kind_}.bin"
-            dl_proxies = [None]
+        def _purge_expired_media_cache():
             try:
-                from oss_uploader import load_config as _load_oss
-                oc = _load_oss()
-                if oc.get("proxy"):
-                    dl_proxies.append(oc["proxy"])
+                if not cache_dir.exists():
+                    return
+                now_ts = time.time()
+                for fp in cache_dir.iterdir():
+                    try:
+                        if fp.is_file() and (now_ts - fp.stat().st_mtime) > MEDIA_CACHE_TTL_SEC:
+                            fp.unlink(missing_ok=True)
+                    except Exception:
+                        pass
             except Exception:
                 pass
-            last_err = None
-            for px in dl_proxies:
-                buf = _io.BytesIO()
+
+        def _fetch_remote_bytes(kind_, url_):
+            """直连拉取远程参考素材（带 2h 本地原子文件缓存 + 3 次指数退避直连重试，严禁回退死代理，失败抛 material_error）。"""
+            parsed_u = _urlparse(url_)
+            name_ = Path(parsed_u.path or "").name or f"remote_{kind_}.bin"
+            ext_ = Path(name_).suffix[:12] or ".bin"
+            # 用去掉预签名动态时间戳之前的稳定路径+查询或完整 URL 做键（同批次同 URL 完全命中）
+            url_hash = _hashlib.sha256(url_.encode("utf-8", "ignore")).hexdigest()[:28]
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cache_file = cache_dir / f"{kind_}_{url_hash}{ext_}"
+            now_ts = time.time()
+            if cache_file.exists():
                 try:
-                    with httpx.Client(timeout=httpx.Timeout(90.0, connect=20.0), follow_redirects=True, proxy=px, trust_env=False) as hc:
+                    st = cache_file.stat()
+                    if st.st_size > 0 and (now_ts - st.st_mtime) < MEDIA_CACHE_TTL_SEC:
+                        return cache_file.read_bytes(), name_
+                except Exception:
+                    pass
+
+            last_err = None
+            backoffs = [0.0, 1.2 + random.uniform(0.0, 0.8), 2.8 + random.uniform(0.0, 1.4)]
+            for attempt_idx, wait_s in enumerate(backoffs):
+                if wait_s > 0:
+                    time.sleep(wait_s)
+                tmp_file = cache_dir / f".dl_{os.getpid()}_{uuid.uuid4().hex[:8]}.part"
+                try:
+                    with httpx.Client(
+                        timeout=httpx.Timeout(90.0, connect=20.0),
+                        follow_redirects=True,
+                        proxy=None,
+                        trust_env=False,
+                    ) as hc:
                         with hc.stream("GET", url_) as resp:
                             if resp.status_code >= 300:
                                 raise RuntimeError(f"HTTP {resp.status_code}")
                             cl = int(resp.headers.get("content-length") or 0)
                             if cl > MAX_REMOTE_MEM_BYTES:
-                                raise RuntimeError(f"体积 {cl // 1048576}MB 超过内存直转上限 {MAX_REMOTE_MEM_BYTES // 1048576}MB")
+                                raise RuntimeError(f"体积 {cl // 1048576}MB 超过单素材上限 {MAX_REMOTE_MEM_BYTES // 1048576}MB")
                             total = 0
-                            for chunk in resp.iter_bytes(chunk_size=65536):
-                                if not chunk:
-                                    continue
-                                total += len(chunk)
-                                if total > MAX_REMOTE_MEM_BYTES:
-                                    raise RuntimeError(f"流式读取超过内存上限 {MAX_REMOTE_MEM_BYTES // 1048576}MB")
-                                buf.write(chunk)
-                    return buf.getvalue(), name_
+                            with open(tmp_file, "wb") as wf:
+                                for chunk in resp.iter_bytes(chunk_size=65536):
+                                    if not chunk:
+                                        continue
+                                    total += len(chunk)
+                                    if total > MAX_REMOTE_MEM_BYTES:
+                                        raise RuntimeError(f"流式读取超过单素材上限 {MAX_REMOTE_MEM_BYTES // 1048576}MB")
+                                    wf.write(chunk)
+                            if total <= 0:
+                                raise RuntimeError("下载字节数为 0")
+                    try:
+                        os.replace(tmp_file, cache_file)
+                        raw_bytes = cache_file.read_bytes()
+                    except Exception:
+                        # Windows 并发读同一缓存文件时若 replace 撞锁，直接读已下载完整的 tmp_file 或已有 cache_file
+                        if cache_file.exists() and cache_file.stat().st_size > 0:
+                            raw_bytes = cache_file.read_bytes()
+                        else:
+                            raw_bytes = tmp_file.read_bytes()
+                    return raw_bytes, name_
                 except Exception as ex:
                     last_err = ex
+                    log(f"[material] 拉取参考{kind_}第 {attempt_idx + 1}/3 次异常：{ex}")
                 finally:
-                    buf.close()
-            raise CanvasError("error", f"节点拉取参考{kind_}失败({last_err})：{url_[:120]}")
+                    try:
+                        tmp_file.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+            raise CanvasError("material_error", f"节点拉取参考{kind_}失败({last_err})：{url_[:120]}")
+
+        # ① 前置预拉取全部远程参考素材到本地缓存：若 OSS/网络抖动，在创建豆包画布前直接退出，0 空画布残留、0 账号污染！
+        prefetched_remote = {}
+        if ordered_unique:
+            _purge_expired_media_cache()
+            remote_items = [(idx_, k_, s_) for (idx_, k_, s_) in ordered_unique if s_.lower().startswith(("http://", "https://"))]
+            if remote_items:
+                progress.write(phase="submitting", note=f"预检并缓存 {len(remote_items)} 个参考素材")
+                for idx_, k_, s_ in remote_items:
+                    prefetched_remote[idx_] = _fetch_remote_bytes(k_, s_)
+
+        # ② 素材就绪后再创建画布 + 拟人化微停顿（模拟真人打开画布 → 建节点 → 上传素材 → 点击生成的自然节奏）
+        progress.write(phase="submitting", note="创建画布")
+        cws, conv = cli.create_workspace()
+        progress.write(phase="submitting", conversationId=conv, note="画布已创建")
+        log(f"画布：{cws}  会话：{conv}")
+        time.sleep(random.uniform(0.8, 1.8))
+
+        idgen, version = cli.get_idgen(cws, conv)
+        time.sleep(random.uniform(0.35, 0.85))
+        item_id, version = cli.add_video_node(cws, conv, idgen, version)
+        log(f"节点：{item_id}  version={version}")
 
         attachments = []
         if ordered_unique:
-            progress.write(phase="submitting", conversationId=conv, note=f"内存并发直传 {len(ordered_unique)} 个参考素材")
+            progress.write(phase="submitting", conversationId=conv, note=f"上传 {len(ordered_unique)} 个参考素材")
             tmp_media_dir = out_dir / ".tmp_media"
 
             def _upload_one(item):
@@ -860,7 +900,7 @@ def main():
                     is_remote = src_.lower().startswith(("http://", "https://"))
                     if kind_ == "image":
                         if is_remote:
-                            data, name_ = _fetch_remote_bytes("image", src_)
+                            data, name_ = prefetched_remote.pop(idx_, None) or _fetch_remote_bytes("image", src_)
                             info = worker_cli.upload_image_bytes(data, name_)
                         else:
                             info = worker_cli.upload_image(src_)
@@ -870,13 +910,13 @@ def main():
                         }
                     if kind_ == "video":
                         if is_remote:
-                            data, name_ = _fetch_remote_bytes("video", src_)
+                            data, name_ = prefetched_remote.pop(idx_, None) or _fetch_remote_bytes("video", src_)
                             info = worker_cli.upload_video_bytes(data, name_)
                         else:
                             info = worker_cli.upload_video(src_)
                         return idx_, {"attachment_type": 3, "video": {"vid": info["vid"]}}
                     if is_remote:
-                        data, name_ = _fetch_remote_bytes("audio", src_)
+                        data, name_ = prefetched_remote.pop(idx_, None) or _fetch_remote_bytes("audio", src_)
                         tmp_media_dir.mkdir(parents=True, exist_ok=True)
                         tmp_aud = tmp_media_dir / f"audin_{uuid.uuid4().hex[:8]}_{name_}"
                         tmp_aud.write_bytes(data)
@@ -904,14 +944,16 @@ def main():
                 idx_, att_ = _upload_one(it)
                 results_by_idx[idx_] = att_
                 if idx_i < len(ordered_unique) - 1:
-                    time.sleep(random.uniform(0.35, 0.85))
+                    time.sleep(random.uniform(0.45, 1.05))
 
+            prefetched_remote.clear()
             for i in range(len(ordered_unique)):
                 if i in results_by_idx:
                     attachments.append(results_by_idx[i])
             _gc.collect()
-            log(f"参考素材串行上传完成：{len(attachments)} 个（纯内存直转，严格保序，已回收）")
+            log(f"参考素材串行上传完成：{len(attachments)} 个（本地缓存命中+严格保序，已回收）")
 
+        time.sleep(random.uniform(0.9, 2.1))
         sub = cli.submit(cws, conv, item_id, version, args.prompt,
                          args.model, args.duration, args.ratio, attachments)
         progress.write(phase="rendering", conversationId=conv, vid="", note="已提交渲染")

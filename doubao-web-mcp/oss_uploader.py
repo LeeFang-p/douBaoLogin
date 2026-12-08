@@ -182,11 +182,26 @@ async def list_buckets(endpoint, ak, sk, region=DEFAULT_REGION, timeout=20):
 
 
 def _proxy_candidates(proxy=""):
-    """直连优先；若配了备用代理且直连失败，再自动尝试代理（兼容无 Clash 的 Linux 节点及本机未开代理）。"""
+    """直连优先；若配了备用代理且直连失败，仅在非本机回环或本机代理端口确实存活时才尝试代理，
+    避免云服务器上残留 127.0.0.1:7897 配置导致 WinError 10061；本机死代理自动改为二次直连重试。"""
     cands = [None]
     p = (proxy or "").strip()
     if p:
-        cands.append(p)
+        try:
+            from urllib.parse import urlsplit as _us
+            import socket as _sock
+            u = _us(p if "://" in p else f"http://{p}")
+            host = (u.hostname or "").lower()
+            port = u.port or 80
+            if host in ("127.0.0.1", "localhost", "::1"):
+                with _sock.create_connection((host, port), timeout=0.15):
+                    cands.append(p)
+            else:
+                cands.append(p)
+        except Exception:
+            cands.append(None)
+    else:
+        cands.append(None)
     return cands
 
 

@@ -169,8 +169,7 @@ class ClusterScheduler {
       const leaseMs = Math.max(5, Number(this.cluster.config.leaseTimeoutMin) || 20) * 60_000;
       const maxSwitches = Math.max(1, Number(this.cluster.config.maxAccountSwitches) || 5);
       const perAccCap = Math.max(1, Number(this.cluster.config.perAccountConcurrency) || 1);
-      const pipelineCfg = typeof this.settings?.get === 'function' ? (this.settings.get() || {}) : (this.settings || {});
-      const chainMode = String(pipelineCfg.chain || 'canvas-first');
+      const chainMode = 'canvas';
 
       let assignedCount = 0;
       const activeUnassignedIds = new Set(unassigned.map((t) => String(t.id)));

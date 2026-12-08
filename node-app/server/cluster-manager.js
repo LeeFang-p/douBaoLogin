@@ -167,6 +167,10 @@ class ClusterManager {
     this.commandHandler = fn;
   }
 
+  setSettingsSyncHandler(fn) {
+    this._onSettingsSync = fn;
+  }
+
   async #loadCircuits() {
     if (!this.db) return this.circuits || {};
     try {
@@ -494,6 +498,9 @@ class ClusterManager {
   async heartbeat() {
     try {
       await this.loadConfig();
+      if (typeof this._onSettingsSync === 'function') {
+        await this._onSettingsSync().catch(() => {});
+      }
       // 出口 IP 探测异步执行，绝不阻塞 15s 心跳主路径（避免外网抖动导致 35s Leader 租约误抢占或假离线）
       if (!this._ipProbing && (!this.publicIp || Date.now() - Number(this._lastPublicIpAt || 0) > 15 * 60_000)) {
         this._ipProbing = true;

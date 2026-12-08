@@ -509,7 +509,7 @@ class AccountInspector {
 
   /** 启动 30 分钟周期的会员状态轻量同步（拟人化严格串行 + 随机 2~5s 错峰，仅扫描本机绑定号）。 */
   /** 启动 6 小时周期的会员状态轻量同步（按单号加锁防止占死串行通道 + 5h TTL 跳扫 + 连续限流熔断）。 */
-  startMembershipSync({ accountStore, clusterManager = null, intervalMs = 6 * 60 * 60 * 1000 } = {}) {
+  startMembershipSync({ accountStore, clusterManager = null, isVideoBusy = null, intervalMs = 6 * 60 * 60 * 1000 } = {}) {
     if (accountStore) this.accountStore = accountStore;
     if (clusterManager) this.clusterManager = clusterManager;
     if (this.memberSyncTimer) clearInterval(this.memberSyncTimer);
@@ -518,6 +518,7 @@ class AccountInspector {
     const runSync = async () => {
       if (this.sweeping || !accountStore) return;
       if (clusterManager && !clusterManager.isEnabled()) return;
+      if (typeof isVideoBusy === 'function' && isVideoBusy()) return;
       const now = Date.now();
       const list = (accountStore.accounts || []).filter((a) => {
         if (!a || a.invalid || a.disabled || !a.cookies?.sessionid) return false;
@@ -534,6 +535,10 @@ class AccountInspector {
       let consecutiveFails = 0;
       for (let i = 0; i < list.length; i += 1) {
         if (clusterManager && !clusterManager.isEnabled()) break;
+        if (typeof isVideoBusy === 'function' && isVideoBusy()) {
+          this.log('[会员同步] 检测到本机视频并发高峰，自动暂停后台同步让路');
+          break;
+        }
         try {
           // 仅按单号持有串行锁，允许远程指令 / 风控复检 / 养号在两号之间正常插队，绝不锁死 20+ 分钟
           await this.#runSerial('membership_sync_one', async () => {
@@ -560,7 +565,7 @@ class AccountInspector {
   }
 
   /** 批量检测（拟人化严格串行并发=1 + TTL 跳扫 + 连续限流熔断，避免同一 IP 突发请求）。 */
-  async inspectBatch(accounts, { onlyUnchecked = false, minAgeMs = 0, minDelayMs = 2500, maxDelayMs = 6000, maxConsecutiveFails = 3 } = {}) {
+  async inspectBatch(accounts, { onlyUnchecked = false, minAgeMs = 0, minDelayMs = 2500, maxDelayMs = 6000, maxConsecutiveFails = 3, shouldYield = null } = {}) {
     const now = Date.now();
     const valid = (Array.isArray(accounts) ? accounts : []).filter((a) => {
       if (!a || a.invalid || a.disabled || !a.cookies || !a.cookies.sessionid) return false;
@@ -572,6 +577,10 @@ class AccountInspector {
     const results = [];
     let consecutiveFails = 0;
     for (let i = 0; i < valid.length; i += 1) {
+      if (typeof shouldYield === 'function' && shouldYield()) {
+        this.log('[账号巡检] 检测到本机视频并发高峰，自动中断后台巡检让路');
+        break;
+      }
       const acc = valid[i];
       try {
         const profile = await this.#runSerial('inspect_one', () => this.inspectAccount(acc));
@@ -645,7 +654,7 @@ class AccountInspector {
   }
 
   /** 启动定时特惠巡检（严格串行 + 仅扫描本机绑定号 + 节点未启用时静默）。 */
-  startDailySweep({ accountStore, clusterManager = null, intervalMs = 12 * 3600 * 1000 } = {}) {
+  startDailySweep({ accountStore, clusterManager = null, isVideoBusy = null, intervalMs = 12 * 3600 * 1000 } = {}) {
     if (accountStore) this.accountStore = accountStore;
     if (clusterManager) this.clusterManager = clusterManager;
     if (this.sweepTimer) clearInterval(this.sweepTimer);
@@ -653,6 +662,7 @@ class AccountInspector {
     const runSweep = async (onlyUnchecked) => {
       if (this.sweeping || !accountStore) return;
       if (clusterManager && !clusterManager.isEnabled()) return;
+      if (typeof isVideoBusy === 'function' && isVideoBusy()) return;
       const nowTs = Date.now();
       const list = (accountStore.accounts || []).filter(
         (a) => !a.disabled
@@ -668,7 +678,14 @@ class AccountInspector {
         const minDelayMs = Math.max(3, Number(clusterManager?.config?.inspectDelayMinSec) || 4) * 1000;
         const maxDelayMs = Math.max(minDelayMs, Number(clusterManager?.config?.inspectDelayMaxSec || 8) * 1000);
         const minAgeMs = onlyUnchecked ? 0 : 10 * 3600 * 1000;
-        const { summary } = await this.inspectBatch(list, { onlyUnchecked, minAgeMs, minDelayMs, maxDelayMs, maxConsecutiveFails: 3 });
+        const { summary } = await this.inspectBatch(list, {
+          onlyUnchecked,
+          minAgeMs,
+          minDelayMs,
+          maxDelayMs,
+          maxConsecutiveFails: 3,
+          shouldYield: isVideoBusy,
+        });
         if (summary.total > 0) {
           this.lastSweepAt = Date.now();
           this.lastSweepSummary = summary;

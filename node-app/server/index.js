@@ -752,6 +752,9 @@ clusterManager.setCommandHandler(async (cmd) => {
     return { profile };
   }
   if (cmd.action === 'nurture') {
+    if (!accountNurture.config.enabled) {
+      throw new Error('纯画布模式下已关闭对话养号，防止触发机房 /chat/completion 对话风控');
+    }
     return accountNurture.nurtureAccount(acc, { reason: 'manual', prompt: cmd.payload?.prompt || '' });
   }
   if (cmd.action === 'watermark') {
@@ -782,6 +785,12 @@ async function executeOnBoundNode(acc, action, payload, localFn) {
   return localFn(acc);
 }
 
+// 15s 心跳全局设置热同步：确保任意节点修改视频管线参数或养号开关后，全集群所有机器 15 秒内内存同步生效（彻底消灭陈旧配置脑裂）
+clusterManager.setSettingsSyncHandler(async () => {
+  await videoSettings.load();
+  await accountNurture.reloadConfig();
+});
+
 // 初始化集群、画像、养号与防膨胀清理
 clusterManager.init()
   .then(async () => {
@@ -789,10 +798,11 @@ clusterManager.init()
     if ((accountStore.accounts || []).some((a) => !a.boundNodeId)) {
       await accountStore.load().catch(() => {});
     }
+    const isVideoPeakBusy = () => videoGenerator.running.size >= 3;
     await accountInspector.init().catch(() => {});
     accountInspector.setClusterManager(clusterManager);
-    accountInspector.startDailySweep({ accountStore, clusterManager });
-    accountInspector.startMembershipSync({ accountStore, clusterManager });
+    accountInspector.startDailySweep({ accountStore, clusterManager, isVideoBusy: isVideoPeakBusy });
+    accountInspector.startMembershipSync({ accountStore, clusterManager, isVideoBusy: isVideoPeakBusy });
     // 周期性由“绑定节点自身”认领新分配到本机但尚未去水印的账号（仅处理本机绑定号，且入池满 30 秒后错峰执行）
     const wmPickupTimer = setInterval(() => {
       if (!clusterManager.isEnabled()) return;
@@ -810,6 +820,7 @@ clusterManager.init()
     const PREVENTIVE_RESIGN_GAP_MS = 30 * 60 * 1000;
     const svidBackfillTimer = setInterval(async () => {
       if (svidBackfillBusy || !clusterManager.isEnabled()) return;
+      if (videoGenerator.running.size >= 3) return;
       const now = Date.now();
       const ownActive = (accountStore.accounts || []).filter(
         (a) => a && !a.invalid && !a.disabled && a.cookies?.sessionid
@@ -925,9 +936,20 @@ async function drivePendingVideoTasks() {
     for (const t of tasks) {
       // 待分配任务交由 Leader 统一调度器分配，自动编排轮询绝不抢跑
       if (t.status === 'unassigned' || t.stage === 'unassigned') continue;
-      // 集群隔离：已分配给其他机器的任务本机不碰；旧未标节点的 waiting 任务仅由 Leader 处理（或退回待分配）
+      // 集群隔离：已分配给其他机器的任务本机不碰；未标节点的遗留 waiting/queued 任务在集群模式下退回待分配由调度器正规派单
       if (t.assignedNodeId && String(t.assignedNodeId) !== String(clusterManager.nodeId)) continue;
-      if (!t.assignedNodeId && !clusterManager.isLeader) continue;
+      if (!t.assignedNodeId) {
+        if (clusterManager.config.enabled) {
+          if (clusterManager.isLeader && (!t.nextRetryAt || t.nextRetryAt <= now)) {
+            await videoTasks.returnToUnassigned(t.id, {
+              reason: '未绑定执行节点的遗留待调度任务，自动转入集群统一派单',
+            }).catch(() => {});
+            clusterScheduler.triggerNow();
+          }
+          continue;
+        }
+        if (!clusterManager.isLeader) continue;
+      }
       const waiting = t.status === 'waiting' || t.stage === 'waiting';
       if (waiting) {
         if (t.nextRetryAt && t.nextRetryAt > now) continue;
@@ -3240,6 +3262,12 @@ app.post('/api/nurture/config', asyncRoute(async (req, res) => {
 }));
 
 app.post('/api/nurture/run-now', asyncRoute(async (req, res) => {
+  if (!accountNurture.config.enabled) {
+    return res.status(400).json({
+      ok: false,
+      error: '纯画布模式下已关闭对话养号，防止触发机房 /chat/completion 对话风控（如需执行请先开启养号开关）',
+    });
+  }
   const { id, ids, limit = 5, prompt = '' } = req.body || {};
   if (id) {
     const acc = (accountStore.accounts || []).find((a) => String(a.id) === String(id));

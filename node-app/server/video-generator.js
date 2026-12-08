@@ -52,26 +52,13 @@ const META_STAGE_MS = 1200;      // script/prepare 自动停留时长
  * 因此一律按系统设置 quotaCooldownMinutes（默认 15 分钟）短冷却后重试。
  */
 
-/**
- * 画布优先模式下，画布失败后**不**再回落对话链路的错误码。
- * 这些要么换链路也没用（账号鉴权失效、内容被审核拒绝），要么是执行器本身坏了
- * （再跑一次只是白等），直接进入换号/冷却逻辑。
- */
-const CANVAS_FALLBACK_SKIP_CODES = [
-  'auth',            // 账号登录态失效，换链路同样 710012000
-  'risk',            // 明确命中风控，不原地零间隔拿同号再撞对话通道
-  'content_rejected',// 内容审核不过，换链路也一样
-  'executor_error',  // 执行器 spawn 失败，与链路无关
-  'no-runner',       // 执行器没领单
-];
-
-/** 系统设置缺省值：与 server/video-settings.js 的 DEFAULTS 保持一致。 */
+/** 系统设置缺省值：与 server/video-settings.js 的 DEFAULTS 保持一致（硬锁纯画布链路）。 */
 const DEFAULT_CFG = {
   maxSwitchAttempts: 3,
   resourceWaitMinutes: 20,
   accountCooldownMinutes: 30,
   quotaCooldownMinutes: 15,
-  chain: 'canvas-first',
+  chain: 'canvas',
   canvasModel: 'seedance_v2.0',
   canvasDuration: 15,
   canvasRatio: '16:9',
@@ -305,10 +292,8 @@ class VideoGenerator {
     }
   }
 
-  /** 候选账号：task.accountId 优先；有 s_v_web_id 的排前（能过 /chat/completion 风控）。 */
+  /** 候选账号：task.accountId 优先；纯画布模式下过滤当日画布额度已耗尽账号。 */
   #filterCandidates(task, all, options = {}) {
-    const cfg = this.#cfg();
-    const chainMode = String(cfg.chain || 'canvas-first');
     const valid = (all || []).filter((a) => {
       if (!a || !a.cookies || !a.cookies.sessionid || a.invalid || a.disabled) return false;
       if (this.clusterManager && !options.forceAccountId && !this.clusterManager.isAccountOwnedBySelf(a)) {
@@ -323,7 +308,7 @@ class VideoGenerator {
       if (this.healthTracker && !options.forceAccountId) {
         const now = Date.now();
         if (this.healthTracker.getRebindProtectUntil(a.id) > now) return false;
-        if (chainMode === 'canvas' && this.healthTracker.isCanvasQuotaExhausted && this.healthTracker.isCanvasQuotaExhausted(a.id, now)) {
+        if (this.healthTracker.isCanvasQuotaExhausted && this.healthTracker.isCanvasQuotaExhausted(a.id, now)) {
           return false;
         }
         const minGapMs = Math.max(0, Number(this.clusterManager?.config?.perAccountMinGapSec) || 0) * 1000;
@@ -350,10 +335,7 @@ class VideoGenerator {
       return byId;
     }
     const rest = valid.filter((a) => !byId.includes(a));
-    const score = (a) => {
-      const canvasFresh = (chainMode === 'canvas-first' && this.healthTracker?.isCanvasQuotaExhausted?.(a.id)) ? 0 : 4;
-      return canvasFresh + (a.cookies.s_v_web_id ? 2 : 0) + (a.watermarkStatus === 'done' ? 1 : 0);
-    };
+    const score = (a) => (a.cookies.s_v_web_id ? 2 : 0) + (a.watermarkStatus === 'done' ? 1 : 0);
     rest.sort((a, b) => score(b) - score(a));
     return [...byId, ...rest];
   }
@@ -438,6 +420,15 @@ class VideoGenerator {
         await store.fail(id, `强制账号 ${options.forceAccountId} 不存在或 cookie 已失效，无法提交渲染`);
         return;
       }
+      // 集群模式下若已分配账号在此刻不可用（刚耗尽画布额度/间隔未满/失效），立即退回待分配换号，禁止在本机睡 20 分钟卡死租约！
+      if (this.clusterManager?.config?.enabled && task.accountId && typeof store.returnToUnassigned === 'function') {
+        await store.returnToUnassigned(id, {
+          reason: `原分配账号 ${task.accountId} 当前暂不可用，自动退回重新派单`,
+          failedAccountId: task.accountId,
+        });
+        if (this.clusterScheduler) this.clusterScheduler.triggerNow();
+        return;
+      }
       // 没有可用账号属于「资源暂缺」而非任务失败：进入待调度，按设置等待后自动重试。
       await this.#defer(store, id, '没有可用豆包账号（cookie 全部失效或为空）');
       return;
@@ -461,6 +452,14 @@ class VideoGenerator {
       }
       candidates = q.eligible;
       if (!candidates.length) {
+        if (this.clusterManager?.config?.enabled && task.accountId && !options.forceAccountId && typeof store.returnToUnassigned === 'function') {
+          await store.returnToUnassigned(id, {
+            reason: `原分配账号 ${task.accountId} 配额已耗尽，自动退回重新派单`,
+            failedAccountId: task.accountId,
+          });
+          if (this.clusterScheduler) this.clusterScheduler.triggerNow();
+          return;
+        }
         const first = q.paused[0];
         const when = first ? new Date(first.resetAt).toLocaleString('zh-CN') : '';
         // 全部账号无配额：睡到最早的恢复时间，但**封顶在额度冷却时长**（默认 15 分钟）。
@@ -536,29 +535,6 @@ class VideoGenerator {
           continue;
         }
       }
-      // 🔑 风控前提：仅对话链路（/chat/completion）需要 s_v_web_id；画布链路走 X-Bogus + device_id，
-      // 跳过浏览器采集，避免缺 s_v_web_id 的健康号在画布前卡死于 Chrome 启动。
-      const chainModePre = String(cfg.chain || 'canvas-first');
-      const canvasAlreadySpentPre = chainModePre === 'canvas-first'
-        && Boolean(this.healthTracker?.isCanvasQuotaExhausted?.(acc.id));
-      const needsConversationFirst = chainModePre === 'conversation' || canvasAlreadySpentPre;
-      if (needsConversationFirst && !(acc.cookies && acc.cookies.s_v_web_id) && this.accounts && this.accounts.harvestDeviceVerify) {
-        this.log(`[video-gen] 账号 ${acc.name || acc.id} 走对话链路且缺 s_v_web_id，先用浏览器采集…`);
-        try {
-          const h = await this.accounts.harvestDeviceVerify(acc.id);
-          if (!h.ok) {
-            this.log(`[video-gen] 采集失败（${h.error || '未知'}），跳过该账号`);
-            lastError = h.error || 's_v_web_id 采集失败';
-            failureCodes.push('harvest');
-            continue;
-          }
-        } catch (e) {
-          this.log(`[video-gen] 采集异常：${e.message}，跳过该账号`);
-          lastError = e.message;
-          failureCodes.push('harvest');
-          continue;
-        }
-      }
       // 配额预占：仅 seedance 2.0 Fast 生效；预留用事务锁保证并发不超额。
       let reservation = null;
       if (!options.ignoreQuota && this.quota) {
@@ -573,100 +549,13 @@ class VideoGenerator {
 
       let confirmed = false;
       try {
-        // 同机出站串行节流：避免刚发生后台养号/巡检紧接着同一毫秒提交视频
+        // 同机出站串行节流：避免刚发生后台巡检紧接着同一毫秒提交视频
         if (this.clusterManager && this.clusterManager.paceOutboundRequest) {
           await this.clusterManager.paceOutboundRequest(1200);
         }
-        // 链路顺序：画布优先，失败再用对话兜底；若当日已标记该账号画布额度耗尽则直接走对话通道，省去白撞 code=3
-        const chainMode = String(cfg.chain || 'canvas-first');
-        const canvasAlreadySpent = chainMode === 'canvas-first'
-          && Boolean(this.healthTracker?.isCanvasQuotaExhausted?.(acc.id));
-        const firstChain = chainMode === 'canvas-first'
-          ? (canvasAlreadySpent ? 'conversation' : 'canvas')
-          : chainMode;
-        if (canvasAlreadySpent) {
-          this.log(`[video-gen] ${task.taskKey} 账号 ${acc.name || acc.id} 今日画布额度已标记耗尽，直走对话通道`);
-        }
-        let result = await this.#runCli(store, task, acc, attempt, '', firstChain);
-        let resultFromCanvas = firstChain === 'canvas';
-
-        // 若画布链路报 code=3 / daily_quota，记录当日画布耗尽标记（不封锁对话通道）
-        if (!result.ok && resultFromCanvas && (
-          result.code === 'daily_quota'
-          || (result.code === 'render_failed' && /code=3|code = ?3/.test(String(result.error || '') + String(result.reply || '')))
-        )) {
-          await this.healthTracker?.recordCanvasQuotaExhausted?.(acc.id).catch(() => {});
-        }
-
-        if (!result.ok && chainMode === 'canvas-first' && resultFromCanvas && CANVAS_FALLBACK_SKIP_CODES.indexOf(String(result.code)) < 0) {
-          const canvasCode = String(result.code || 'error');
-          await this.#logFailure(store, task, acc, { ...result, channel: 'canvas' }, attempt);
-          const rawSnip = result.rawError ? `｜原始报错=${String(result.rawError).slice(0, 1500)}` : '';
-          const evSnip = Array.isArray(result.rawEvents) && result.rawEvents.length
-            ? `｜原始事件=${JSON.stringify(result.rawEvents).slice(0, 1000)}`
-            : '';
-          const fullCanvasMsg = `${String(result.error || '')}${rawSnip}${evSnip}`;
-          this.log(`[video-gen] ${task.taskKey} 画布链路失败（${canvasCode}）：${fullCanvasMsg}｜同一账号改用对话链路兜底`);
-          this.protocolMonitor?.recordCanvasAnomaly({ accountId: acc.id, code: canvasCode, detail: fullCanvasMsg });
-          if (typeof store.addLog === 'function') {
-            await store.addLog(id, {
-              level: 'warn', stage: task.stage,
-              message: `画布链路失败（${canvasCode}）：${fullCanvasMsg}｜改用对话链路兜底`,
-            }).catch(() => {});
-          }
-          const fresh0 = await store.get(id).catch(() => null);
-          if (this.#stopped(fresh0)) return;
-          // 降级走对话链路前必须确保具备真实 s_v_web_id，避免缺指纹直连 /chat/completion 触发 710022004
-          let canFallbackConv = true;
-          if (!(acc.cookies && acc.cookies.s_v_web_id) && this.accounts && this.accounts.harvestDeviceVerify) {
-            this.log(`[video-gen] ${task.taskKey} 降级对话链路前发现缺少 s_v_web_id，先补采设备指纹…`);
-            try {
-              const h = await this.accounts.harvestDeviceVerify(acc.id);
-              if (!h || !h.ok) canFallbackConv = false;
-            } catch {
-              canFallbackConv = false;
-            }
-          }
-          if (canFallbackConv) {
-            const fbWaitMs = 2500 + Math.floor(Math.random() * 3000);
-            await this.#sleep(fbWaitMs);
-            result = await this.#runCli(store, task, acc, attempt, '', 'conversation');
-            resultFromCanvas = false;
-          } else {
-            this.log(`[video-gen] ${task.taskKey} 账号 ${acc.name || acc.id} 补采 s_v_web_id 失败，跳过对话降级以防风控`);
-          }
-        }
-
-        // 🔴 2026-12-05 确认超时恢复：客户端超时≠服务端没收到（实证：确认超时后
-        // 会话仍出片，但 CLI 判失败退出、成品被丢弃）。这里有 conv_id 就用同一账号
-        // 以 resume 模式回查原会话——不换号、不重新提交，避免一个任务开几十个对话。
-        if (!result.ok && result.code === 'confirm_timeout' && result.conversationId) {
-          const resumeConv = String(result.conversationId);
-          this.log(`[video-gen] ${task.taskKey} 确认超时，按会话 ${resumeConv.slice(-10)} 回查成品（不换号、不新提交）`);
-          if (typeof store.addLog === 'function') {
-            await store.addLog(id, {
-              level: 'warn', stage: task.stage,
-              message: `确认超时（会话 ${resumeConv.slice(-10)}），回查原会话成品`,
-            }).catch(() => {});
-          }
-          await this.#sleep(3000); // 给渲染留几秒，避免刚确认就查
-          const fresh = await store.get(id).catch(() => null);
-          if (this.#stopped(fresh)) return;
-          const resumed = await this.#runCli(store, task, acc, attempt, resumeConv, 'conversation');
-          if (resumed.ok || resumed.code !== 'confirm_timeout') {
-            // 拿到成品或明确的其它结论 → 用它替代原失败结果
-            result = resumed;
-          } else {
-            // 回查仍未出片：登记待回收 + 任务进入「待调度」（不判失败，
-            // 否则 failed 任务无法流转到 done，兜底扫描命中成品也写不回去）。
-            await this.#pendingRecovery(store, task, acc, resumeConv, result);
-            if (reservation && reservation.id && !confirmed) {
-              await this.quota.release(reservation.id, 'confirm_timeout', Date.now()).catch(() => {});
-            }
-            await this.#defer(store, id, `确认超时，会话 ${resumeConv.slice(-10)} 尚未出片，已登记回查`, 24 * 60 * 60 * 1000);
-            return;
-          }
-        }
+        // 🛡️ 硬锁纯画布链路（canvas）：物理熔断一切 /chat/completion 对话兜底与对话回查，杜绝机房 IP 降权与风控连坐！
+        let result = await this.#runCli(store, task, acc, attempt, '', 'canvas');
+        const resultFromCanvas = true;
 
         if (result.ok) {
           if (this.healthTracker) {
@@ -686,11 +575,28 @@ class VideoGenerator {
           return;
         }
 
-        // 🔴 2026-12-06 画布 code=3 = 画布额度墙：seedance 画布额度按账号极小
-        // （实测 1 条/天量级），第 2 次提交起服务端立即回 gen_task_info.code=3
-        // 「生成失败，请重试」（不扣额度、与内容无关，30s 内必回）。
-        // 它不是渲染侧账号标记，不该走 render_failed 的 1h→24h→7d 升级冷却；
-        // 按用户口径（每天 2 条免费额度）归入额度类失败 → 15 分钟短冷却 + 换号。
+        // 🛡️ 基础设施/外部素材异常完全隔离（material_error = OSS/外链拉取失败，sign_error = 本机 3009 签名瞬时抖动）：
+        // 与豆包账号本身 0 关系！严禁扣健康分、严禁记风控、严禁冷却账号、严禁塞入 triedAccounts 引发换号连坐！
+        if (result.code === 'material_error' || result.code === 'sign_error') {
+          await this.#logFailure(store, task, acc, { ...result, channel: 'canvas' }, attempt);
+          const freshTask = await store.get(id).catch(() => task);
+          const infraTag = '[基础设施/素材重试';
+          const infraHits = (Array.isArray(freshTask?.logs) ? freshTask.logs : [])
+            .filter((l) => String(l?.message || '').includes(infraTag)).length;
+          if (infraHits < 2) {
+            const msg = `${infraTag} ${infraHits + 1}/2] ${result.code}（已隔离保护账号 ${acc.name || acc.id}：不扣健康分、不冷却、不换号连坐）：${String(result.error || '').slice(0, 180)}`;
+            this.log(`[video-gen] ${task.taskKey} ${msg}`);
+            await this.#defer(store, id, msg, 45_000);
+            return;
+          }
+          const failMsg = `参考素材拉取或本地签名连续失败（${result.code}，已隔离保护账号不受影响）：${String(result.error || '').slice(0, 220)}`;
+          this.log(`[video-gen] ${task.taskKey} ${failMsg}`);
+          await store.fail(id, failMsg);
+          return;
+        }
+
+        // 🔴 画布 code=3 = 当日画布额度墙：标记今日画布耗尽 + 同步写入共享 PG dl_video_quota_blocks，
+        // 让跨节点 Leader 0ms 感知该账号今日画布额度已满，彻底消除 60s 运行态同步盲区内的二次派单！
         if (resultFromCanvas && result.code === 'render_failed'
             && /code=3|code = ?3/.test(String(result.error || '') + String(result.reply || ''))) {
           await this.healthTracker?.recordCanvasQuotaExhausted?.(acc.id).catch(() => {});
@@ -708,7 +614,10 @@ class VideoGenerator {
         const isPromptSuspectedRisk = result.code === 'risk' && priorTried >= 2;
         let riskStreak = 0;
         if (this.healthTracker) {
-          await this.healthTracker.recordOutcome(acc.id, false).catch(() => {});
+          // 仅非额度墙类错误计入健康度负反馈（正常用完每日额度不扣账号健康分）
+          if (result.code !== 'daily_quota') {
+            await this.healthTracker.recordOutcome(acc.id, false).catch(() => {});
+          }
           if (result.code === 'risk' && !isPromptSuspectedRisk) {
             riskStreak = await this.healthTracker.recordRisk(acc.id).catch(() => 1);
             this.protocolMonitor?.recordRiskEvent({ accountId: acc.id, code: result.code, detail: result.error || '' });
@@ -722,27 +631,27 @@ class VideoGenerator {
           this.log(`[video-gen] ⚠️ ${task.taskKey} 已连续 ${priorTried + 1} 个不同号触发风控，高度疑似提示词/素材问题，不记节点 IP 熔断`);
         }
         // 每次失败落盘：完整请求 + 失败原因 + 命中特征，供补充分支路径。
-        await this.#logFailure(store, task, acc, result, attempt);
+        await this.#logFailure(store, task, acc, { ...result, channel: 'canvas' }, attempt);
 
-        // 豆包侧额度耗尽：只做「短冷却」，不采信原文里的恢复时间。
-        // 用户口径（2026-12-06）：额度以每天 2 条免费为准，豆包文案里的
-        // 「预计 12月13日 恢复」「本月额度已用完」都不作数 —— 那些是订阅/7 天窗口
-        // 的说法，按它们封锁会让账号白躺一周甚至一个月。所以一律冷却
-        // quotaCooldownMinutes（默认 15 分钟）后重新试，失败再冷却。
-        if (result.code === 'daily_quota' && this.quota && this.quota.blockDoubaoQuota) {
-          // 仅纯画布/对话通道本身耗尽时才做账号级短冷却；若是画布耗尽且已有隔离标记，不再误伤对话通道
-          if (resultFromCanvas && chainMode === 'canvas') {
-            this.log(`[video-gen] 账号 ${acc.name || acc.id} 今日画布额度已标记耗尽（保留对话通道可用，不写全局封锁）`);
-          } else {
+        // 画布侧额度耗尽（daily_quota / code=3）：同时写内存画布耗尽标记 + 共享 PG 封锁表（跨节点 Leader 0ms 可见）
+        if (result.code === 'daily_quota') {
+          await this.healthTracker?.recordCanvasQuotaExhausted?.(acc.id).catch(() => {});
+          if (this.quota && this.quota.blockDoubaoQuota) {
             const replyText = String(result.reply || result.error || '');
-            const until = Date.now() + Math.max(1, Number(cfg.quotaCooldownMinutes) || 15) * 60 * 1000;
+            // 画布 code=3 实测按自然日重置：封锁到今晚 23:59:59（若距午夜不足 quotaCooldownMinutes 则至少按冷却分钟算）
+            const endOfToday = new Date();
+            endOfToday.setHours(23, 59, 59, 999);
+            const minCoolUntil = Date.now() + Math.max(15, Number(cfg.quotaCooldownMinutes) || 15) * 60 * 1000;
+            const until = /code=3|画布额度/.test(replyText)
+              ? Math.max(minCoolUntil, endOfToday.getTime())
+              : minCoolUntil;
             await this.quota.blockDoubaoQuota(acc, {
               resetAt: until,
-              reason: `[quota-cooldown] ${replyText.slice(0, 140) || '豆包侧额度已用完'}`,
+              reason: `[canvas-quota] ${replyText.slice(0, 140) || '今日画布额度已用完'}`,
               reply: replyText.slice(0, 500),
-            }, Date.now()).catch((e) => this.log(`[video-quota] 记录豆包侧封锁失败：${e.message}`));
+            }, Date.now()).catch((e) => this.log(`[video-quota] 记录画布额度封锁失败：${e.message}`));
             this.log(
-              `[video-gen] 账号 ${acc.name || acc.id} 豆包侧额度耗尽，冷却至 ${new Date(until).toLocaleString('zh-CN')}（按每天 2 条免费额度口径，不采信原文恢复时间）`,
+              `[video-gen] 账号 ${acc.name || acc.id} 今日画布额度耗尽，跨节点封锁至 ${new Date(until).toLocaleString('zh-CN')}`,
             );
           }
         }
@@ -977,59 +886,10 @@ class VideoGenerator {
    * 兜底扫描：对待回收会话按 conv_id 重新跑一次 resume CLI（只 poll 原会话，
    * 不新提交）。命中成品就走 #finishSuccess 写回任务；超过 24h 仍未出片则移除。
    */
-  async #scanRecovery(store) {
+  async #scanRecovery(_store) {
+    // 纯画布模式下禁用历史对话会话回查，防止残留 video-recover-pending.json 触发 /chat/completion 对话风控
     const file = path.join(GEN_TMP, 'video-recover-pending.json');
-    let pending = {};
-    try { pending = JSON.parse(await fsp.readFile(file, 'utf8')); } catch { return; }
-    const keys = Object.keys(pending);
-    if (!keys.length) return;
-    this.log(`[video-recover] 扫描 ${keys.length} 个待回收会话…`);
-    for (const key of keys) {
-      const rec = pending[key];
-      try {
-        const task = await store.get(rec.taskId).catch(() => null);
-        if (!task || this.#stopped(task)) { delete pending[key]; continue; }
-        if (Date.now() - Number(rec.addedAt || 0) > 24 * 60 * 60 * 1000) {
-          this.log(`[video-recover] 会话 ${key.slice(-10)} 超 24h 未出片，移除`);
-          delete pending[key]; continue;
-        }
-        const acc = (this.accounts && this.accounts.accounts || []).find(
-          (a) => String(a && (a.accId || a.id)) === String(rec.accountId));
-        if (!acc) { rec.checks = (rec.checks || 0) + 1; continue; }
-        const result = await this.#runCli(store, task, acc, 0, key, 'conversation');
-        rec.checks = (rec.checks || 0) + 1;
-        rec.lastCheck = Date.now();
-        if (result.ok) {
-          // 🔴 成功出片必须扣额度：兜底回收命中成品时，主流程的预留此前已被
-          // confirm_timeout 分支 release，这里补一次 confirm（confirm 内按 taskId
-          // 幂等，重复命中不会扣两次）。只针对受限模型，非 Fast 模型本就不占额度。
-          if (this.quota && this.quota.isLimitedModel(rec.model || task.model)) {
-            const okConfirm = await this.quota.confirm(null, {
-              taskId: task.id, account: acc,
-              model: rec.model || task.model,
-              loginMethod: acc.loginMethod,
-            }, Date.now()).catch((e) => {
-              this.log(`[video-recover] 补记额度失败（忽略）：${e.message}`);
-              return false;
-            });
-            if (okConfirm) this.log(`[video-recover] 已补记该次成功出片的额度消耗（任务 ${task.taskKey}）`);
-          }
-          // waiting → generating（流转表不允许 waiting 直接到 post），补一步再走正常收尾
-          let cur = await store.get(task.id).catch(() => null);
-          if (cur && cur.stage === 'waiting') {
-            await store.transition(task.id, 'generating', {
-              note: '兜底回收命中成品，恢复到生成阶段以完成写回', operator: 'video-recover',
-            }).catch(() => {});
-          }
-          await this.#finishSuccess(store, task.id, result, acc, null);
-          delete pending[key];
-          this.log(`[video-recover] ✅ 会话 ${key.slice(-10)} 回查命中成品，已写回任务 ${task.taskKey}`);
-        }
-      } catch (e) {
-        this.log(`[video-recover] 会话 ${key.slice(-10)} 回查异常：${e.message}`);
-      }
-    }
-    await fsp.writeFile(file, JSON.stringify(pending, null, 2), 'utf8').catch(() => {});
+    await fsp.rm(file, { force: true }).catch(() => {});
   }
 
   /** 失败请求落盘（JSONL）：完整请求 + 失败原因 + 账号，供补充分支路径。 */
@@ -1099,31 +959,9 @@ class VideoGenerator {
     await fsp.rm(resultFile, { force: true });
 
     const cfg = this.#cfg();
-    // 链路选择：conversation=对话链路（chat/completion）/ canvas=画布链路（纯 API）
-    // / canvas-first=先画布、失败再用对话兜底（chainOverride 由调用方传入具体这一跑用哪条）。
-    const useCanvas = chainOverride
-      ? chainOverride === 'canvas'
-      : String(cfg.chain || 'canvas-first') === 'canvas';
-    // 代理：🔴 2026-12-06 实证分链路策略 ——
-    // 对话链路（conversation）本机直连出口 IP 被豆包对话通道标记（710022004
-    // shark_admin type=verify，与账号/签名/prompt 无关，换新鲜住宅 IP 立即出片），
-    // 所以对话链路必须走代理池换出口；画布链路（tool/exec 带签）直连一直畅通，
-    // 保持直连（画布走代理未验证，不冒进）。
-    let proxy = '';
-    if (!useCanvas) {
-      try {
-        proxy = String((await this.proxyProvider?.()) || '').trim();
-        // 经本机 node 代理中继（127.0.0.1:3010）转发给上游易代理：
-        // 即使 python.exe 未加入 Happ 应用直连列表，只要 node.exe 已直连即可 100% 稳定连通。
-        if (proxy && process.env.DISABLE_LOCAL_PROXY_RELAY !== '1') {
-          const { buildRelayUrl } = require('./local-proxy-relay');
-          const relayPort = Number(process.env.LOCAL_PROXY_RELAY_PORT || 3010);
-          proxy = buildRelayUrl(proxy, relayPort);
-        }
-      } catch (e) {
-        this.log(`[video-gen] 获取代理失败（直连重试）：${e.message}`);
-      }
-    }
+    // 硬锁纯画布链路（canvas）：彻底阻断任何调用方传 conversation 撞 /chat/completion
+    const useCanvas = true;
+    const proxy = '';
     // 画布链路也走 video_generate_cli.py 入口（加 --canvas-mode 分流）：
     // 本机安全软件会拦截服务对新 python 脚本的子进程（exit=5），复用已被信任的入口规避。
     const args = useCanvas ? [CLI, '--canvas-mode'] : [CLI];
