@@ -29,7 +29,7 @@ const { deviceFileForPhone } = require('./device');
 const TEMPLATES_KEY = 'sms_list_templates';
 const PASS1_POLL_MS = 45_000;
 const PASS2_POLL_MS = 90_000;
-const PASS2_DELAYED_POLL_MS = 210_000; // 已证实有首轮延迟短信的慢卡（实测部分猫池延迟 110~190s），二轮给足 210s 等码
+const PASS2_DELAYED_POLL_MS = 270_000; // 已证实有延迟短信的超慢猫池（实测最高 238s），二轮先直接复用首轮未过期的码，若失效再给足 270s 等码
 const SEND_CODE_TIMEOUT_SEC = 35;
 const RISK_STREAK_LIMIT = 3;
 
@@ -523,16 +523,26 @@ class SmsListEngine {
         const item = slowItems[i];
         const prevMaxId = pass1MaxIds.get(item.id) || 0;
 
-        // 先检查首轮发出的短信是否后来延迟到账
+        // 先检查首轮发出的短信是否后来延迟到账（优先提取最新一条未满 4分10秒的有效验证码直接免重发登录！）
         let delayedFound = false;
+        let existingCode = '';
         try {
           const msgs = await fetchGatewayMessages(gw.apiUrl);
+          const matched = [];
           for (const m of msgs) {
             if (Number(m?.id || 0) <= prevMaxId) continue;
             if (!matchSmsItem(m, item.com, item.phone)) continue;
-            if (extractDoubaoCode(m?.content)) {
-              delayedFound = true;
-              break;
+            const c = extractDoubaoCode(m?.content);
+            if (c) matched.push({ m, code: c, id: Number(m?.id || 0) });
+          }
+          if (matched.length) {
+            delayedFound = true;
+            matched.sort((a, b) => b.id - a.id);
+            const newest = matched[0];
+            const rawTime = String(newest.m?.time || '').trim();
+            const parsedTs = rawTime ? Date.parse(rawTime.replace(' ', 'T') + '+08:00') : 0;
+            if (!parsedTs || (Date.now() - parsedTs) < 250_000) {
+              existingCode = newest.code;
             }
           }
         } catch { /* ignore */ }
@@ -541,12 +551,14 @@ class SmsListEngine {
         if (delayedFound) {
           await this.db.updateSmsListItem(item.id, {
             delayedSmsFound: true,
-            message: '检测到首轮延迟短信（来码慢卡），正在预留 210s 重发登录...',
+            message: existingCode
+              ? '检测到首轮延迟验证码仍在 5 分钟有效期内，直接免重发登录中...'
+              : '检测到首轮延迟短信（来码慢卡），正在预留 270s 重发登录...',
           });
         }
 
         const res = await this.#processOneItem({
-          job, gw, item, passNum: 2, pollMs: effectivePollMs, delayedFound,
+          job, gw, item, passNum: 2, pollMs: effectivePollMs, delayedFound, existingCode,
         });
 
         if (res.outcome === 'success') {
@@ -608,7 +620,7 @@ class SmsListEngine {
     this.log(`槽位 #${slotIndex} 任务 ${jobId} 全部完成：成功 ${successCount}，失败 ${failCount}`);
   }
 
-  async #processOneItem({ job, gw, item, passNum, pollMs, delayedFound = false }) {
+  async #processOneItem({ job, gw, item, passNum, pollMs, delayedFound = false, existingCode = '' }) {
     await this.db.updateSmsListItem(item.id, {
       status: 'running',
       passNum,
@@ -652,59 +664,75 @@ class SmsListEngine {
     try {
       await this.db.updateSmsListItem(item.id, {
         proxyUsed: pRes.maskedProxy,
-        message: `代理 ${pRes.exitIp} (${pRes.poolName}) 正在发码...`,
+        message: existingCode
+          ? `代理 ${pRes.exitIp} 正在复用首轮有效验证码直接登录...`
+          : `代理 ${pRes.exitIp} (${pRes.poolName}) 正在发码...`,
       });
 
       await client.initSession();
-      await client.sendCode(item.phone, '24');
+      let outcome = null;
 
-      await this.db.updateSmsListItem(item.id, {
-        message: `发码成功，等待短信（最长 ${Math.round(pollMs / 1000)}s）...`,
-      });
-
-      // 4. 轮询短信（只认 id > preMaxId）
-      let code = '';
-      const deadline = Date.now() + pollMs;
-      while (Date.now() < deadline) {
-        if (await this.#isStopped(job.jobId)) {
-          await this.db.updateSmsListItem(item.id, { status: 'stopped', message: '任务已手动停止' });
-          return { outcome: 'stopped', preMaxId };
-        }
-        await sleep(3000);
+      // 若二轮发现首轮延迟到达的验证码仍在 5 分钟有效期内，优先直接提交校验（免去二次发码再等 3~4 分钟！）
+      if (existingCode) {
         try {
-          const msgs = await fetchGatewayMessages(gw.apiUrl);
-          for (const m of msgs) {
-            if (Number(m?.id || 0) <= preMaxId) continue;
-            if (!matchSmsItem(m, item.com, item.phone)) continue;
-            const c = extractDoubaoCode(m?.content);
-            if (c) { code = c; break; }
-          }
-          if (code) break;
-        } catch { /* ignore transient poll err */ }
-      }
-
-      if (!code) {
-        if (passNum === 1) {
-          await this.db.updateSmsListItem(item.id, {
-            status: 'retry_slow',
-            message: '首轮 40s 未收到短信，已转入二轮 90s 慢卡复核',
-          });
-          return { outcome: 'retry_slow', preMaxId };
+          await sleep(randInt(1200, 2500));
+          outcome = await client.login(item.phone, existingCode, { sessionReady: true });
+        } catch {
+          outcome = null;
         }
-        const verdict = delayedFound
-          ? `首轮曾有延迟短信，但二轮 ${Math.round(pollMs / 1000)}s 仍未收到，判定不可用卡`
-          : `首轮无延迟记录且二轮 ${Math.round(pollMs / 1000)}s 仍未收到短信，判定不可用卡`;
-        await this.db.updateSmsListItem(item.id, {
-          status: 'failed',
-          failCategory: 'sms_failed',
-          message: verdict,
-        });
-        return { outcome: 'sms_failed', preMaxId };
       }
 
-      // 5. 拟人延迟 1.5~3.5s 后提交登录（复用已建立的浏览器会话，避免重复 initSession）
-      await sleep(randInt(1500, 3500));
-      let outcome = await client.login(item.phone, code, { sessionReady: true });
+      if (!outcome) {
+        await client.sendCode(item.phone, '24');
+
+        await this.db.updateSmsListItem(item.id, {
+          message: `发码成功，等待短信（最长 ${Math.round(pollMs / 1000)}s）...`,
+        });
+
+        // 4. 轮询短信（只认 id > preMaxId）
+        let code = '';
+        const deadline = Date.now() + pollMs;
+        while (Date.now() < deadline) {
+          if (await this.#isStopped(job.jobId)) {
+            await this.db.updateSmsListItem(item.id, { status: 'stopped', message: '任务已手动停止' });
+            return { outcome: 'stopped', preMaxId };
+          }
+          await sleep(3000);
+          try {
+            const msgs = await fetchGatewayMessages(gw.apiUrl);
+            for (const m of msgs) {
+              if (Number(m?.id || 0) <= preMaxId) continue;
+              if (!matchSmsItem(m, item.com, item.phone)) continue;
+              const c = extractDoubaoCode(m?.content);
+              if (c) { code = c; break; }
+            }
+            if (code) break;
+          } catch { /* ignore transient poll err */ }
+        }
+
+        if (!code) {
+          if (passNum === 1) {
+            await this.db.updateSmsListItem(item.id, {
+              status: 'retry_slow',
+              message: '首轮 45s 未收到短信，已转入二轮慢卡复核',
+            });
+            return { outcome: 'retry_slow', preMaxId };
+          }
+          const verdict = delayedFound
+            ? `首轮曾有延迟短信，但二轮 ${Math.round(pollMs / 1000)}s 仍未收到，判定不可用卡`
+            : `首轮无延迟记录且二轮 ${Math.round(pollMs / 1000)}s 仍未收到短信，判定不可用卡`;
+          await this.db.updateSmsListItem(item.id, {
+            status: 'failed',
+            failCategory: 'sms_failed',
+            message: verdict,
+          });
+          return { outcome: 'sms_failed', preMaxId };
+        }
+
+        // 5. 拟人延迟 1.5~3.5s 后提交登录（复用已建立的浏览器会话，避免重复 initSession）
+        await sleep(randInt(1500, 3500));
+        outcome = await client.login(item.phone, code, { sessionReady: true });
+      }
       let user = outcome.user;
       if (outcome.status === 'need_account' && outcome.accounts?.length) {
         const chosen = await client.selectAccount(item.phone, outcome.checkResult, outcome.accounts[0]);
