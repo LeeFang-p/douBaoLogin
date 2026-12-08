@@ -27,8 +27,9 @@ const { closeSharedTransport } = require('./browser-transport');
 const { deviceFileForPhone } = require('./device');
 
 const TEMPLATES_KEY = 'sms_list_templates';
-const PASS1_POLL_MS = 40_000;
+const PASS1_POLL_MS = 45_000;
 const PASS2_POLL_MS = 90_000;
+const PASS2_DELAYED_POLL_MS = 210_000; // 已证实有首轮延迟短信的慢卡（实测部分猫池延迟 110~190s），二轮给足 210s 等码
 const SEND_CODE_TIMEOUT_SEC = 35;
 const RISK_STREAK_LIMIT = 3;
 
@@ -536,15 +537,16 @@ class SmsListEngine {
           }
         } catch { /* ignore */ }
 
+        const effectivePollMs = delayedFound ? PASS2_DELAYED_POLL_MS : PASS2_POLL_MS;
         if (delayedFound) {
           await this.db.updateSmsListItem(item.id, {
             delayedSmsFound: true,
-            message: '检测到首轮延迟短信（来码慢卡），正在预留 90s 重发登录...',
+            message: '检测到首轮延迟短信（来码慢卡），正在预留 210s 重发登录...',
           });
         }
 
         const res = await this.#processOneItem({
-          job, gw, item, passNum: 2, pollMs: PASS2_POLL_MS, delayedFound,
+          job, gw, item, passNum: 2, pollMs: effectivePollMs, delayedFound,
         });
 
         if (res.outcome === 'success') {
@@ -690,8 +692,8 @@ class SmsListEngine {
           return { outcome: 'retry_slow', preMaxId };
         }
         const verdict = delayedFound
-          ? '首轮曾有延迟短信，但二轮 90s 仍未收到，判定不可用卡'
-          : '首轮无延迟记录且二轮 90s 仍未收到短信，判定不可用卡';
+          ? `首轮曾有延迟短信，但二轮 ${Math.round(pollMs / 1000)}s 仍未收到，判定不可用卡`
+          : `首轮无延迟记录且二轮 ${Math.round(pollMs / 1000)}s 仍未收到短信，判定不可用卡`;
         await this.db.updateSmsListItem(item.id, {
           status: 'failed',
           failCategory: 'sms_failed',
