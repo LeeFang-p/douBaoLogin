@@ -1268,6 +1268,18 @@ export default function VideoTasksView() {
             tone: (stats.fastQuota?.remainingToday ?? 0) > 0 ? 'ok' : 'bad',
             hint: `今日 2.0 Fast 剩余 ${stats.fastQuota?.remainingToday ?? 0} 条（不含 2.5 专供会员号）`,
           },
+          {
+            value: stats.accountPool?.availableCount ?? 0,
+            label: '目前可用账号',
+            tone: (stats.accountPool?.availableCount ?? 0) > 0 ? 'ok' : 'bad',
+            hint: `总有效 ${stats.accountPool?.activeTotal ?? 0} 个 · 今日额度满 ${stats.accountPool?.quotaExhaustedCount ?? 0} 个`,
+          },
+          {
+            value: stats.accountPool?.coolingTotal ?? 0,
+            label: '冷却中账号',
+            warn: (stats.accountPool?.coolingTotal ?? 0) > 0,
+            hint: `新号冷启动 ${stats.accountPool?.warmingUpCount ?? 0} · 风控/额度冷却 ${stats.accountPool?.riskCoolingCount ?? 0}`,
+          },
         ]}
       />
 

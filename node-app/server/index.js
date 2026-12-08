@@ -2196,6 +2196,52 @@ app.get(
       fastUsed += Number(q.used || 0);
       fastRemaining += Number(q.remaining || 0);
     }
+
+    // 实时统计「目前可用账号」与「冷却中账号」（严格对齐调度器准入条件，仅统计启用节点上的有效号）
+    const activeAccounts = (accountStore.accounts || []).filter(
+      (a) => a && !a.invalid && !a.disabled && a.cookies && a.cookies.sessionid,
+    );
+    const blocks = _accountsQuotaCache.blocks || {};
+    const quotaById = _accountsQuotaCache.quotaById || new Map();
+    const enrichedNodes = await clusterManager.listNodesEnriched().catch(() => []);
+    const readyNodeIds = new Set(
+      enrichedNodes
+        .filter((n) => n.online && n.enabled && n.displayStatus !== 'circuit_open' && n.status !== 'draining')
+        .map((n) => String(n.nodeId)),
+    );
+    let availableCount = 0;
+    let warmingUpCount = 0;
+    let riskCoolingCount = 0;
+    let quotaExhaustedCount = 0;
+    let offlineNodeCount = 0;
+    for (const acc of activeAccounts) {
+      const key = String(acc.accId || acc.id || acc.userId);
+      const bNodeId = String(acc.boundNodeId || '');
+      if (clusterManager.config?.enabled && bNodeId && !readyNodeIds.has(bNodeId)) {
+        offlineNodeCount += 1;
+        continue;
+      }
+      const isWarming = Boolean(accountNurture.isWarmingUp && accountNurture.isWarmingUp(acc, now));
+      const isRebindProtect = Boolean(healthTracker.getRebindProtectUntil && healthTracker.getRebindProtectUntil(acc.id) > now);
+      const isRiskPending = Boolean(accountNurture.isRiskCooldownPending && accountNurture.isRiskCooldownPending(acc.id, now));
+      const blk = blocks[key];
+      const isBlocked = Boolean(blk && Number(blk.blockedUntil || 0) > now);
+      if (isBlocked || isRiskPending) {
+        riskCoolingCount += 1;
+        continue;
+      }
+      if (isWarming || isRebindProtect) {
+        warmingUpCount += 1;
+        continue;
+      }
+      const q = quotaById.get(key);
+      if (q && !q.dedicatedTo25 && Number(q.limit || 0) > 0 && Number(q.remaining || 0) <= 0) {
+        quotaExhaustedCount += 1;
+        continue;
+      }
+      availableCount += 1;
+    }
+
     res.json({
       ok: true,
       ...taskStats,
@@ -2203,6 +2249,15 @@ app.get(
         totalLimit: fastLimit,
         usedToday: fastUsed,
         remainingToday: fastRemaining,
+      },
+      accountPool: {
+        activeTotal: activeAccounts.length,
+        availableCount,
+        coolingTotal: warmingUpCount + riskCoolingCount,
+        warmingUpCount,
+        riskCoolingCount,
+        quotaExhaustedCount,
+        offlineNodeCount,
       },
     });
   }),
