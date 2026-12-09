@@ -40,6 +40,7 @@ function countParsedPhones(raw) {
 }
 
 const JOB_STATUS_TAG = {
+  preparing: { color: 'default', text: '写入清单中' },
   queued: { color: 'default', text: '排队待认领' },
   running: { color: 'processing', text: '执行中' },
   done: { color: 'success', text: '已完成' },
@@ -62,6 +63,7 @@ export default function SmsListSlotsPanel({ nodes = [] }) {
   );
   const [templatesLoaded, setTemplatesLoaded] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [retryBusyId, setRetryBusyId] = useState('');
 
   const statusQ = useQuery({
     queryKey: ['sms-list-status'],
@@ -74,42 +76,48 @@ export default function SmsListSlotsPanel({ nodes = [] }) {
   const failedSummary = data.failedSummary || { sms_failed: [], risk_blocked: [], proxy_error: [] };
   const proxyStatus = data.proxyStatus || { activeCount: 0, exhaustedCount: 0, totalRemaining: 0, allExhausted: true };
 
-  // 首次加载恢复各槽位上次填的接码链接和落地节点
+  const nodeOptions = useMemo(
+    () =>
+      nodes
+        .filter((n) => !n.isConsoleOnly && !String(n.nodeId || '').toLowerCase().startsWith('desktop-'))
+        .map((n) => {
+          const cap = Number(n.maxAccounts || 0);
+          const used = Number(n.boundAccountCount || 0);
+          const full = cap > 0 && used >= cap;
+          const offline = !n.online;
+          const draining = n.status === 'draining' || n.displayStatus === 'draining';
+          const disabled = offline || !n.enabled || draining || full;
+          const tag = offline ? '离线' : !n.enabled ? '已停用' : draining ? '排空中' : full ? '已满' : '在线';
+          return {
+            value: n.nodeId,
+            label: `${n.nodeName || n.nodeId}（${used}${cap > 0 ? `/${cap}` : ''} · ${tag}）`,
+            boundCount: used,
+            maxCap: cap,
+            disabled,
+          };
+        }),
+    [nodes],
+  );
+
+  // 首次加载恢复各槽位上次填的接码链接和落地节点（自动清洗已失效/管理台节点）
   useEffect(() => {
-    if (templatesLoaded || !Array.isArray(data.templates)) return;
+    if (templatesLoaded || !Array.isArray(data.templates) || !nodes.length) return;
+    const validNodeIds = new Set(nodeOptions.filter((o) => !o.disabled).map((o) => o.value));
     setSlots((prev) =>
       prev.map((s) => {
         const t = data.templates.find((x) => Number(x.slotIndex) === s.slotIndex);
         if (!t) return s;
+        const candidateNode = s.targetNodeId || t.targetNodeId || '';
         return {
           ...s,
           smsUrl: s.smsUrl || t.smsUrl || '',
-          targetNodeId: s.targetNodeId || t.targetNodeId || '',
+          targetNodeId: validNodeIds.has(candidateNode) ? candidateNode : '',
           sourceTag: s.sourceTag || t.sourceTag || '',
         };
       }),
     );
     setTemplatesLoaded(true);
-  }, [data.templates, templatesLoaded]);
-
-  const nodeOptions = useMemo(
-    () =>
-      nodes.map((n) => {
-        const cap = Number(n.maxAccounts || 0);
-        const used = Number(n.boundAccountCount || 0);
-        const full = cap > 0 && used >= cap;
-        const offline = !n.online;
-        const disabled = offline || !n.enabled || full;
-        const tag = offline ? '离线' : !n.enabled ? '已停用' : full ? '已满' : '在线';
-        return {
-          value: n.nodeId,
-          label: `${n.nodeName || n.nodeId}（${used}${cap > 0 ? `/${cap}` : ''} · ${tag}）`,
-          boundCount: used,
-          disabled,
-        };
-      }),
-    [nodes],
-  );
+  }, [data.templates, templatesLoaded, nodes.length, nodeOptions]);
 
   const updateSlot = (idx, patch) => {
     setSlots((prev) => prev.map((s) => (s.slotIndex === idx ? { ...s, ...patch } : s)));
@@ -120,6 +128,22 @@ export default function SmsListSlotsPanel({ nodes = [] }) {
     if (!filled.length) {
       message.warning('请先在对应槽位粘贴至少一个 11 位手机号');
       return;
+    }
+    for (const s of filled) {
+      if (!s.targetNodeId) {
+        message.warning(`槽位 #${s.slotIndex} 请先选择目标落地云服务器`);
+        return;
+      }
+      const sel = nodeOptions.find((o) => o.value === s.targetNodeId);
+      if (!sel || sel.disabled) {
+        message.warning(`槽位 #${s.slotIndex} 所选服务器不可用，请重新选择在线工作节点`);
+        return;
+      }
+      const cnt = countParsedPhones(s.rawText);
+      if (sel.maxCap > 0 && sel.boundCount + cnt > sel.maxCap) {
+        message.warning(`槽位 #${s.slotIndex} 预计新增 ${cnt} 号超出节点容量上限（${sel.boundCount}/${sel.maxCap}），请拆分或更换服务器`);
+        return;
+      }
     }
     setSubmitting(true);
     try {
@@ -147,12 +171,15 @@ export default function SmsListSlotsPanel({ nodes = [] }) {
   };
 
   const handleRetryProxy = async (jobId) => {
+    setRetryBusyId(jobId);
     try {
       await apiPost('/api/sms-list/retry-proxy', { jobId });
       message.success('已为「代理异常」的号码创建补跑任务');
       qc.invalidateQueries({ queryKey: ['sms-list-status'] });
     } catch (e) {
       message.error(e.message);
+    } finally {
+      setRetryBusyId('');
     }
   };
 
@@ -175,7 +202,7 @@ export default function SmsListSlotsPanel({ nodes = [] }) {
     );
   };
 
-  const runningCount = jobs.filter((j) => j.status === 'running' || j.status === 'queued').length;
+  const runningCount = jobs.filter((j) => j.status === 'running' || j.status === 'queued' || j.status === 'preparing').length;
 
   return (
     <Space direction="vertical" size={14} style={{ width: '100%' }}>
@@ -218,8 +245,12 @@ export default function SmsListSlotsPanel({ nodes = [] }) {
         <Button danger icon={<StopOutlined />} disabled={runningCount === 0} onClick={() => handleStop('')}>
           停止全部 ({runningCount})
         </Button>
-        <Popconfirm title="确认清空所有历史清单任务记录？" onConfirm={handleClear}>
-          <Button icon={<ClearOutlined />}>清空记录</Button>
+        <Popconfirm
+          title="确认清空所有已完成的历史清单任务记录？"
+          disabled={runningCount > 0}
+          onConfirm={handleClear}
+        >
+          <Button icon={<ClearOutlined />} disabled={runningCount > 0}>清空记录</Button>
         </Popconfirm>
         <Button icon={<ReloadOutlined />} loading={statusQ.isFetching} onClick={() => statusQ.refetch()}>
           刷新
@@ -336,10 +367,18 @@ export default function SmsListSlotsPanel({ nodes = [] }) {
                   {(r.status === 'running' || r.status === 'queued') && (
                     <Button size="small" danger onClick={() => handleStop(r.jobId)}>停止</Button>
                   )}
-                  {r.failCount > 0 && r.status !== 'running' && (
-                    <Button size="small" icon={<RedoOutlined />} onClick={() => handleRetryProxy(r.jobId)}>
-                      重跑代理异常
-                    </Button>
+                  {r.failCount > 0 && r.status !== 'running' && r.status !== 'queued' && r.status !== 'preparing' && (
+                    <Popconfirm
+                      title="确认重跑该批次中的「代理异常」号码？"
+                      description="仅针对代理网络波动未发码的号码重新分配动态代理 IP 补跑，不会改动已入池账号"
+                      okText="确认补跑"
+                      cancelText="取消"
+                      onConfirm={() => handleRetryProxy(r.jobId)}
+                    >
+                      <Button size="small" icon={<RedoOutlined />} loading={retryBusyId === r.jobId}>
+                        重跑代理异常
+                      </Button>
+                    </Popconfirm>
                   )}
                 </Space>
               ),

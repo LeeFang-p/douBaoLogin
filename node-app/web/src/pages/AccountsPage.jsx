@@ -16,12 +16,10 @@ import {
 import {
   CheckCircleOutlined,
   ClusterOutlined,
-  ImportOutlined,
   PauseCircleOutlined,
   ReloadOutlined,
   SearchOutlined,
   TeamOutlined,
-  ThunderboltOutlined,
 } from '@ant-design/icons';
 import { apiGet, apiPost, fmtAgoShort } from '../api.js';
 import { SectionHeader, StatsRow } from '../ui.jsx';
@@ -37,7 +35,6 @@ export default function AccountsPage({ onOpenImport }) {
   const [session, setSession] = useState('');
   const [nodeId, setNodeId] = useState('');
   const [busyId, setBusyId] = useState('');
-  const [nurtureToggleBusy, setNurtureToggleBusy] = useState(false);
   const [nurtureDrawerId, setNurtureDrawerId] = useState('');
   const [disableBatchBusy, setDisableBatchBusy] = useState(false);
   const [selectedRowKeys, setSelectedRowKeys] = useState([]);
@@ -49,13 +46,6 @@ export default function AccountsPage({ onOpenImport }) {
     queryKey: ['cluster-nodes'],
     queryFn: () => apiGet('/api/cluster/nodes'),
   });
-
-  const nurtureQ = useQuery({
-    queryKey: ['nurture-status'],
-    queryFn: () => apiGet('/api/nurture/status'),
-    refetchInterval: 15000,
-  });
-  const autoNurtureEnabled = Boolean(nurtureQ.data?.config?.enabled);
 
   const onConfirmBatchRebind = async () => {
     if (!targetNodeId) return message.warning('请先选择目标服务器');
@@ -98,21 +88,6 @@ export default function AccountsPage({ onOpenImport }) {
   const data = listQ.data || {};
   const summary = data.summary || {};
 
-  const onToggleAutoNurture = async () => {
-    const nextEnabled = !autoNurtureEnabled;
-    setNurtureToggleBusy(true);
-    try {
-      await apiPost('/api/nurture/config', { enabled: nextEnabled });
-      message.success(nextEnabled ? '已开启全局自动养号' : '已关闭全局自动养号');
-      qc.invalidateQueries({ queryKey: ['nurture-status'] });
-      qc.invalidateQueries({ queryKey: ['system-health'] });
-    } catch (e) {
-      message.error(e.message);
-    } finally {
-      setNurtureToggleBusy(false);
-    }
-  };
-
   const onToggleDisableOne = async (r) => {
     const nextDisabled = !r.disabled;
     setBusyId(`dis-${r.id}`);
@@ -127,13 +102,13 @@ export default function AccountsPage({ onOpenImport }) {
     }
   };
 
-  const onSetDisabledBatch = async ({ disabled, all = false }) => {
+  const onSetDisabledBatch = async ({ disabled }) => {
     setDisableBatchBusy(true);
     try {
-      const payload = all ? { all: true, disabled } : { ids: selectedRowKeys, disabled };
+      const payload = { ids: selectedRowKeys, disabled };
       const r = await apiPost('/api/accounts/set-disabled', payload);
       message.success(`${disabled ? '停用' : '启用'}完成：共 ${r.affected || 0} 个账号`);
-      if (!all) setSelectedRowKeys([]);
+      setSelectedRowKeys([]);
       qc.invalidateQueries({ queryKey: ['accounts-list'] });
     } catch (e) {
       message.error(e.message);
@@ -162,21 +137,6 @@ export default function AccountsPage({ onOpenImport }) {
       if (r.bizOk) message.success('去水印已设为无水印');
       else message.warning(r.error || '去水印未完成');
       qc.invalidateQueries({ queryKey: ['accounts-list'] });
-    } catch (e) {
-      message.error(e.message);
-    } finally {
-      setBusyId('');
-    }
-  };
-
-  const onNurtureOne = async (id) => {
-    setBusyId(`nur-${id}`);
-    try {
-      const r = await apiPost('/api/nurture/run-now', { id });
-      if (r.result?.ok) message.success(`养号成功：${r.result.question}`);
-      else message.warning(r.result?.error || '养号异常');
-      qc.invalidateQueries({ queryKey: ['accounts-list'] });
-      qc.invalidateQueries({ queryKey: ['account-nurture-detail', id] });
     } catch (e) {
       message.error(e.message);
     } finally {
@@ -273,7 +233,7 @@ export default function AccountsPage({ onOpenImport }) {
       },
     },
     {
-      title: '健康度 / 养号',
+      title: '健康度 / 冷却',
       key: 'health',
       width: 175,
       render: (_, r) => {
@@ -282,11 +242,8 @@ export default function AccountsPage({ onOpenImport }) {
             <Button type="link" size="small" style={{ padding: 0, height: 'auto', textAlign: 'left' }} onClick={() => setNurtureDrawerId(r.id)}>
               <div>
                 <Tag color="processing" style={{ margin: 0 }}>
-                  新号冷却 · 剩{r.warmup.remainingMin}分
+                  新号静默冷却 · 剩{r.warmup.remainingMin}分
                 </Tag>
-                <div style={{ fontSize: 11, color: '#64748b' }}>
-                  已随机聊 {r.warmup.chatsDone}/{r.warmup.chatsTarget} 次
-                </div>
               </div>
             </Button>
           );
@@ -296,7 +253,6 @@ export default function AccountsPage({ onOpenImport }) {
           <Button type="link" size="small" style={{ padding: 0, height: 'auto', textAlign: 'left' }} onClick={() => setNurtureDrawerId(r.id)}>
             <Space size={4}>
               <Tag color={c} style={{ margin: 0 }}>{r.healthScore}分 · {r.healthLabel}</Tag>
-              <span style={{ fontSize: 11, color: '#64748b' }}>养{r.nurtureTodayCount}</span>
             </Space>
           </Button>
         );
@@ -310,9 +266,18 @@ export default function AccountsPage({ onOpenImport }) {
         r.watermarkStatus === 'done' ? (
           <Tag color="success" style={{ margin: 0 }}>无水印</Tag>
         ) : (
-          <Button size="small" type="link" style={{ padding: 0 }} loading={busyId === `wm-${r.id}`} onClick={() => onFixWatermark(r.id)}>
-            补设
-          </Button>
+          <Tooltip title={!r.boundNodeId ? '请先绑定工作节点' : r.warmup?.warmingUp ? '新号静默期内，到期后接单自动补设' : ''}>
+            <Button
+              size="small"
+              type="link"
+              style={{ padding: 0 }}
+              disabled={Boolean(r.disabled) || !r.boundNodeId || Boolean(r.warmup?.warmingUp)}
+              loading={busyId === `wm-${r.id}`}
+              onClick={() => onFixWatermark(r.id)}
+            >
+              补设
+            </Button>
+          </Tooltip>
         ),
     },
     {
@@ -345,11 +310,19 @@ export default function AccountsPage({ onOpenImport }) {
     {
       title: '操作',
       key: 'act',
-      width: 175,
+      width: 140,
       render: (_, r) => (
         <Space size={4}>
-          <Button size="small" disabled={Boolean(r.disabled)} loading={busyId === `insp-${r.id}`} onClick={() => onInspectOne(r.id)}>重测</Button>
-          <Button size="small" icon={<ThunderboltOutlined />} disabled={Boolean(r.disabled)} loading={busyId === `nur-${r.id}`} onClick={() => onNurtureOne(r.id)}>养号</Button>
+          <Tooltip title={!r.boundNodeId ? '请先绑定工作节点' : r.warmup?.warmingUp ? '新号静默冷却期内暂不主动探测' : ''}>
+            <Button
+              size="small"
+              disabled={Boolean(r.disabled) || !r.boundNodeId || Boolean(r.warmup?.warmingUp)}
+              loading={busyId === `insp-${r.id}`}
+              onClick={() => onInspectOne(r.id)}
+            >
+              重测
+            </Button>
+          </Tooltip>
           <Button
             size="small"
             type={r.disabled ? 'primary' : 'default'}
@@ -382,7 +355,7 @@ export default function AccountsPage({ onOpenImport }) {
         <SectionHeader
           icon={<TeamOutlined />}
           title="高密度账号台账"
-          desc="精简接口 /api/accounts/list（无 Cookie/日志冗余），点击健康度按需查看近 5 条养号记录"
+          desc="精简接口 /api/accounts/list（无 Cookie/日志冗余），点击健康度查看冷却与历史记录"
           action={
             <Space size={6} wrap>
               {selectedRowKeys.length > 0 && (
@@ -412,34 +385,6 @@ export default function AccountsPage({ onOpenImport }) {
                   </Popconfirm>
                 </>
               )}
-              <Popconfirm
-                title="确认停用当前所有账号？"
-                description="停用后保留所有数据与 Cookie，但暂停调度、养号、保活与巡检；新入池账号默认启用"
-                okText="全部停用"
-                cancelText="取消"
-                onConfirm={() => onSetDisabledBatch({ disabled: true, all: true })}
-              >
-                <Button danger ghost icon={<PauseCircleOutlined />} loading={disableBatchBusy}>
-                  全部停用
-                </Button>
-              </Popconfirm>
-              <Popconfirm
-                title={autoNurtureEnabled ? '确认关闭全局自动养号？' : '确认开启全局自动养号？'}
-                description={autoNurtureEnabled ? '关闭后将暂停新号预热与老号定时串行养号' : '开启后将按串行间隔自动完成新号预热与日常养号'}
-                okText={autoNurtureEnabled ? '确认关闭' : '确认开启'}
-                cancelText="取消"
-                onConfirm={onToggleAutoNurture}
-              >
-                <Button
-                  type={autoNurtureEnabled ? 'primary' : 'default'}
-                  ghost={autoNurtureEnabled}
-                  icon={<ThunderboltOutlined />}
-                  loading={nurtureToggleBusy}
-                >
-                  {autoNurtureEnabled ? '自动养号：已开启' : '开启自动养号'}
-                </Button>
-              </Popconfirm>
-              {onOpenImport && <Button icon={<ImportOutlined />} onClick={onOpenImport}>导入 CK</Button>}
               <Button icon={<ReloadOutlined />} loading={listQ.isFetching} onClick={() => listQ.refetch()}>刷新</Button>
             </Space>
           }
@@ -518,7 +463,7 @@ export default function AccountsPage({ onOpenImport }) {
       </section>
 
       <Drawer
-        title={detailQ.data ? `${detailQ.data.name} · 健康度与养号明细` : '账号健康度与养号明细'}
+        title={detailQ.data ? `${detailQ.data.name} · 健康度与冷却明细` : '账号健康度与冷却明细'}
         open={Boolean(nurtureDrawerId)}
         onClose={() => setNurtureDrawerId('')}
         width={420}
@@ -539,23 +484,20 @@ export default function AccountsPage({ onOpenImport }) {
               {detailQ.data.health?.reasons?.length ? detailQ.data.health.reasons.join('；') : '无异常扣分'}
             </div>
             <div>
-              <strong>最近 5 条定长养号记录：</strong>
+              <strong>最近历史记录：</strong>
               {(detailQ.data.recentLogs || []).length === 0 ? (
-                <div style={{ color: '#94a3b8', marginTop: 6 }}>暂无养号记录</div>
+                <div style={{ color: '#94a3b8', marginTop: 6 }}>暂无记录</div>
               ) : (
                 <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
                   {detailQ.data.recentLogs.slice().reverse().map((lg, i) => (
                     <div key={i} style={{ padding: '6px 10px', borderRadius: 8, background: '#f8fafc', border: '1px solid #e2e8f0', fontSize: 12 }}>
-                      <div>{lg.ok ? '✅' : lg.risk ? '🛡️ 风控' : '⚠️'} <strong>{lg.q || lg.err || '闲聊'}</strong></div>
+                      <div>{lg.ok ? '✅' : lg.risk ? '🛡️ 风控' : '⚠️'} <strong>{lg.q || lg.err || '记录'}</strong></div>
                       <div style={{ color: '#64748b', marginTop: 2 }}>{fmtAgoShort(lg.at)} · {lg.reason}</div>
                     </div>
                   ))}
                 </div>
               )}
             </div>
-            <Button type="primary" icon={<ThunderboltOutlined />} loading={busyId === `nur-${nurtureDrawerId}`} onClick={() => onNurtureOne(nurtureDrawerId)}>
-              立即对该号发一条日常闲聊
-            </Button>
           </Space>
         )}
       </Drawer>
@@ -570,7 +512,7 @@ export default function AccountsPage({ onOpenImport }) {
         destroyOnClose
       >
         <div style={{ marginBottom: 8, color: '#64748b', fontSize: 12 }}>
-          仅允许换绑至「已启用」且未达绑定上限的服务器节点：
+          仅允许换绑至「在线 · 已启用 · 非排空 · 非管理控制台」且未达上限的工作节点（换绑后自动进入跨机冷却保护，防止新旧 IP 瞬切）：
         </div>
         <Select
           style={{ width: '100%' }}
@@ -578,11 +520,19 @@ export default function AccountsPage({ onOpenImport }) {
           value={targetNodeId || undefined}
           onChange={setTargetNodeId}
           loading={nodesQ.isLoading}
-          options={(nodesQ.data?.nodes || []).map((n) => ({
-            value: n.nodeId,
-            disabled: !n.enabled,
-            label: `${n.remark ? `${n.remark} (${n.nodeName})` : n.nodeName} · ${n.boundAccountCount}/${n.maxAccounts}${!n.enabled ? ' [未启用]' : ''}`,
-          }))}
+          options={(nodesQ.data?.nodes || [])
+            .filter((n) => !n.isConsoleOnly && !String(n.nodeId || '').toLowerCase().startsWith('desktop-'))
+            .map((n) => {
+              const full = Number(n.maxAccounts || 0) > 0 && Number(n.boundAccountCount || 0) >= Number(n.maxAccounts);
+              const draining = n.status === 'draining' || n.displayStatus === 'draining';
+              const disabled = !n.enabled || !n.online || draining || full;
+              const tag = !n.enabled ? ' [未启用]' : !n.online ? ' [离线]' : draining ? ' [排空中]' : full ? ' [已满]' : '';
+              return {
+                value: n.nodeId,
+                disabled,
+                label: `${n.remark ? `${n.remark} (${n.nodeName})` : n.nodeName} · ${n.boundAccountCount}/${n.maxAccounts}${tag}`,
+              };
+            })}
         />
       </Modal>
     </div>

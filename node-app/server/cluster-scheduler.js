@@ -368,15 +368,20 @@ class ClusterScheduler {
         if (busyAccIds.has(String(acc.id))) continue; // 正在跑视频的等跑完再迁回，不中断任务
         const home = nodeMap.get(String(acc.homeNodeId));
         if (home && home.online && home.enabled && home.status !== 'draining') {
-          await this.db.setDoubaoAccountNode(acc.id, home.nodeId, home.nodeName, { isFailover: false }).catch(() => {});
+          const prevNodeId = String(acc.boundNodeId || '');
           const prevNodeName = acc.boundNodeName || acc.boundNodeId;
+          await this.db.setDoubaoAccountNode(acc.id, home.nodeId, home.nodeName, { isFailover: false }).catch(() => {});
           acc.boundNodeId = home.nodeId;
           acc.boundNodeName = home.nodeName;
           acc.boundAt = now;
           acc.failoverActive = false;
           home.boundAccountCount = Number(home.boundAccountCount || 0) + 1;
-          const prevNode = nodeMap.get(String(prevNodeName));
+          const prevNode = nodeMap.get(prevNodeId);
           if (prevNode) prevNode.boundAccountCount = Math.max(0, Number(prevNode.boundAccountCount || 0) - 1);
+          if (this.health && typeof this.health.setRebindProtect === 'function') {
+            const protectMin = Math.max(15, Number(this.cluster.config?.rebindProtectMinutes) || 30);
+            await this.health.setRebindProtect(acc.id, now + protectMin * 60_000).catch(() => {});
+          }
           this.log(`[集群迁回] 原节点「${home.nodeName}」已上线，账号「${acc.name || acc.id}」已从「${prevNodeName}」自动迁回`);
         }
       }
@@ -416,6 +421,10 @@ class ClusterScheduler {
       acc.boundAt = now;
       acc.failoverActive = true;
       target.boundAccountCount = Number(target.boundAccountCount || 0) + 1;
+      if (this.health && typeof this.health.setRebindProtect === 'function') {
+        const protectMin = Math.max(15, Number(this.cluster.config?.rebindProtectMinutes) || 30);
+        await this.health.setRebindProtect(acc.id, now + protectMin * 60_000).catch(() => {});
+      }
       this.log(
         `[离线迁出] 节点「${oldName}」离线超 ${failHours}h，账号「${acc.name || acc.id}」已随机临时分配至「${target.nodeName}」（原归属：${acc.homeNodeName || acc.homeNodeId}）`,
       );

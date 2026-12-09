@@ -104,7 +104,7 @@ export default function ClusterSettings({ mode = 'all' }) {
   };
 
   const nodes = overview?.nodes || [];
-  const pendingCount = nodes.filter((n) => n.displayStatus === 'pending_enable').length;
+  const pendingCount = nodes.filter((n) => !n.isConsoleOnly && n.displayStatus === 'pending_enable').length;
 
   const nodeColumns = [
     {
@@ -223,6 +223,7 @@ export default function ClusterSettings({ mode = 'all' }) {
       width: 145,
       render: (_, n) => {
         const map = {
+          console_only: { color: 'blue', text: '纯管理控制台' },
           online: { color: 'success', text: '在线 · 接单中' },
           pending_enable: { color: 'warning', text: '新入库 · 待启用' },
           circuit_open: { color: 'error', text: n.circuitRemainingMin ? `IP 熔断 · 剩${n.circuitRemainingMin}分` : 'IP 熔断' },
@@ -244,75 +245,86 @@ export default function ClusterSettings({ mode = 'all' }) {
       title: '启用开关',
       key: 'enabled',
       width: 100,
-      render: (_, n) => (
-        <Popconfirm
-          title={n.enabled ? `确认停用节点「${n.nodeName}」？` : `确认启用节点「${n.nodeName}」？`}
-          description={n.enabled ? '停用后立即静默：不再派单、不养号、禁止添加账号' : '开启后允许绑定账号、接视频单并运行本机后台巡检'}
-          okText={n.enabled ? '确认停用' : '确认启用'}
-          cancelText="取消"
-          onConfirm={() =>
-            patchNode(n.nodeId, { enabled: !n.enabled }, !n.enabled ? `已启用节点「${n.nodeName}」` : `已停用节点「${n.nodeName}」`)
-          }
-        >
-          <Switch
-            checked={Boolean(n.enabled)}
-            checkedChildren="启用"
-            unCheckedChildren="停用"
-          />
-        </Popconfirm>
-      ),
+      render: (_, n) =>
+        n.isConsoleOnly || n.displayStatus === 'console_only' ? (
+          <Tag color="default" style={{ margin: 0 }}>不接任务</Tag>
+        ) : (
+          <Popconfirm
+            title={n.enabled ? `确认停用节点「${n.nodeName}」？` : `确认启用节点「${n.nodeName}」？`}
+            description={n.enabled ? '停用后立即静默：不再派单、不执行接码、禁止新增绑定账号' : '开启后允许绑定账号、接视频单并运行本机按需检测'}
+            okText={n.enabled ? '确认停用' : '确认启用'}
+            cancelText="取消"
+            onConfirm={() =>
+              patchNode(n.nodeId, { enabled: !n.enabled }, !n.enabled ? `已启用节点「${n.nodeName}」` : `已停用节点「${n.nodeName}」`)
+            }
+          >
+            <Switch
+              checked={Boolean(n.enabled)}
+              checkedChildren="启用"
+              unCheckedChildren="停用"
+            />
+          </Popconfirm>
+        ),
     },
     {
       title: '绑定账号 / 上限',
       key: 'accounts',
       width: 155,
-      render: (_, n) => (
-        <Space size={6}>
-          <span className="mono" style={{ fontWeight: 600 }}>
-            {n.boundAccountCount} /
-          </span>
-          <InputNumber
-            key={`${n.nodeId}-acc-${n.maxAccounts}`}
-            size="small"
-            min={1}
-            max={500}
-            defaultValue={n.maxAccounts}
-            style={{ width: 64 }}
-            onBlur={(e) => {
-              const v = Number(e.target.value);
-              if (Number.isFinite(v) && v >= 1 && v !== n.maxAccounts) {
-                patchNode(n.nodeId, { maxAccounts: v }, `已更新「${n.nodeName}」账号上限为 ${v}`);
-              }
-            }}
-          />
-        </Space>
-      ),
+      render: (_, n) =>
+        n.isConsoleOnly || n.displayStatus === 'console_only' ? (
+          <span className="mono" style={{ color: '#94a3b8' }}>0 / 0</span>
+        ) : (
+          <Space size={6}>
+            <span className="mono" style={{ fontWeight: 600 }}>
+              {n.boundAccountCount} /
+            </span>
+            <InputNumber
+              key={`${n.nodeId}-acc-${n.maxAccounts}`}
+              size="small"
+              min={1}
+              max={251}
+              defaultValue={Math.min(251, Number(n.maxAccounts) || 120)}
+              style={{ width: 64 }}
+              onPressEnter={(e) => e.currentTarget.blur()}
+              onBlur={(e) => {
+                const v = Math.min(251, Number(e.target.value));
+                if (Number.isFinite(v) && v >= 1 && v !== n.maxAccounts) {
+                  patchNode(n.nodeId, { maxAccounts: v }, `已更新「${n.nodeName}」账号上限为 ${v}`);
+                }
+              }}
+            />
+          </Space>
+        ),
     },
     {
       title: '视频并发 / 上限',
       key: 'concurrency',
       width: 155,
-      render: (_, n) => (
-        <Space size={6}>
-          <span className="mono" style={{ fontWeight: 600 }}>
-            {n.runningCount} /
-          </span>
-          <InputNumber
-            key={`${n.nodeId}-conc-${n.maxConcurrency}`}
-            size="small"
-            min={1}
-            max={10}
-            defaultValue={n.maxConcurrency}
-            style={{ width: 64 }}
-            onBlur={(e) => {
-              const v = Number(e.target.value);
-              if (Number.isFinite(v) && v >= 1 && v !== n.maxConcurrency) {
-                patchNode(n.nodeId, { maxConcurrency: v }, `已更新「${n.nodeName}」并发上限为 ${v}`);
-              }
-            }}
-          />
-        </Space>
-      ),
+      render: (_, n) =>
+        n.isConsoleOnly || n.displayStatus === 'console_only' ? (
+          <span className="mono" style={{ color: '#94a3b8' }}>—</span>
+        ) : (
+          <Space size={6}>
+            <span className="mono" style={{ fontWeight: 600 }}>
+              {n.runningCount} /
+            </span>
+            <InputNumber
+              key={`${n.nodeId}-conc-${n.maxConcurrency}`}
+              size="small"
+              min={1}
+              max={10}
+              defaultValue={n.maxConcurrency}
+              style={{ width: 64 }}
+              onPressEnter={(e) => e.currentTarget.blur()}
+              onBlur={(e) => {
+                const v = Number(e.target.value);
+                if (Number.isFinite(v) && v >= 1 && v !== n.maxConcurrency) {
+                  patchNode(n.nodeId, { maxConcurrency: v }, `已更新「${n.nodeName}」并发上限为 ${v}`);
+                }
+              }}
+            />
+          </Space>
+        ),
     },
     {
       title: '操作',
@@ -320,7 +332,7 @@ export default function ClusterSettings({ mode = 'all' }) {
       width: 175,
       render: (_, n) => (
         <Space size={6} wrap>
-          {n.displayStatus === 'circuit_open' && (
+          {!n.isConsoleOnly && n.displayStatus === 'circuit_open' && (
             <Popconfirm
               title={`确认提前解除「${n.nodeName}」的 IP 熔断？`}
               description="若该服务器 IP 仍在豆包风控期内，提前解除可能继续触发风控"
@@ -343,7 +355,7 @@ export default function ClusterSettings({ mode = 'all' }) {
               </Button>
             </Popconfirm>
           )}
-          {n.online && n.enabled && (
+          {!n.isConsoleOnly && n.online && n.enabled && (
             <Popconfirm
               title={n.status === 'draining' ? `确认恢复节点「${n.nodeName}」接单？` : `确认将节点「${n.nodeName}」设为排空维护？`}
               okText="确认"
@@ -361,7 +373,7 @@ export default function ClusterSettings({ mode = 'all' }) {
               </Button>
             </Popconfirm>
           )}
-          {!n.isSelf && (
+          {!n.isSelf && !n.isConsoleOnly && (
             <Popconfirm
               title={`确定移除节点「${n.nodeName}」？`}
               onConfirm={() => deleteNode(n.nodeId)}
@@ -439,11 +451,11 @@ export default function ClusterSettings({ mode = 'all' }) {
             <Form.Item name="enabled" label="启用集群统一调度" valuePropName="checked">
               <Switch checkedChildren="开启" unCheckedChildren="暂停" />
             </Form.Item>
-            <Form.Item name="autoEnableNewNode" label="新机自动入库默认启用" valuePropName="checked" tooltip="建议保持关闭：新机器入库后先待审核，人工开启再接单">
-              <Switch checkedChildren="自动启用" unCheckedChildren="待启用" />
+            <Form.Item name="autoEnableNewNode" label="新机自动入库默认启用（已锁关闭）" valuePropName="checked" tooltip="安全锁定关闭：新机器入库后必须经人工核对再开启">
+              <Switch disabled checkedChildren="自动启用" unCheckedChildren="待启用" />
             </Form.Item>
-            <Form.Item name="strictNodeBinding" label="严格账号-机器绑定（保护 IP）" valuePropName="checked">
-              <Switch checkedChildren="严格绑定" unCheckedChildren="宽松" />
+            <Form.Item name="strictNodeBinding" label="严格账号-机器绑定（已锁开启）" valuePropName="checked" tooltip="安全锁定开启：每个账号永久只在自身绑定服务器 IP 上发请求">
+              <Switch disabled checkedChildren="严格绑定" unCheckedChildren="宽松" />
             </Form.Item>
             <Form.Item name="autoReassignOnFailure" label="风控/满额秒级自动换号" valuePropName="checked">
               <Switch checkedChildren="秒切" unCheckedChildren="关闭" />
@@ -461,11 +473,11 @@ export default function ClusterSettings({ mode = 'all' }) {
             <Form.Item name="defaultMaxConcurrency" label="全局默认单机视频并发">
               <InputNumber min={1} max={10} style={{ width: '100%' }} />
             </Form.Item>
-            <Form.Item name="defaultMaxAccounts" label="单机默认最大绑定账号数">
-              <InputNumber min={1} max={500} style={{ width: '100%' }} />
+            <Form.Item name="defaultMaxAccounts" label="单机默认最大绑定账号数（上限 251）">
+              <InputNumber min={1} max={251} style={{ width: '100%' }} />
             </Form.Item>
-            <Form.Item name="maxAccountSwitches" label="单任务最大自动换号次数">
-              <InputNumber min={1} max={20} style={{ width: '100%' }} />
+            <Form.Item name="maxAccountSwitches" label="单任务最大自动换号次数（1~8）">
+              <InputNumber min={1} max={8} style={{ width: '100%' }} />
             </Form.Item>
 
             <Form.Item name="dispatchIntervalSec" label="统一调度扫描间隔（秒）">
@@ -482,39 +494,33 @@ export default function ClusterSettings({ mode = 'all' }) {
             </Form.Item>
             <Form.Item
               name="offlineFailoverHours"
-              label="离线超期随机迁出（小时，0=关闭）"
-              tooltip="节点离线未恢复超过该时长后，将其名下账号随机临时分配给其他在线节点"
+              label="离线超期随机迁出（已锁 0=关闭）"
+              tooltip="为防服务器短暂离线导致账号集体跨 IP 漂移引发批量掉号，已强制锁定关闭"
             >
-              <InputNumber min={0} max={720} style={{ width: '100%' }} />
+              <InputNumber disabled min={0} max={0} style={{ width: '100%' }} />
             </Form.Item>
             <Form.Item
               name="autoRestoreHomeNode"
               label="旧节点上线自动迁回原账号"
               valuePropName="checked"
-              tooltip="原绑定节点恢复在线后，自动把临时托管出去的账号迁回原节点"
+              tooltip="原绑定节点恢复在线后，自动把临时托管出去的账号迁回原节点（含跨机冷却保护）"
             >
               <Switch checkedChildren="自动迁回" unCheckedChildren="不迁回" />
             </Form.Item>
 
-            <Form.Item name="nurtureDelayMinSec" label="养号错峰最小间隔（秒）">
-              <InputNumber min={1} max={60} style={{ width: '100%' }} />
+            <Form.Item name="inspectDelayMinSec" label="按需检测最小错峰（秒）">
+              <InputNumber min={10} max={30} style={{ width: '100%' }} />
             </Form.Item>
-            <Form.Item name="nurtureDelayMaxSec" label="养号错峰最大间隔（秒）">
-              <InputNumber min={2} max={120} style={{ width: '100%' }} />
-            </Form.Item>
-            <Form.Item name="inspectDelayMinSec" label="巡检错峰最小间隔（秒）">
-              <InputNumber min={1} max={30} style={{ width: '100%' }} />
-            </Form.Item>
-            <Form.Item name="inspectDelayMaxSec" label="巡检错峰最大间隔（秒）">
-              <InputNumber min={2} max={60} style={{ width: '100%' }} />
+            <Form.Item name="inspectDelayMaxSec" label="按需检测最大错峰（秒）">
+              <InputNumber min={12} max={60} style={{ width: '100%' }} />
             </Form.Item>
 
             <Form.Item
               name="perAccountMinGapSec"
-              label="同号视频最小间隔（秒，0=关闭）"
-              tooltip="同一账号连续两次提交视频生成之间的最小间隔秒数，防止高频连发触发风控"
+              label="同号视频最小间隔（秒，≥120）"
+              tooltip="同一账号连续两次提交视频生成之间的最小间隔秒数（最低锁定 120 秒）"
             >
-              <InputNumber min={0} max={3600} style={{ width: '100%' }} />
+              <InputNumber min={120} max={3600} style={{ width: '100%' }} />
             </Form.Item>
             <Form.Item
               name="nodeCircuitWindowMin"
@@ -525,24 +531,24 @@ export default function ClusterSettings({ mode = 'all' }) {
             </Form.Item>
             <Form.Item
               name="nodeCircuitRiskThreshold"
-              label="节点熔断触发风控次数（0=关闭）"
-              tooltip="统计窗口内同一节点出现多少个不同账号风控后触发节点 IP 熔断"
+              label="节点熔断触发风控次数（1~8）"
+              tooltip="统计窗口内同一节点出现多少个不同账号风控后触发节点 IP 熔断（禁止设为 0 关闭）"
             >
-              <InputNumber min={0} max={50} style={{ width: '100%' }} />
+              <InputNumber min={1} max={8} style={{ width: '100%' }} />
             </Form.Item>
             <Form.Item
               name="nodeCircuitCooldownMin"
               label="节点熔断暂停时长（分钟）"
               tooltip="节点触发 IP 熔断后暂停向该节点派发新任务的冷却时长（也可手动解除）"
             >
-              <InputNumber min={1} max={240} style={{ width: '100%' }} />
+              <InputNumber min={5} max={240} style={{ width: '100%' }} />
             </Form.Item>
             <Form.Item
               name="rebindProtectMinutes"
-              label="跨机换绑保护冷却（分钟，0=关闭）"
-              tooltip="账号换绑到其他服务器后，等待该时长再从新 IP 派发视频单，避免新旧 IP 瞬间切换"
+              label="跨机换绑保护冷却（分钟，≥15）"
+              tooltip="账号换绑到其他服务器后，至少静默冷却 15 分钟再从新 IP 派发视频单，严防新旧 IP 瞬切掉号"
             >
-              <InputNumber min={0} max={240} style={{ width: '100%' }} />
+              <InputNumber min={15} max={240} style={{ width: '100%' }} />
             </Form.Item>
             <Form.Item
               name="riskEscalationEnabled"

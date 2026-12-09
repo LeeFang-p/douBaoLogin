@@ -40,7 +40,8 @@ export default function DashboardPage({ onNavigate }) {
   const svc = servicesQ.data || {};
   const al = alertsQ.data || {};
   const nodes = nodesQ.data?.nodes || [];
-  const onlineNodes = nodes.filter((n) => n.online && n.enabled).length;
+  const workerNodes = nodes.filter((n) => !n.isConsoleOnly && n.displayStatus !== 'console_only');
+  const onlineNodes = workerNodes.filter((n) => n.online && n.enabled).length;
 
   const refreshAll = () => {
     qc.invalidateQueries({ queryKey: ['video-stats'] });
@@ -132,7 +133,7 @@ export default function DashboardPage({ onNavigate }) {
           { value: st.inProgress || 0, label: '进行中', tone: (st.inProgress || 0) > 0 ? 'busy' : '' },
           { value: st.byViewStatus?.success || 0, label: '成功出片', tone: 'ok' },
           { value: st.today || 0, label: '今日新增', tone: 'info' },
-          { value: `${onlineNodes}/${nodes.length}`, label: '在线启用节点', tone: onlineNodes > 0 ? 'ok' : 'bad' },
+          { value: `${onlineNodes}/${workerNodes.length}`, label: '在线工作节点', tone: onlineNodes > 0 ? 'ok' : 'bad' },
         ]}
       />
 
@@ -196,24 +197,41 @@ export default function DashboardPage({ onNavigate }) {
               {
                 title: '状态',
                 key: 'st',
-                width: 90,
-                render: (_, n) => (
-                  <Tag color={n.displayStatus === 'online' ? 'success' : n.displayStatus === 'pending_enable' ? 'warning' : 'default'}>
-                    {n.displayStatus === 'online' ? '在线' : n.displayStatus === 'pending_enable' ? '待启用' : '离线'}
-                  </Tag>
-                ),
+                width: 110,
+                render: (_, n) => {
+                  const map = {
+                    console_only: { color: 'blue', text: '管理控制台' },
+                    online: { color: 'success', text: '在线' },
+                    circuit_open: { color: 'error', text: 'IP 熔断' },
+                    draining: { color: 'purple', text: '排空中' },
+                    pending_enable: { color: 'warning', text: '待启用' },
+                    offline: { color: 'default', text: '离线' },
+                  };
+                  const m = map[n.displayStatus] || map.offline;
+                  return <Tag color={m.color}>{m.text}</Tag>;
+                },
               },
               {
                 title: '绑定账号',
                 key: 'acc',
                 width: 90,
-                render: (_, n) => <span className="mono">{n.boundAccountCount}/{n.maxAccounts}</span>,
+                render: (_, n) =>
+                  n.isConsoleOnly || n.displayStatus === 'console_only' ? (
+                    <span className="mono" style={{ color: '#94a3b8' }}>—</span>
+                  ) : (
+                    <span className="mono">{n.boundAccountCount}/{n.maxAccounts}</span>
+                  ),
               },
               {
                 title: '并发槽',
                 key: 'conc',
                 width: 80,
-                render: (_, n) => <span className="mono">{n.runningCount}/{n.maxConcurrency}</span>,
+                render: (_, n) =>
+                  n.isConsoleOnly || n.displayStatus === 'console_only' ? (
+                    <span className="mono" style={{ color: '#94a3b8' }}>—</span>
+                  ) : (
+                    <span className="mono">{n.runningCount}/{n.maxConcurrency}</span>
+                  ),
               },
             ]}
           />

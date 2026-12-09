@@ -1037,8 +1037,9 @@ export default function VideoTasksView() {
       {
         key: 'delete',
         icon: <DeleteOutlined />,
-        label: '删除任务',
+        label: ['running', 'queued', 'generating'].includes(task.status) ? '删除任务（请先取消）' : '删除任务',
         danger: true,
+        disabled: ['running', 'queued', 'generating'].includes(task.status),
         onClick: () => {
           Modal.confirm({
             title: `删除任务 ${task.taskKey}？`,
@@ -1724,10 +1725,7 @@ export default function VideoTasksView() {
                         input.click();
                       }}
                     >
-                      选择本地文件
-                    </Button>
-                    <Button type="dashed" size="small" icon={<PlusOutlined />} onClick={() => add({ type: 'image' })}>
-                      手动填路径
+                      选择本地文件（自动上传雨云 OSS）
                     </Button>
                   </Space>
                 </div>

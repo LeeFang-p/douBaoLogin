@@ -20,13 +20,15 @@ export default function SubscriptionsPage() {
   const items = subQ.data?.items || [];
 
   const onInspectAll = async () => {
+    if (selectedRowKeys.length === 0 || selectedRowKeys.length > 5) {
+      return message.warning('单次最多勾选 5 个账号低频错峰重扫');
+    }
     setBusy(true);
     try {
-      const payload = selectedRowKeys.length > 0 ? { ids: selectedRowKeys } : {};
-      const r = await apiPost('/api/accounts/inspect-all', payload);
+      const r = await apiPost('/api/accounts/inspect-all', { ids: selectedRowKeys });
       const s = r.summary || {};
-      message.success(`扫描完成（${s.total || 0}）：会员 ${s.vipCount || 0} 个 · 特惠 ${s.discountCount || 0} 个`);
-      if (selectedRowKeys.length > 0) setSelectedRowKeys([]);
+      message.success(`扫描完成（${s.total || 0}）：会员 ${s.vipCount || 0} 个 · 特惠 ${s.discountCount || 0} 个${r.skippedWarmup ? ` · 跳过静默期新号 ${r.skippedWarmup} 个` : ''}`);
+      setSelectedRowKeys([]);
       qc.invalidateQueries({ queryKey: ['accounts-subscriptions'] });
     } catch (e) {
       message.error(e.message);
@@ -65,14 +67,18 @@ export default function SubscriptionsPage() {
               <Button icon={<DownloadOutlined />} onClick={onExportDiscounts}>导出特惠 CSV</Button>
               <Popconfirm
                 title={`确认重扫已勾选的 ${selectedRowKeys.length} 个账号的会员与特惠？`}
-                description="为防同 IP 高频请求触发风控，每次仅允许重扫手动勾选的账号（串行错峰 2.5~5s）"
+                description="为防同 IP 高频请求，每次限 1~5 个账号并自动由绑定节点错峰 10~15s 检测（新号静默期内自动跳过）"
                 okText="确认重扫"
                 cancelText="取消"
-                disabled={selectedRowKeys.length === 0}
+                disabled={selectedRowKeys.length === 0 || selectedRowKeys.length > 5}
                 onConfirm={onInspectAll}
               >
-                <Button type="primary" ghost loading={busy} disabled={selectedRowKeys.length === 0}>
-                  {selectedRowKeys.length > 0 ? `重扫已选 (${selectedRowKeys.length})` : '请先勾选账号重扫'}
+                <Button type="primary" ghost loading={busy} disabled={selectedRowKeys.length === 0 || selectedRowKeys.length > 5}>
+                  {selectedRowKeys.length === 0
+                    ? '勾选 1~5 个号重扫'
+                    : selectedRowKeys.length > 5
+                      ? `单次限5个（已选${selectedRowKeys.length}）`
+                      : `重扫已选 (${selectedRowKeys.length})`}
                 </Button>
               </Popconfirm>
               <Button icon={<ReloadOutlined />} loading={subQ.isFetching} onClick={() => subQ.refetch()}>刷新</Button>
@@ -83,7 +89,10 @@ export default function SubscriptionsPage() {
         <div style={{ marginBottom: 10 }}>
           <Segmented
             value={filter}
-            onChange={setFilter}
+            onChange={(v) => {
+              setFilter(v);
+              setSelectedRowKeys([]);
+            }}
             options={[
               { value: 'all', label: '全部有效号' },
               { value: 'discount', label: '🔥 特惠降价 (<¥68)' },

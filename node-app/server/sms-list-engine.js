@@ -28,8 +28,9 @@ const { deviceFileForPhone } = require('./device');
 
 const TEMPLATES_KEY = 'sms_list_templates';
 const PASS1_POLL_MS = 45_000;
-const PASS2_POLL_MS = 90_000;
-const PASS2_DELAYED_POLL_MS = 160_000; // 短效动态代理生命周期约 180s，二轮慢卡最长等 160s，避免收码后代理过期报 Failed to fetch
+const PASS2_NO_PREV_CODE_POLL_MS = 120_000; // 之前未收到码时固定延长等待到 120s
+const PASS2_DELAYED_DEFAULT_POLL_MS = 160_000;
+const ADAPTIVE_EXTRA_WAIT_MS = 20_000; // 之前收到过码时：上次发码-收码耗时 + 20s
 const SEND_CODE_TIMEOUT_SEC = 35;
 const RISK_STREAK_LIMIT = 3;
 
@@ -115,7 +116,7 @@ function matchSmsItem(item, com, phone) {
   const itemCom = String(item?.com ?? '').replace(/^COM/i, '').trim();
   const sim = String(item?.simnum ?? '').trim();
   if (comNum && itemCom) {
-    if (itemCom === comNum) return true;
+    return itemCom === comNum;
   }
   if (sim && phone.length === 11) {
     if (sim.startsWith(phone.slice(0, 2)) && sim.endsWith(phone.slice(-4))) return true;
@@ -137,7 +138,7 @@ function isProxyOrNetworkError(msg) {
 function isRiskError(msg) {
   const s = String(msg || '');
   if (isProxyOrNetworkError(s)) return false;
-  return /2156|安全验证|滑块|验证码校验失败（error_code=7）|访问太频繁|1206|发送太频繁|命中风控|触发风控/i.test(s);
+  return /2156|2046|安全验证|滑块|验证码校验失败（error_code=7）|访问太频繁|1206|发送太频繁|命中风控|触发风控|暂不支持此操作/i.test(s);
 }
 
 async function safeRemoveDir(dir) {
@@ -170,6 +171,7 @@ class SmsListEngine {
     this._running = false;
     this._timer = null;
     this._stoppedJobIds = new Set();
+    this._lastSentAtByPhone = new Map();
   }
 
   startWorker() {
@@ -226,9 +228,13 @@ class SmsListEngine {
       throw new Error('当前没有任何可用的动态代理池（或全部已耗尽），请先在「代理设置」添加/启用动态代理池后再启动');
     }
 
-    // 2. 加载节点清单与已启用手机号集合
-    const nodes = await this.db.listClusterNodes();
+    // 2. 加载节点清单、各节点当前有效绑号数与已启用手机号集合
+    const [nodes, boundByNode] = await Promise.all([
+      this.db.listClusterNodes(),
+      typeof this.db.countBoundAccountsByNode === 'function' ? this.db.countBoundAccountsByNode().catch(() => ({})) : {},
+    ]);
     const nodeMap = new Map(nodes.map((n) => [n.nodeId, n]));
+    const plannedByNode = new Map();
     const activeRes = await this.db.pool.query(
       `SELECT phone FROM dl_doubao_accounts WHERE disabled = 0 AND invalid = 0 AND phone IS NOT NULL AND phone != ''`,
     );
@@ -258,6 +264,11 @@ class SmsListEngine {
       if (!node) {
         throw new Error(`槽位 #${slotIndex} 请先选择有效的目标落地服务器`);
       }
+      const isConsole = String(node.nodeId || '').toLowerCase().startsWith('desktop-')
+        || String(node.nodeName || '').toLowerCase().startsWith('desktop-');
+      if (isConsole || !node.enabled) {
+        throw new Error(`槽位 #${slotIndex} 的目标节点「${node.nodeName}」未启用或为纯管理控制台，请选择已启用的云服务器`);
+      }
 
       const todo = [];
       let skippedCount = 0;
@@ -271,18 +282,27 @@ class SmsListEngine {
       if (!todo.length) {
         throw new Error(`槽位 #${slotIndex} 的 ${parsed.length} 个号码全部已在号池启用，无需重复导入`);
       }
+      const curBound = Number(boundByNode[node.nodeId] ?? node.boundAccountCount ?? 0);
+      const alreadyPlanned = plannedByNode.get(node.nodeId) || 0;
+      const maxCap = Number(node.maxAccounts || 251);
+      if (curBound + alreadyPlanned + todo.length > maxCap) {
+        throw new Error(
+          `槽位 #${slotIndex} 目标节点「${node.nodeName}」剩余容量不足（当前已绑 ${curBound}/${maxCap}，本次拟入 ${alreadyPlanned + todo.length} 个）`,
+        );
+      }
+      plannedByNode.set(node.nodeId, alreadyPlanned + todo.length);
 
       const jobId = `SL${Date.now()}_S${slotIndex}_${crypto.randomBytes(2).toString('hex')}`;
-      const job = await this.db.createSmsListJob({
+      await this.db.createSmsListJob({
         jobId,
         slotIndex,
         smsUrl,
         sourceTag,
         targetNodeId: node.nodeId,
         targetNodeName: node.nodeName || node.nodeId,
-        status: 'queued',
-        stage: 'queued',
-        message: `待目标节点「${node.nodeName || node.nodeId}」认领执行（待导入 ${todo.length}，自动跳过已启用 ${skippedCount}）`,
+        status: 'preparing',
+        stage: 'preparing',
+        message: `正在写入号码清单（${todo.length} 个）...`,
         totalCount: todo.length,
         skippedCount,
       });
@@ -292,6 +312,11 @@ class SmsListEngine {
         status: 'queued',
         message: '排队等待第一轮快速接码',
       })));
+      const job = await this.db.updateSmsListJob(jobId, {
+        status: 'queued',
+        stage: 'queued',
+        message: `待目标节点「${node.nodeName || node.nodeId}」认领执行（待导入 ${todo.length}，自动跳过已启用 ${skippedCount}）`,
+      });
       createdJobs.push(job);
     }
 
@@ -393,6 +418,7 @@ class SmsListEngine {
 
   async #tick() {
     if (this._running) return;
+    if (this.clusterManager && (this.clusterManager.isConsoleOnly || !this.clusterManager.isEnabled())) return;
     const myNodeId = this.clusterManager?.nodeId || '';
     const jobs = await this.db.listSmsListJobs(30);
     // 只认领属于本机的 queued 任务（若本机刚重启，也恢复属于本机的 running 任务）
@@ -438,6 +464,7 @@ class SmsListEngine {
     });
 
     const pass1MaxIds = new Map(); // item.id -> maxId before pass1 send
+    const pass1SentAts = new Map(); // item.id -> timestamp when pass1 sendCode completed
     let successCount = job.successCount || 0;
     let failCount = job.failCount || 0;
     let riskStreak = job.riskStreak || 0;
@@ -447,16 +474,52 @@ class SmsListEngine {
     const allItems = await this.db.listSmsListItems({ jobId, limit: 2000 });
     const pass1Items = allItems.filter((it) => it.status === 'queued' || it.status === 'running');
 
-    // ── 第一轮：小批量(<=15张)直接给 155s 等码（适配 100~150s 慢猫池且不超短效代理 180s 寿命），大批量保持 45s 快扫 ──
-    const pass1PollMs = Number(job.totalCount || pass1Items.length || 0) <= 15 ? 155_000 : PASS1_POLL_MS;
+    // 预拉一次历史收件箱与历史重跑记录，支持跨任务重跑时自动识别是否曾收到过码
+    let initialMsgs = [];
+    try {
+      initialMsgs = await fetchGatewayMessages(gw.apiUrl);
+    } catch { /* ignore */ }
+    let prevItemsByPhone = new Map();
+    try {
+      const phones = pass1Items.map((it) => it.phone).filter(Boolean);
+      if (phones.length && this.db?.pool) {
+        const histRes = await this.db.pool.query(
+          `SELECT DISTINCT ON (phone) phone, status, fail_category, delayed_sms_found, message, created_at, updated_at
+           FROM dl_sms_list_items
+           WHERE job_id != $1 AND phone = ANY($2)
+           ORDER BY phone, id DESC`,
+          [jobId, phones],
+        );
+        for (const row of histRes.rows) {
+          prevItemsByPhone.set(String(row.phone), row);
+        }
+      }
+    } catch { /* ignore */ }
+
     for (let i = 0; i < pass1Items.length; i++) {
       if (await this.#isStopped(jobId)) return;
       const item = pass1Items[i];
+      const hasPrevAttempt = prevItemsByPhone.has(item.phone);
+      let itemPollMs = PASS1_POLL_MS;
+      let effectivePassNum = 1;
+      let prevHadCode = false;
+      if (hasPrevAttempt) {
+        const calc = this.#computeAdaptivePollInfo({
+          msgs: initialMsgs,
+          item,
+          prevDbRow: prevItemsByPhone.get(item.phone) || null,
+          prevSentAt: this._lastSentAtByPhone.get(item.phone) || 0,
+        });
+        itemPollMs = calc.pollMs;
+        prevHadCode = calc.hadCode;
+        effectivePassNum = 2; // 历史失败号重跑直接按自适应时长单轮终审，不再重复二轮死等
+      }
       const res = await this.#processOneItem({
-        job, gw, item, passNum: 1, pollMs: pass1PollMs,
+        job, gw, item, passNum: effectivePassNum, pollMs: itemPollMs, delayedFound: prevHadCode,
       });
 
       if (res.preMaxId != null) pass1MaxIds.set(item.id, res.preMaxId);
+      if (res.sentAt) pass1SentAts.set(item.id, res.sentAt);
 
       if (res.outcome === 'success') {
         successCount += 1;
@@ -510,23 +573,24 @@ class SmsListEngine {
 
     if (abortedByProxy || abortedByRisk || (await this.#isStopped(jobId))) return;
 
-    // ── 第二轮：慢卡终审复核（先查首轮延迟短信，再重发并预留 90s 等码） ──
+    // ── 第二轮：慢卡终审复核（有延迟码按「上次发码-收码耗时+20s」，无历史收码按 120s） ──
     const refreshed = await this.db.listSmsListItems({ jobId, limit: 2000 });
     const slowItems = refreshed.filter((it) => it.status === 'retry_slow');
     if (slowItems.length > 0) {
       await this.db.updateSmsListJob(jobId, {
         stage: 'pass2',
-        message: `第二轮：正在复核 ${slowItems.length} 张首轮未收码卡（90s 等码终审）`,
+        message: `第二轮：正在复核 ${slowItems.length} 张首轮未收码卡（自适应等码终审）`,
       });
 
       for (let i = 0; i < slowItems.length; i++) {
         if (await this.#isStopped(jobId)) return;
         const item = slowItems[i];
         const prevMaxId = pass1MaxIds.get(item.id) || 0;
+        const prevSentAt = pass1SentAts.get(item.id) || this._lastSentAtByPhone.get(item.phone) || 0;
 
-        // 先检查首轮发出的短信是否后来延迟到账（优先提取最新一条未满 4分10秒的有效验证码直接免重发登录！）
         let delayedFound = false;
         let existingCode = '';
+        let adaptivePollMs = PASS2_NO_PREV_CODE_POLL_MS;
         try {
           const msgs = await fetchGatewayMessages(gw.apiUrl);
           const matched = [];
@@ -542,19 +606,25 @@ class SmsListEngine {
             const newest = matched[0];
             const rawTime = String(newest.m?.time || '').trim();
             const parsedTs = rawTime ? Date.parse(rawTime.replace(' ', 'T') + '+08:00') : 0;
+            if (parsedTs > 0 && prevSentAt > 0 && parsedTs >= prevSentAt - 5000) {
+              const lastLatencyMs = Math.max(15_000, parsedTs - prevSentAt);
+              adaptivePollMs = Math.min(260_000, Math.max(45_000, lastLatencyMs + ADAPTIVE_EXTRA_WAIT_MS));
+            } else {
+              adaptivePollMs = PASS2_DELAYED_DEFAULT_POLL_MS;
+            }
             if (!parsedTs || (Date.now() - parsedTs) < 250_000) {
               existingCode = newest.code;
             }
           }
         } catch { /* ignore */ }
 
-        const effectivePollMs = delayedFound ? PASS2_DELAYED_POLL_MS : PASS2_POLL_MS;
+        const effectivePollMs = delayedFound ? adaptivePollMs : PASS2_NO_PREV_CODE_POLL_MS;
         if (delayedFound) {
           await this.db.updateSmsListItem(item.id, {
             delayedSmsFound: true,
             message: existingCode
-              ? '检测到首轮延迟验证码仍在 5 分钟有效期内，直接免重发登录中...'
-              : '检测到首轮延迟短信（来码慢卡），正在预留 270s 重发登录...',
+              ? '检测到首轮延迟验证码仍在有效期内，优先直接登录中...'
+              : `检测到首轮延迟短信，按上次来码耗时+20s 预留 ${Math.round(effectivePollMs / 1000)}s 重发登录...`,
           });
         }
 
@@ -610,15 +680,18 @@ class SmsListEngine {
       }
     }
 
+    const finalItems = await this.db.listSmsListItems({ jobId, limit: 2000 });
+    const finalSuccess = finalItems.filter((it) => it.status === 'success').length;
+    const finalFail = finalItems.filter((it) => it.status === 'failed').length;
     await this.db.updateSmsListJob(jobId, {
       status: 'done',
       stage: 'done',
-      message: `全部完成：成功入池 ${successCount} 个，失败 ${failCount} 个`,
-      successCount,
-      failCount,
+      message: `全部完成：成功入池 ${finalSuccess} 个，失败 ${finalFail} 个`,
+      successCount: finalSuccess,
+      failCount: finalFail,
       finishedAt: Date.now(),
     });
-    this.log(`槽位 #${slotIndex} 任务 ${jobId} 全部完成：成功 ${successCount}，失败 ${failCount}`);
+    this.log(`槽位 #${slotIndex} 任务 ${jobId} 全部完成：成功 ${finalSuccess}，失败 ${finalFail}`);
   }
 
   async #processOneItem({ job, gw, item, passNum, pollMs, delayedFound = false, existingCode = '' }) {
@@ -683,8 +756,11 @@ class SmsListEngine {
         }
       }
 
+      let sentAt = 0;
       if (!outcome) {
         await client.sendCode(item.phone, '24');
+        sentAt = Date.now();
+        this._lastSentAtByPhone.set(item.phone, sentAt);
 
         await this.db.updateSmsListItem(item.id, {
           message: `发码成功，等待短信（最长 ${Math.round(pollMs / 1000)}s）...`,
@@ -696,7 +772,7 @@ class SmsListEngine {
         while (Date.now() < deadline) {
           if (await this.#isStopped(job.jobId)) {
             await this.db.updateSmsListItem(item.id, { status: 'stopped', message: '任务已手动停止' });
-            return { outcome: 'stopped', preMaxId };
+            return { outcome: 'stopped', preMaxId, sentAt };
           }
           await sleep(3000);
           try {
@@ -715,9 +791,9 @@ class SmsListEngine {
           if (passNum === 1) {
             await this.db.updateSmsListItem(item.id, {
               status: 'retry_slow',
-              message: '首轮 45s 未收到短信，已转入二轮慢卡复核',
+              message: `首轮 ${Math.round(pollMs / 1000)}s 未收到短信，已转入二轮复核`,
             });
-            return { outcome: 'retry_slow', preMaxId };
+            return { outcome: 'retry_slow', preMaxId, sentAt };
           }
           const verdict = delayedFound
             ? `首轮曾有延迟短信，但二轮 ${Math.round(pollMs / 1000)}s 仍未收到，判定不可用卡`
@@ -727,12 +803,86 @@ class SmsListEngine {
             failCategory: 'sms_failed',
             message: verdict,
           });
-          return { outcome: 'sms_failed', preMaxId };
+          return { outcome: 'sms_failed', preMaxId, sentAt };
         }
 
-        // 5. 拟人延迟 1.5~3.5s 后提交登录（复用已建立的浏览器会话，避免重复 initSession）
+        // 5. 拟人延迟 1.5~3.5s 后提交登录；若已拿到有效验证码但当前短效代理恰好过期或出口受限，换一次干净代理重试提交
         await sleep(randInt(1500, 3500));
-        outcome = await client.login(item.phone, code, { sessionReady: true });
+        try {
+          outcome = await client.login(item.phone, code, { sessionReady: true });
+        } catch (loginErr) {
+          const lmsg = String(loginErr?.message || loginErr);
+          if (isProxyOrNetworkError(lmsg) || /error_code=7|访问太频繁/.test(lmsg)) {
+            const pRes2 = await this.proxyPool.acquireStrict({ requireDoubao: true, dedupe24h: true, doubaoTimeoutMs: 6000 });
+            if (pRes2.ok) {
+              const tempProfileDir2 = path.join(this.profilesRoot, `tmp_sl2_${item.phone}_${Date.now()}`);
+              const client2 = new PassportClient({
+                proxy: pRes2.proxy,
+                timeout: SEND_CODE_TIMEOUT_SEC,
+                deviceFile,
+                profileDir: tempProfileDir2,
+                transport: 'browser',
+              });
+              try {
+                await client2.initSession();
+                await sleep(randInt(1000, 2200));
+                outcome = await client2.login(item.phone, code, { sessionReady: true });
+                // 复用 client2 采齐同代理 s_v_web_id 后交接回 cookies
+                let user2 = outcome.user;
+                if (outcome.status === 'need_account' && outcome.accounts?.length) {
+                  const chosen2 = await client2.selectAccount(item.phone, outcome.checkResult, outcome.accounts[0]);
+                  user2 = chosen2.user;
+                }
+                const cookies2 = client2.cookies.toJSON();
+                if (client2.browser) {
+                  await client2.browser.navigateAny('https://www.doubao.com/chat/', 7500).catch(() => {});
+                  for (let k = 0; k < 6; k++) {
+                    const live2 = await client2.browser.cookies().catch(() => null);
+                    if (live2) {
+                      for (const [ck, cv] of Object.entries(live2)) {
+                        if (cv) cookies2[ck] = cv;
+                      }
+                    }
+                    if (cookies2.s_v_web_id) break;
+                    await sleep(1200);
+                  }
+                  if (cookies2.s_v_web_id) cookies2.fp = String(cookies2.s_v_web_id);
+                }
+                const desc2 = describeUser(user2 || {});
+                const saved2 = await this.accountStore.upsertFromLogin(
+                  desc2,
+                  cookies2,
+                  `doubao_${item.phone}.json`,
+                  {
+                    phone: item.phone,
+                    com: item.com,
+                    source: job.sourceTag || '清单接码',
+                    loginMethod: 'doubao_sms',
+                    targetNodeId: job.targetNodeId || '',
+                  },
+                );
+                if (this.deviceProfileStore) {
+                  await this.deviceProfileStore.pushPhoneToDb(item.phone).catch(() => {});
+                }
+                const savedId2 = typeof saved2 === 'string' ? saved2 : (saved2?.id || '');
+                await this.db.updateSmsListItem(item.id, {
+                  status: 'success',
+                  failCategory: '',
+                  proxyUsed: pRes2.maskedProxy,
+                  accountId: savedId2,
+                  accountName: (typeof saved2 === 'object' && saved2?.name) || desc2.name || '',
+                  message: `入池成功${cookies2.s_v_web_id ? '（同IP已采齐s_v_web_id）' : ''}`,
+                });
+                return { outcome: 'success', preMaxId, sentAt };
+              } finally {
+                await client2.close().catch(() => {});
+                await closeSharedTransport(tempProfileDir2).catch(() => {});
+                await safeRemoveDir(tempProfileDir2);
+              }
+            }
+          }
+          throw loginErr;
+        }
       }
       let user = outcome.user;
       if (outcome.status === 'need_account' && outcome.accounts?.length) {
@@ -806,7 +956,7 @@ class SmsListEngine {
         accountName: (typeof saved === 'object' && saved?.name) || desc.name || '',
         message: `入池成功${cookies.s_v_web_id ? '（同IP已采齐s_v_web_id）' : ''}`,
       });
-      return { outcome: 'success', preMaxId };
+      return { outcome: 'success', preMaxId, sentAt };
     } catch (err) {
       const msg = String(err?.message || err);
       const isRisk = isRiskError(msg);
@@ -816,7 +966,7 @@ class SmsListEngine {
         failCategory,
         message: msg.slice(0, 180),
       });
-      return { outcome: isRisk ? 'risk_blocked' : 'proxy_error', reason: msg, preMaxId };
+      return { outcome: isRisk ? 'risk_blocked' : 'proxy_error', reason: msg, preMaxId, sentAt };
     } finally {
       await client.close().catch(() => {});
       // 必须显式关闭共享 Chrome 进程，否则 PassportClient.close() 不关浏览器导致 Windows EBUSY 锁目录+进程堆叠
@@ -824,6 +974,52 @@ class SmsListEngine {
       // 延迟+重试清理临时 Chrome 缓存目录（避开 Windows EBUSY 文件锁，彻底杜绝 C 盘膨胀）
       await safeRemoveDir(tempProfileDir);
     }
+  }
+
+  /**
+   * 计算跨任务重跑/小批量首轮的自适应等码时长：
+   * - 若历史收件箱或上次任务确认该卡收到过码：取「上次发码-收码耗时 + 20s」（安全范围 45s~260s）
+   * - 若之前没有收到过码（非停留短误杀）：固定延长等待到 120s
+   */
+  #computeAdaptivePollInfo({ msgs = [], item, prevDbRow = null, prevSentAt = 0 }) {
+    const matched = [];
+    for (const m of msgs || []) {
+      if (!matchSmsItem(m, item.com, item.phone)) continue;
+      const c = extractDoubaoCode(m?.content);
+      if (c) matched.push(m);
+    }
+    matched.sort((a, b) => Number(b?.id || 0) - Number(a?.id || 0));
+
+    if (matched.length > 0) {
+      const rawTime = String(matched[0]?.time || '').trim();
+      const smsTs = rawTime ? Date.parse(rawTime.replace(' ', 'T') + '+08:00') : 0;
+      if (smsTs > 0 && prevSentAt > 0 && smsTs >= prevSentAt - 5000 && (smsTs - prevSentAt) <= 300_000) {
+        const deliveryMs = Math.max(15_000, smsTs - prevSentAt);
+        return { hadCode: true, pollMs: Math.min(260_000, Math.max(45_000, deliveryMs + ADAPTIVE_EXTRA_WAIT_MS)) };
+      }
+      if (smsTs > 0 && prevDbRow && Number(prevDbRow.updated_at) > 0) {
+        const updTs = Number(prevDbRow.updated_at);
+        if (updTs >= smsTs && (updTs - smsTs) <= 60_000) {
+          // 正常快卡发码后 ~20-30s 来码，+20s 后给 55s 充裕窗口
+          return { hadCode: true, pollMs: 55_000 };
+        }
+      }
+      return { hadCode: true, pollMs: PASS2_DELAYED_DEFAULT_POLL_MS };
+    }
+
+    if (prevDbRow) {
+      const prevMsg = String(prevDbRow.message || '');
+      const hadCodePreviously = Boolean(prevDbRow.delayed_sms_found) || /验证码校验失败/.test(prevMsg);
+      if (hadCodePreviously) {
+        return {
+          hadCode: true,
+          pollMs: /验证码校验失败/.test(prevMsg) ? 55_000 : PASS2_DELAYED_DEFAULT_POLL_MS,
+        };
+      }
+    }
+
+    // 之前未收到过码：统一等待 120s
+    return { hadCode: false, pollMs: PASS2_NO_PREV_CODE_POLL_MS };
   }
 }
 

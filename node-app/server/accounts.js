@@ -426,7 +426,36 @@ class AccountStore {
 
   async setDisabled({ ids = [], all = false, disabled = true } = {}) {
     const flag = Boolean(disabled);
+    if (!flag && all) {
+      throw new Error('为防止误激活控制台或离线节点的历史账号，禁止一键全部启用，请按服务器筛选后勾选启用');
+    }
     const idSet = new Set((Array.isArray(ids) ? ids : []).map(String).filter(Boolean));
+    if (!flag && this.db) {
+      const [nodes, boundCounts] = await Promise.all([
+        this.db.listClusterNodes().catch(() => []),
+        typeof this.db.countBoundAccountsByNode === 'function' ? this.db.countBoundAccountsByNode().catch(() => ({})) : {},
+      ]);
+      const nodeMap = new Map(nodes.map((n) => [String(n.nodeId), n]));
+      const addByNode = new Map();
+      for (const acc of this.accounts) {
+        if (!acc || !acc.disabled) continue;
+        if (idSet.has(String(acc.id)) || idSet.has(String(acc.accId || ''))) {
+          const nid = String(acc.boundNodeId || '').trim();
+          const node = nid ? nodeMap.get(nid) : null;
+          const isConsole = nid.toLowerCase().startsWith('desktop-') || String(node?.nodeName || '').toLowerCase().startsWith('desktop-');
+          if (!nid || !node || isConsole || !node.enabled) {
+            throw new Error(`账号「${acc.name || acc.id}」绑定在未启用或纯控制台节点（${node?.nodeName || nid || '未绑定'}），禁止直接启用`);
+          }
+          const nextAdd = (addByNode.get(nid) || 0) + 1;
+          const cur = Number(boundCounts[nid] ?? node.boundAccountCount ?? 0);
+          const cap = Number(node.maxAccounts || 251);
+          if (cur + nextAdd > cap) {
+            throw new Error(`目标节点「${node.nodeName}」已达启用账号上限（${cur}/${cap}），无法继续启用`);
+          }
+          addByNode.set(nid, nextAdd);
+        }
+      }
+    }
     let affected = 0;
     for (const acc of this.accounts) {
       if (!acc) continue;

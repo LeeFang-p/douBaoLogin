@@ -83,6 +83,13 @@ function loadOrCreateNodeId(runtimeDir) {
   return nodeId;
 }
 
+function isConsoleOnlyNodeId(nodeId = '', nodeName = '') {
+  if (process.env.CLUSTER_ALLOW_DESKTOP_WORKER === '1') return false;
+  const id = String(nodeId || '').toLowerCase();
+  const nm = String(nodeName || '').toLowerCase();
+  return id.startsWith('desktop-') || nm.startsWith('desktop-');
+}
+
 class ClusterManager {
   constructor({ db, runtimeDir, getRunningCount = () => 0, logger = () => {} } = {}) {
     this.db = db;
@@ -91,6 +98,7 @@ class ClusterManager {
     this.log = typeof logger === 'function' ? logger : () => {};
     this.nodeId = loadOrCreateNodeId(runtimeDir);
     this.nodeName = String(process.env.CLUSTER_NODE_NAME || os.hostname() || this.nodeId);
+    this.isConsoleOnly = process.env.CLUSTER_CONSOLE_ONLY === '1' || isConsoleOnlyNodeId(this.nodeId, this.nodeName);
     this.config = { ...DEFAULT_CLUSTER_CONFIG };
     this.selfNode = null;
     this.isLeader = false;
@@ -357,40 +365,59 @@ class ClusterManager {
     try {
       const saved = await this.db.getSetting(CLUSTER_CONFIG_KEY, null);
       if (saved && typeof saved === 'object') {
-        this.config = { ...DEFAULT_CLUSTER_CONFIG, ...saved };
+        this.config = this.#enforceSafeConfig({ ...DEFAULT_CLUSTER_CONFIG, ...saved });
       }
     } catch { /* 保持当前配置 */ }
     return this.config;
   }
 
+  #enforceSafeConfig(cfg = {}) {
+    const out = { ...DEFAULT_CLUSTER_CONFIG, ...cfg };
+    if (process.env.ALLOW_LOOSE_NODE_BINDING !== '1') {
+      out.strictNodeBinding = true;
+    }
+    if (process.env.ALLOW_OFFLINE_FAILOVER !== '1') {
+      out.offlineFailoverHours = 0;
+    }
+    out.autoEnableNewNode = false;
+    out.perAccountMinGapSec = Math.max(120, Math.min(3600, Number(out.perAccountMinGapSec) || 300));
+    out.rebindProtectMinutes = Math.max(15, Math.min(240, Number(out.rebindProtectMinutes) || 30));
+    out.dispatchJitterMinSec = Math.max(2, Math.min(60, Number(out.dispatchJitterMinSec) || 3));
+    out.dispatchJitterMaxSec = Math.max(out.dispatchJitterMinSec, Math.min(120, Number(out.dispatchJitterMaxSec) || 12));
+    out.nodeCircuitRiskThreshold = Math.max(1, Math.min(8, Number(out.nodeCircuitRiskThreshold) || 3));
+    out.maxAccountSwitches = Math.max(1, Math.min(8, Number(out.maxAccountSwitches) || 5));
+    out.defaultMaxAccounts = Math.max(1, Math.min(251, Number(out.defaultMaxAccounts) || 251));
+    return out;
+  }
+
   async updateConfig(patch = {}) {
     const next = { ...this.config };
-    const boolKeys = ['enabled', 'autoEnableNewNode', 'strictNodeBinding', 'autoReassignOnFailure', 'autoRestoreHomeNode', 'riskEscalationEnabled'];
+    const boolKeys = ['enabled', 'autoReassignOnFailure', 'autoRestoreHomeNode', 'riskEscalationEnabled'];
     const numRanges = {
       defaultMaxConcurrency: [1, 10],
-      defaultMaxAccounts: [1, 500],
-      perAccountConcurrency: [1, 3],
+      defaultMaxAccounts: [1, 251],
+      perAccountConcurrency: [1, 2],
       dispatchIntervalSec: [2, 60],
-      maxAssignPerRound: [1, 30],
-      dispatchJitterMinSec: [0, 60],
-      dispatchJitterMaxSec: [0, 120],
+      maxAssignPerRound: [1, 16],
+      dispatchJitterMinSec: [2, 60],
+      dispatchJitterMaxSec: [3, 120],
       heartbeatTimeoutSec: [15, 300],
       leaseTimeoutMin: [5, 120],
-      offlineFailoverHours: [0, 720],
-      maxAccountSwitches: [1, 20],
-      perAccountMinGapSec: [0, 3600],
+      offlineFailoverHours: [0, 0],
+      maxAccountSwitches: [1, 8],
+      perAccountMinGapSec: [120, 3600],
       nodeCircuitWindowMin: [1, 60],
-      nodeCircuitRiskThreshold: [0, 20],
-      nodeCircuitCooldownMin: [1, 180],
-      rebindProtectMinutes: [0, 240],
+      nodeCircuitRiskThreshold: [1, 8],
+      nodeCircuitCooldownMin: [5, 180],
+      rebindProtectMinutes: [15, 240],
       videoTaskRetentionDays: [0, 365],
       outputFileRetentionDays: [0, 180],
       tempFileRetentionDays: [1, 30],
       cleanupIntervalHours: [1, 72],
       nurtureDelayMinSec: [1, 60],
       nurtureDelayMaxSec: [2, 120],
-      inspectDelayMinSec: [1, 30],
-      inspectDelayMaxSec: [2, 60],
+      inspectDelayMinSec: [2, 30],
+      inspectDelayMaxSec: [4, 60],
     };
     for (const k of boolKeys) {
       if (typeof patch[k] === 'boolean') next[k] = patch[k];
@@ -403,10 +430,7 @@ class ClusterManager {
     if (['least_loaded', 'health_first', 'round_robin'].includes(patch.loadBalanceStrategy)) {
       next.loadBalanceStrategy = patch.loadBalanceStrategy;
     }
-    if (next.dispatchJitterMaxSec < next.dispatchJitterMinSec) {
-      next.dispatchJitterMaxSec = next.dispatchJitterMinSec;
-    }
-    this.config = next;
+    this.config = this.#enforceSafeConfig(next);
     if (this.db) await this.db.setSetting(CLUSTER_CONFIG_KEY, this.config);
     return this.config;
   }
@@ -425,10 +449,12 @@ class ClusterManager {
     }).catch(() => {});
     // 首次升级部署（节点表为空）→ 当前主力机默认启用并自动认领历史未绑定账号；
     // 此后所有新增机器默认 enabled = autoEnableNewNode（默认 false，待管理员手动启用）。
-    const isBootstrap = existingCount === 0;
-    const defaultEnabled = existingSelf
-      ? existingSelf.enabled
-      : (isBootstrap ? true : Boolean(this.config.autoEnableNewNode));
+    const isBootstrap = existingCount === 0 && !this.isConsoleOnly;
+    const defaultEnabled = this.isConsoleOnly
+      ? false
+      : (existingSelf
+          ? existingSelf.enabled
+          : (isBootstrap ? true : Boolean(this.config.autoEnableNewNode)));
 
     if (isBootstrap) {
       const claimed = await this.db.claimUnboundDoubaoAccounts(this.nodeId, this.nodeName).catch(() => 0);
@@ -460,6 +486,7 @@ class ClusterManager {
   }
 
   isEnabled() {
+    if (this.isConsoleOnly) return false;
     return Boolean(this.selfNode && this.selfNode.enabled);
   }
 
@@ -485,6 +512,9 @@ class ClusterManager {
     const node = await this.db.getClusterNode(tid);
     if (!node) {
       throw new Error(`目标节点不存在：${tid}`);
+    }
+    if ((node.nodeId === this.nodeId && this.isConsoleOnly) || isConsoleOnlyNodeId(node.nodeId, node.nodeName)) {
+      throw new Error(`节点「${node.nodeName}」为纯管理控制台，禁止绑定或运行账号`);
     }
     if (!node.enabled) {
       throw new Error(`节点「${node.nodeName}」尚未启用，禁止添加或绑定账号（请先在「系统设置 → 集群与调度设置」中启用）`);
@@ -534,13 +564,13 @@ class ClusterManager {
           .finally(() => { this._ipProbing = false; });
       }
       const freshSelf = await this.db.getClusterNode(this.nodeId);
-      const enabled = freshSelf ? freshSelf.enabled : false;
+      const enabled = this.isConsoleOnly ? false : (freshSelf ? freshSelf.enabled : false);
       const draining = freshSelf ? freshSelf.status === 'draining' : false;
       const boundCount = await this.db.countBoundAccountsByNode(this.nodeId).catch(() => 0);
 
-      // 仅「已启用且非排空」的节点参与 Leader 竞选
+      // 仅「已启用、非排空、非纯控制台」的节点参与 Leader 竞选
       let nextLeader = false;
-      if (enabled && !draining && this.config.enabled) {
+      if (enabled && !this.isConsoleOnly && !draining && this.config.enabled) {
         nextLeader = await this.db.tryAcquireLeaderLease(this.nodeId, 35_000).catch(() => false);
       }
       const leaderChanged = nextLeader !== this.isLeader;
@@ -645,8 +675,12 @@ class ClusterManager {
       const ageSec = n.lastHeartbeatAt ? Math.max(0, Math.round((now - n.lastHeartbeatAt) / 1000)) : 9999;
       const online = n.lastHeartbeatAt > 0 && (now - n.lastHeartbeatAt) <= timeoutMs;
       const circuitUntil = this.getNodeCircuitUntil(n.nodeId, now);
+      const isConsoleOnly = (n.nodeId === this.nodeId && this.isConsoleOnly) || isConsoleOnlyNodeId(n.nodeId, n.nodeName);
+      const effectiveEnabled = isConsoleOnly ? false : Boolean(n.enabled);
       return {
         ...n,
+        enabled: effectiveEnabled,
+        isConsoleOnly,
         isSelf: n.nodeId === this.nodeId,
         online,
         heartbeatAgeSec: ageSec,
@@ -654,7 +688,9 @@ class ClusterManager {
         circuitRemainingMin: circuitUntil > now ? Math.max(1, Math.ceil((circuitUntil - now) / 60_000)) : 0,
         displayStatus: !online
           ? 'offline'
-          : (!n.enabled ? 'pending_enable' : (circuitUntil > now ? 'circuit_open' : (n.status === 'draining' ? 'draining' : 'online'))),
+          : (isConsoleOnly
+              ? 'console_only'
+              : (!effectiveEnabled ? 'pending_enable' : (circuitUntil > now ? 'circuit_open' : (n.status === 'draining' ? 'draining' : 'online')))),
         boundAccountCount: counts[n.nodeId] ?? n.boundAccountCount ?? 0,
       };
     });
@@ -675,4 +711,4 @@ class ClusterManager {
   }
 }
 
-module.exports = { ClusterManager, DEFAULT_CLUSTER_CONFIG, CLUSTER_CONFIG_KEY };
+module.exports = { ClusterManager, DEFAULT_CLUSTER_CONFIG, CLUSTER_CONFIG_KEY, isConsoleOnlyNodeId };

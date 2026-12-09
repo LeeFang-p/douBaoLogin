@@ -393,7 +393,6 @@ async function resolveAuthSession(req) {
 const PUBLIC_API_PATHS = new Set(['/auth/login', '/auth/logout', '/auth/me', '/system/health']);
 
 app.use('/api', async (req, res, next) => {
-  if (PUBLIC_API_PATHS.has(req.path)) return next();
   const internalHdr = String(req.headers['x-internal-token'] || '').trim();
   if (INTERNAL_API_TOKEN && internalHdr && internalHdr === INTERNAL_API_TOKEN) {
     req.authUser = { username: 'internal-cli', role: 'system', displayName: '内部脚本' };
@@ -401,12 +400,14 @@ app.use('/api', async (req, res, next) => {
   }
   try {
     const sess = await resolveAuthSession(req);
+    if (sess) req.authUser = sess;
+    if (PUBLIC_API_PATHS.has(req.path)) return next();
     if (!sess) {
       return res.status(401).json({ ok: false, code: 'UNAUTHORIZED', error: '请先登录系统' });
     }
-    req.authUser = sess;
     return next();
   } catch (err) {
+    if (PUBLIC_API_PATHS.has(req.path)) return next();
     return next(err);
   }
 });
@@ -528,8 +529,8 @@ app.get('/api/reauth/status', asyncRoute(async (_req, res) => {
   res.json({ ok: true, db: { feishu: fe, bound: bd, doubao: dou, pending: fe - bd }, job: reauthJob.status() });
 }));
 
-app.post('/api/reauth/start', asyncRoute(async (req, res) => {
-  res.json({ ok: true, job: await reauthJob.start((req.body || {}).concurrency) });
+app.post('/api/reauth/start', asyncRoute(async (_req, res) => {
+  return res.status(410).json({ ok: false, error: '该批量飞书直连重授权接口已停用，请使用分布式「清单接码（5 槽并行）」在目标云服务器执行' });
 }));
 
 app.post('/api/reauth/stop', (_req, res) => {
@@ -733,6 +734,14 @@ app.get('/api/newapi/info', (_req, res) => {
 
 // 跨机定向指令处理器：收到来自其他节点控制台的操作指令时，在本机用本机 IP 安全执行
 clusterManager.setCommandHandler(async (cmd) => {
+  if (cmd.action === 'cancel_video_task') {
+    const tid = cmd.payload?.taskId || cmd.accountId;
+    if (tid) videoGenerator.cancel(tid);
+    return { canceled: true, taskId: tid };
+  }
+  if (cmd.action === 'test_proxy_pool') {
+    return proxyPool.testPoolById(cmd.payload?.poolId);
+  }
   const acc = (accountStore.accounts || []).find((a) => String(a.id) === String(cmd.accountId));
   if (!acc) throw new Error(`本机未找到账号 ${cmd.accountId}`);
   if (cmd.action === 'inspect') {
@@ -740,10 +749,7 @@ clusterManager.setCommandHandler(async (cmd) => {
     return { profile };
   }
   if (cmd.action === 'nurture') {
-    if (!accountNurture.config.enabled) {
-      throw new Error('纯画布模式下已关闭对话养号，防止触发机房 /chat/completion 对话风控');
-    }
-    return accountNurture.nurtureAccount(acc, { reason: 'manual', prompt: cmd.payload?.prompt || '' });
+    throw new Error('纯画布零对话模式下已禁用对话闲聊操作');
   }
   if (cmd.action === 'watermark') {
     return accountStore.setupWatermark(acc.id, { check: Boolean(cmd.payload?.check) });
@@ -762,13 +768,21 @@ clusterManager.setCommandHandler(async (cmd) => {
 /** 跨机行为路由辅助：绑定在远端机器的账号绝不从本机 IP 发包，统一通过 dl_node_commands 下发目标机器执行。 */
 async function executeOnBoundNode(acc, action, payload, localFn) {
   if (!acc) throw new Error('账号不存在');
-  if (clusterManager.config.strictNodeBinding && acc.boundNodeId && String(acc.boundNodeId) !== String(clusterManager.nodeId)) {
-    return clusterManager.dispatchRemoteCommand({
-      targetNodeId: acc.boundNodeId,
-      accountId: acc.id,
-      action,
-      payload,
-    });
+  if (clusterManager.config.strictNodeBinding) {
+    if (!acc.boundNodeId) {
+      throw new Error(`账号「${acc.name || acc.id}」尚未绑定任何云服务器，已拦截本机直接请求`);
+    }
+    if (String(acc.boundNodeId) !== String(clusterManager.nodeId)) {
+      return clusterManager.dispatchRemoteCommand({
+        targetNodeId: acc.boundNodeId,
+        accountId: acc.id,
+        action,
+        payload,
+      });
+    }
+    if (clusterManager.isConsoleOnly || !clusterManager.isEnabled()) {
+      throw new Error(`节点「${clusterManager.nodeName}」未启用或为纯管理端，已拦截本机请求`);
+    }
   }
   return localFn(acc);
 }
@@ -1070,27 +1084,16 @@ app.post(
 app.post(
   '/api/accounts/harvest-device',
   asyncRoute(async (req, res) => {
-    const { id, all = false, limit = 10 } = req.body || {};
+    const { id, all = false } = req.body || {};
     if (all) {
-      const targets = (accountStore.accounts || [])
-        .filter((a) => !a.invalid && !a.disabled && a.cookies && a.cookies.sessionid && !a.cookies.s_v_web_id)
-        .slice(0, Number(limit) || 10);
-      const results = [];
-      for (const a of targets) {
-        try {
-          const r = await executeOnBoundNode(a, 'harvest_device', {}, () =>
-            accountStore.harvestDeviceVerify(a.id),
-          );
-          results.push({ id: a.id, name: a.name, ...r });
-        } catch (err) {
-          results.push({ id: a.id, name: a.name, ok: false, error: err.message });
-        }
-      }
-      return res.json({ ok: true, total: targets.length, okCount: results.filter((r) => r.ok).length, results });
+      return res.status(410).json({ ok: false, error: '全量设备采集接口已停用（后台定时器会在新号入库满 95 分钟后自动低频补齐）' });
     }
-    if (!id) return res.status(400).json({ ok: false, error: '缺少 id 或 all=true' });
+    if (!id) return res.status(400).json({ ok: false, error: '缺少账号 id' });
     const acc = (accountStore.accounts || []).find((a) => String(a.id) === String(id));
     if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
+    if (acc.createdAt && (Date.now() - Number(acc.createdAt)) < 95 * 60_000) {
+      return res.status(400).json({ ok: false, error: '该新号正处于入库 95 分钟静默保护期内，请等待静默期结束后自动补采' });
+    }
     const result = await executeOnBoundNode(acc, 'harvest_device', {}, () =>
       accountStore.harvestDeviceVerify(acc.id),
     );
@@ -1098,37 +1101,21 @@ app.post(
   }),
 );
 
-// 去水印 / 合规承诺：登录成功后自动设置，以下接口用于手动补设与状态检测
+// 去水印 / 合规承诺：仅支持单号且遵守 95 分钟新号静默保护，全量批量接口已下线
 app.post(
   '/api/watermark/apply',
   asyncRoute(async (req, res) => {
     const { id, all = false, check = false } = req.body || {};
     if (all) {
-      const targets = (accountStore.accounts || []).filter(
-        (a) => !a.invalid && !a.disabled && (req.body.includeDone || a.watermarkStatus !== 'done'),
-      );
-      const results = [];
-      for (const a of targets) {
-        try {
-          const r = await executeOnBoundNode(a, 'watermark', { check }, () => accountStore.setupWatermark(a.id, { check }));
-          results.push(r || { id: a.id, ok: true });
-        } catch (err) {
-          results.push({ id: a.id, ok: false, status: 'failed', error: err.message });
-        }
-      }
-      return res.json({
-        ok: true,
-        total: targets.length,
-        done: results.filter((r) => r.ok).length,
-        failed: results.filter((r) => !r.ok).length,
-        results,
-      });
+      return res.status(410).json({ ok: false, error: '全量去水印接口已下线（纯画布出片自带无水印直链，后台定时器会自动低频补齐）' });
     }
-    if (!id) return res.status(400).json({ ok: false, error: '缺少 id 或 all=true' });
+    if (!id) return res.status(400).json({ ok: false, error: '缺少账号 id' });
     const acc = (accountStore.accounts || []).find((a) => String(a.id) === String(id));
     if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
+    if (acc.createdAt && (Date.now() - Number(acc.createdAt)) < 95 * 60_000) {
+      return res.status(400).json({ ok: false, error: '该新号正处于入库 95 分钟静默保护期内，暂不发起机房设置请求' });
+    }
     const result = await executeOnBoundNode(acc, 'watermark', { check }, () => accountStore.setupWatermark(id, { check }));
-    // 顶层 ok:true 表示接口调用成功；业务成败单独放 bizOk/status，避免前端 callApi 误抛错
     return res.json({ ok: true, bizOk: result.ok, status: result.status, error: result.error, detail: result.detail, id: result.id || acc.id });
   }),
 );
@@ -1136,26 +1123,7 @@ app.post(
 app.post(
   '/api/watermark/check-all',
   asyncRoute(async (_req, res) => {
-    // 失效号会话已经死了，再探必然 expired：直接排除，只标注在结果里；跨机账号转发绑定机执行
-    const accounts = accountStore.accounts || [];
-    const live = accounts.filter((a) => !a.invalid && !a.disabled);
-    const skipped = accounts.length - live.length;
-    const results = [];
-    for (const a of live) {
-      try {
-        const r = await executeOnBoundNode(a, 'watermark', { check: true }, () => accountStore.setupWatermark(a.id, { check: true }));
-        results.push(r || { id: a.id, ok: true });
-      } catch (err) {
-        results.push({ id: a.id, ok: false, status: 'failed', error: err.message });
-      }
-    }
-    res.json({
-      ok: true,
-      total: results.length,
-      done: results.filter((r) => r.ok).length,
-      skippedInvalid: skipped,
-      results,
-    });
+    return res.status(410).json({ ok: false, error: '全量去水印检测接口已下线，避免同 IP 突发批量请求' });
   }),
 );
 
@@ -1207,16 +1175,8 @@ app.get(
 
 app.post(
   '/api/session/refresh',
-  asyncRoute(async (req, res) => {
-    const logs = [];
-    res.locals.logs = logs;
-    const result = await keeper.refresh({
-      log: (line) => {
-        logs.push(line);
-        console.log(`[keeper] ${line}`);
-      },
-    });
-    res.json({ ok: true, ...result, logs });
+  asyncRoute(async (_req, res) => {
+    return res.status(410).json({ ok: false, error: '单机旧版会话刷新接口已停用，由各归属云服务器自动维护会话续期' });
   }),
 );
 
@@ -1301,6 +1261,12 @@ app.get('/api/debug/crypto', (req, res) => {
 app.post(
   '/api/send-code',
   asyncRoute(async (req, res) => {
+    if (clusterManager && (clusterManager.isConsoleOnly || !clusterManager.isEnabled())) {
+      return res.status(403).json({
+        ok: false,
+        error: '当前节点为纯管理控制台或未启用，已禁止在本机直连登录豆包（请前往「批量接码 → 清单接码 5 槽并行」选择目标云服务器导入）',
+      });
+    }
     const { phone, smsType = '24', proxy = '', timeout = 20 } = req.body || {};
     const logs = [];
     res.locals.logs = logs;
@@ -1538,83 +1504,8 @@ app.post('/api/qr/cancel', (_req, res) => {
 
 app.post(
   '/api/qr/scan-by-ck',
-  asyncRoute(async (req, res) => {
-    const logs = [];
-    res.locals.logs = logs;
-    const { account = '', id = '', name = '', phone = '', cookieFile = DEFAULT_COOKIE_FILE } = req.body || {};
-
-    // 1) 定位扫码方账号的 Cookie 罐：优先 id/userId/name/phone 精确匹配，否则用 cookieFile
-    let jarPath = null;
-    let scannerLabel = '';
-    if (String(id || account || name || phone).trim()) {
-      const key = String(id || account).trim();
-      const nameKey = String(name).trim();
-      const phoneKey = normalizePhone(phone);
-      const hit = accountStore.list().find(
-        (a) =>
-          (key && (a.id === key || a.userId === key)) ||
-          (nameKey && a.name === nameKey) ||
-          (phoneKey && normalizePhone(a.phone || a.mobile || '') === phoneKey),
-      );
-      if (!hit) {
-        throw new LoginError('找不到匹配的账号，请检查 account / id / name / phone 参数', 'ACCOUNT_NOT_FOUND');
-      }
-      if (hit.invalid) {
-        throw new LoginError(`账号 ${hit.name} 的会话已失效，无法代扫`, 'ACCOUNT_INVALID');
-      }
-      jarPath = path.join(COOKIE_DIR, path.basename(hit.cookieFile || ''));
-      scannerLabel = `${hit.name}${hit.phone ? `（${hit.phone}）` : ''}`;
-    } else {
-      jarPath = resolveCookieFile(cookieFile);
-      scannerLabel = path.basename(jarPath);
-    }
-    let jar;
-    try {
-      jar = JSON.parse(await fsp.readFile(jarPath, 'utf8'));
-    } catch (err) {
-      throw new LoginError(`读取扫码方 Cookie 失败（${scannerLabel}）：${err.message}`, 'COOKIE_READ_FAIL');
-    }
-    if (!jar.sessionid) {
-      throw new LoginError('扫码方 Cookie 缺少 sessionid，无法代扫', 'COOKIE_INVALID');
-    }
-    logs.push(`[步骤] 扫码方：${scannerLabel}（sid 尾号 …${String(jar.sessionid).slice(-8)}）`);
-
-    // 2) 生成（或复用）二维码；上一张已终态则先重置
-    if (qrLogin.state && ['confirmed', 'failed', 'expired', 'refused'].includes(qrLogin.state.status)) {
-      qrLogin.reset();
-    }
-    const qr = await qrLogin.start({ cookieFile });
-    logs.push('[步骤] 豆包二维码已就绪，开始 CK 代扫…');
-
-    // 3) CK 扫码 + 确认（decision=0=同意）
-    await webCkScanner.scanAndConfirm({ cookieJar: jar, token: qr.token, decision: '0' });
-    logs.push('[步骤] 已确认（decision=0），等待新会话落地…');
-
-    // 4) 轮询终态（poll 内部完成 navigate → 读 Cookie → 落盘 → 登记账号）
-    let result = { status: 'unknown' };
-    for (let i = 0; i < 12; i++) {
-      await new Promise((r) => setTimeout(r, i === 0 ? 800 : 2000));
-      result = await qrLogin.poll();
-      if (['confirmed', 'expired', 'refused', 'failed'].includes(result.status)) break;
-    }
-    if (result.status !== 'confirmed') {
-      throw new LoginError(`代扫后二维码状态异常：${result.status}（${result.message || ''}）`, 'SCAN_NOT_CONFIRMED');
-    }
-    logs.push(`[成功] ${result.user?.name || result.user?.userId} 新会话已建立并入库`);
-
-    const file = resolveCookieFile(cookieFile);
-    res.json({
-      ok: true,
-      status: 'confirmed',
-      image: qr.image,
-      expireAt: qr.expireAt,
-      user: result.user,
-      accountId: result.accountId,
-      cookieFile: file,
-      cookieFileName: path.basename(file),
-      cookieDownloadUrl: '/api/cookies/download',
-      logs,
-    });
+  asyncRoute(async (_req, res) => {
+    return res.status(410).json({ ok: false, error: '本地 CK 代扫功能已下线，防止跨节点 IP 混用' });
   }),
 );
 
@@ -1623,6 +1514,9 @@ app.post(
 app.post(
   '/api/qr/auto-scan',
   asyncRoute(async (req, res) => {
+    if (clusterManager && (clusterManager.isConsoleOnly || !clusterManager.isEnabled())) {
+      return res.status(403).json({ ok: false, error: '当前节点为纯控制台或未启用，已禁止在本机执行自动扫码入库' });
+    }
     const logs = [];
     res.locals.logs = logs;
     const {
@@ -1744,10 +1638,8 @@ app.post(
 
 app.post(
   '/api/feishu-batch/start',
-  asyncRoute(async (req, res) => {
-    const { limit = 0 } = req.body || {};
-    const st = feishuDoubaoBatch.start({ limit });
-    res.json({ ok: true, ...st });
+  asyncRoute(async (_req, res) => {
+    return res.status(410).json({ ok: false, error: '本地批量飞书授权已停用，请使用分布式「清单接码（5 槽并行）」' });
   }),
 );
 
@@ -1795,10 +1687,11 @@ app.get(
 
 app.post(
   '/api/sms-batch/start',
-  asyncRoute(async (req, res) => {
-    const result = await smsBatchEngine.start(req.body || {});
-    const status = await smsBatchEngine.status();
-    res.json({ ok: true, ...result, ...status });
+  asyncRoute(async (_req, res) => {
+    return res.status(410).json({
+      ok: false,
+      error: '旧版单机内存接码渠道已下线（防止本机登录再跨机绑号导致 IP 漂移），请使用「清单接码（5 槽并行）」由目标云服务器直接认领执行',
+    });
   }),
 );
 
@@ -1898,6 +1791,25 @@ app.delete(
 app.post(
   '/api/proxy-pools/:id/test',
   asyncRoute(async (req, res) => {
+    // 若当前在本地纯控制台点击「测活」，优先委托在线已启用的云服务器实测（防止仅云端 IP 在白名单时误判）
+    if (clusterManager && (clusterManager.isConsoleOnly || !clusterManager.isEnabled())) {
+      const nodes = await clusterManager.listNodesEnriched().catch(() => []);
+      const onlineWorker = nodes.find((n) => n.online && n.enabled && !n.isConsoleOnly);
+      if (onlineWorker) {
+        try {
+          const remoteRes = await clusterManager.dispatchRemoteCommand({
+            targetNodeId: onlineWorker.nodeId,
+            accountId: '__proxy_test__',
+            action: 'test_proxy_pool',
+            payload: { poolId: req.params.id },
+            waitMs: 22_000,
+          });
+          return res.json({ ok: true, testedFromNode: onlineWorker.nodeName, ...(remoteRes || {}) });
+        } catch { /* 回退本机只读测活（不标记全局耗尽） */ }
+      }
+      const fallbackRes = await proxyPool.testPoolById(req.params.id, { allowMarkExhausted: false });
+      return res.json({ ok: true, ...fallbackRes });
+    }
     const result = await proxyPool.testPoolById(req.params.id);
     res.json({ ok: true, ...result });
   }),
@@ -1947,6 +1859,13 @@ app.post(
   '/api/sms-list/clear',
   asyncRoute(async (req, res) => {
     const { jobId = '' } = req.body || {};
+    const curSt = await smsListEngine.status();
+    const hasRunning = (curSt.jobs || []).some(
+      (j) => (!jobId || j.jobId === jobId) && ['preparing', 'queued', 'running'].includes(j.status),
+    );
+    if (hasRunning) {
+      return res.status(400).json({ ok: false, error: '当前仍有正在运行或排队的接码任务，请等待完成或先停止后再清空记录' });
+    }
     await db.deleteSmsListJobs(jobId);
     const st = await smsListEngine.status();
     res.json({ ok: true, ...st });
@@ -2353,15 +2272,27 @@ app.post(
   asyncRoute(async (req, res) => {
     const body = { ...(req.body || {}) };
     const forceAccountId = String(body.forceAccountId || '').trim();
-    if (forceAccountId && !body.assignedNodeId && clusterManager) {
-      body.assignedNodeId = clusterManager.nodeId;
+    if (forceAccountId) {
+      const acc = accountStore.get(forceAccountId);
+      if (!acc || acc.disabled || acc.invalid) {
+        return res.status(400).json({ ok: false, error: `指定账号 ${forceAccountId} 不存在、已停用或已失效` });
+      }
+      if (!acc.boundNodeId) {
+        return res.status(400).json({ ok: false, error: `指定账号「${acc.name || acc.id}」未绑定任何启用云服务器` });
+      }
+      body.accountId = acc.id;
+      body.assignedNodeId = acc.boundNodeId;
     }
     const task = await videoTasks.create(body);
     if (forceAccountId) {
-      videoGenerator.startFrom(videoTasks, task.id, {
-        forceAccountId,
-        ignoreQuota: Boolean(body.ignoreQuota),
-      }).catch((e) => console.error(`[video-gen] 指定账号启动失败：${e.message}`));
+      if (clusterManager && String(body.assignedNodeId) === String(clusterManager.nodeId) && clusterManager.isEnabled()) {
+        videoGenerator.startFrom(videoTasks, task.id, {
+          forceAccountId,
+          ignoreQuota: Boolean(body.ignoreQuota),
+        }).catch((e) => console.error(`[video-gen] 指定账号启动失败：${e.message}`));
+      } else if (clusterScheduler) {
+        clusterScheduler.triggerNow();
+      }
     } else {
       autoDrive(task); // 新任务自动开始全链路（元阶段快速推进 + 真实渲染）
     }
@@ -2372,13 +2303,18 @@ app.post(
 app.post(
   '/api/video-tasks/:id/generate',
   asyncRoute(async (req, res) => {
+    if (clusterManager && (clusterManager.isConsoleOnly || !clusterManager.isEnabled())) {
+      return res.status(403).json({ ok: false, error: '当前节点为纯控制台或未启用，请使用「重试」交由归属云服务器自动调度执行' });
+    }
     const { forceAccountId, ignoreQuota } = req.body || {};
     const options = {
       forceAccountId: String(forceAccountId || '').trim(),
       ignoreQuota: Boolean(ignoreQuota),
     };
     let current = await videoTasks.get(req.params.id);
-    // 失败任务显式强制重跑：先回到排队，再直接进生成，不经过普通重试的自动调度。
+    if (current.assignedNodeId && clusterManager && String(current.assignedNodeId) !== String(clusterManager.nodeId)) {
+      return res.status(403).json({ ok: false, error: `该任务归属节点 ${current.assignedNodeId}，禁止跨节点直接启动生成` });
+    }
     if (['failed', 'canceled'].includes(current.status) && (options.forceAccountId || options.ignoreQuota)) {
       current = await videoTasks.retry(req.params.id, { operator: 'force-generate' });
     }
@@ -2420,18 +2356,11 @@ app.post(
   }),
 );
 
-/** 手动重跑去水印（失败补偿 / 替换输出）；不改变任务阶段。 */
+/** 手动重跑去水印：已下线跨机本机直连执行（纯画布链路直出无水印视频）。 */
 app.post(
   '/api/video-tasks/:id/dewatermark',
-  asyncRoute(async (req, res) => {
-    const payload = req.body || {};
-    const task = await videoTasks.get(req.params.id);
-    const input = await videoTasks.dewatermarkInput(req.params.id, payload);
-    if (!input.outputPath) {
-      input.outputPath = path.join(PROJECT_ROOT, 'doubao_output', `${task.taskKey}_clean.mp4`);
-    }
-    const result = await videoDewatermark.run(input);
-    res.json({ ok: true, task: await videoTasks.applyDewatermark(req.params.id, result), dewatermark: result });
+  asyncRoute(async (_req, res) => {
+    return res.status(410).json({ ok: false, error: '纯画布链路已原生输出无水印视频，已禁用本机跨 IP 手动去水印请求' });
   }),
 );
 
@@ -2484,7 +2413,17 @@ app.post(
 app.post(
   '/api/video-tasks/:id/cancel',
   asyncRoute(async (req, res) => {
-    videoGenerator.cancel(req.params.id); // 有生成进程在跑则先杀掉
+    const before = await videoTasks.get(req.params.id).catch(() => null);
+    videoGenerator.cancel(req.params.id); // 若在本机则直接终止
+    if (before?.assignedNodeId && clusterManager && String(before.assignedNodeId) !== String(clusterManager.nodeId)) {
+      clusterManager.dispatchRemoteCommand({
+        targetNodeId: before.assignedNodeId,
+        accountId: String(req.params.id),
+        action: 'cancel_video_task',
+        payload: { taskId: req.params.id },
+        waitMs: 8_000,
+      }).catch(() => {});
+    }
     const { reason } = req.body || {};
     res.json({ ok: true, task: await videoTasks.cancel(req.params.id, reason) });
   }),
@@ -2493,6 +2432,10 @@ app.post(
 app.delete(
   '/api/video-tasks/:id',
   asyncRoute(async (req, res) => {
+    const cur = await videoTasks.get(req.params.id).catch(() => null);
+    if (cur && ['running', 'queued'].includes(cur.status)) {
+      return res.status(400).json({ ok: false, error: '任务正在运行或排队中，请先点击「取消」终止任务后再删除' });
+    }
     res.json({ ok: true, ...(await videoTasks.remove(req.params.id)) });
   }),
 );
@@ -2575,113 +2518,32 @@ app.get(
   }),
 );
 
-// 批量保活：拟人错峰限流（单次上限 10~15 个，按临期优先排序，号间随机 4~8s 停顿 + 连续 3 次失败熔断）
+// 全量批量保活接口已下线（由各云服务器后台低频温和自动续期维护）
 app.post(
   '/api/accounts/keepalive-all',
-  asyncRoute(async (req, res) => {
-    const results = [];
-    const allAccounts = accountStore.accounts || [];
-    const maxBatch = Math.min(15, Math.max(1, Number(req.body?.limit) || 10));
-    const eligibleTargets = allAccounts
-      .filter((a) => a && !a.invalid && !a.disabled && isSmsKeepaliveAccount(a, accountInspector))
-      .sort((a, b) => Number(a.nextDueAt || 0) - Number(b.nextDueAt || 0));
-    const targets = eligibleTargets.slice(0, maxBatch);
-    let consecutiveFails = 0;
-    let circuitTripped = false;
-    for (let i = 0; i < targets.length; i += 1) {
-      const acc = targets[i];
-      if (i > 0) {
-        await new Promise((r) => setTimeout(r, 4000 + Math.floor(Math.random() * 4000)));
-      }
-      const logs = [];
-      try {
-        const status = await executeOnBoundNode(acc, 'keepalive', {}, () =>
-          accountStore.keepalive(acc.id, {
-            log: (line) => logs.push(line),
-          }),
-        );
-        consecutiveFails = 0;
-        const innerStatus = status?.status || status;
-        results.push({
-          id: acc.id,
-          name: acc.name,
-          ok: true,
-          statusText: innerStatus?.sessionValid !== false ? '[OK]' : '[失效]',
-          sessionIdTail: innerStatus?.sessionIdTail || '',
-          logs: (status?.logs || logs).slice(-20),
-        });
-      } catch (err) {
-        consecutiveFails += 1;
-        results.push({
-          id: acc.id,
-          name: acc.name,
-          ok: false,
-          statusText: '[异常]',
-          message: err.message,
-          logs: logs.slice(-20),
-        });
-        if (consecutiveFails >= 3) {
-          circuitTripped = true;
-          break;
-        }
-      }
-    }
-    res.json({
-      ok: true,
-      summary: {
-        total: results.length,
-        eligibleTotal: eligibleTargets.length,
-        batchLimit: maxBatch,
-        circuitTripped,
-        success: results.filter((r) => r.ok).length,
-        failed: results.filter((r) => !r.ok).length,
-        skipped: allAccounts.length - results.length,
-      },
-      results,
+  asyncRoute(async (_req, res) => {
+    return res.status(410).json({
+      ok: false,
+      error: '全量手动保活接口已下线，避免同 IP 突发批量请求；各云服务器后台已自动按临期窗口低频温和续期',
     });
   }),
 );
 
-// 导入账号：支持 Cookie 串 / 逐行 / JSON（与桌面版导入一致）
 app.post(
   '/api/db/import',
-  asyncRoute(async (req, res) => {
-    const { text, name } = req.body || {};
-    const logs = [];
-    let imported = 0;
-    let merged = 0;
-    let skipped = 0;
-    for (const rawLine of String(text || '').split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      let cookies = null;
-      if (line.startsWith('{')) {
-        try { cookies = JSON.parse(line); } catch { cookies = null; }
-      } else if (line.includes('=')) {
-        cookies = {};
-        for (const part of line.split(';')) {
-          const eq = part.indexOf('=');
-          if (eq > 0) cookies[part.slice(0, eq).trim()] = part.slice(eq + 1).trim();
-        }
-      }
-      if (!cookies || !cookies.sessionid) { skipped += 1; logs.push(`[导入] 跳过 1 段（无 sessionid）`); continue; }
-      const file = `doubao_import_${Date.now()}_${imported + merged}.json`;
-      await fsp.writeFile(path.join(cookieDir, file), `${JSON.stringify(cookies, null, 2)}\n`, 'utf8');
-      const result = await accountStore.importCookies(cookies, { name: name || '导入账号', cookieFile: file });
-      // importCookies 内部已直接落库（SQLite 唯一事实源），不再二次写 DB
-      if (result.merged) merged += 1; else imported += 1;
-    }
-    logs.push(`[导入] 导入完成：新增 ${imported}，合并 ${merged}，跳过 ${skipped}`);
-    res.json({ ok: true, imported, merged, skipped, logs });
+  asyncRoute(async (_req, res) => {
+    return res.status(410).json({
+      ok: false,
+      error: '本地直接导入 Cookie 接口已下线（防止无归属节点或跨 IP 验活），请通过「清单接码（5 槽并行）」在目标云服务器入库',
+    });
   }),
 );
 
-// ---------------- 目录批量 CK 导入（扫描目录 + 逐条验活 + 批量入库） ----------------
-// 每条 CK 独立 profile 验活，串行低并发，验活完立即用完即关；进度写盘可轮询。
-app.post('/api/db/import-dir/start', (req, res) => {
-  const { dir, files } = req.body || {};
-  const result = dirImport.startImport({ dir, files, accountStore });
-  res.json(result);
+app.post('/api/db/import-dir/start', (_req, res) => {
+  return res.status(410).json({
+    ok: false,
+    error: '本地目录批量导入已下线（防止本机 IP 连续开浏览器验活及覆盖数据库），请通过「清单接码（5 槽并行）」在目标云服务器入库',
+  });
 });
 
 app.get('/api/db/import-dir/progress', (_req, res) => {
@@ -2713,8 +2575,6 @@ app.get('/api/proxy-settings', (_req, res) => {
 
 app.post('/api/proxy-settings', asyncRoute(async (req, res) => {
   const config = await proxyPool.updateConfig(req.body || {});
-  // 代理变化后重建共享浏览器实例，让登录/保活通道下次启动即用新代理
-  await browserTransportMod.resetSharedTransports();
   res.json({ ok: true, config });
 }));
 
@@ -2728,17 +2588,13 @@ app.post('/api/accounts/:id/inspect', asyncRoute(async (req, res) => {
   const id = String(req.params.id || '').trim();
   const acc = (accountStore.accounts || []).find((a) => a.id === id);
   if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
-  let profile;
-  if (clusterManager.config.strictNodeBinding && acc.boundNodeId && acc.boundNodeId !== clusterManager.nodeId) {
-    const remote = await clusterManager.dispatchRemoteCommand({
-      targetNodeId: acc.boundNodeId,
-      accountId: acc.id,
-      action: 'inspect',
-    });
-    profile = remote?.profile || accountInspector.getProfile(acc.id);
-  } else {
-    profile = await accountInspector.inspectAccount(acc);
+  if (acc.createdAt && (Date.now() - Number(acc.createdAt)) < 95 * 60_000) {
+    return res.status(400).json({ ok: false, error: '该新号正处于入库 95 分钟静默保护期内，暂不发起检测请求' });
   }
+  const out = await executeOnBoundNode(acc, 'inspect', {}, async () => ({
+    profile: await accountInspector.inspectAccount(acc),
+  }));
+  const profile = out?.profile || accountInspector.getProfile(acc.id);
   const account = accountStore.list().find((a) => a.id === acc.id) || null;
   res.json({ ok: true, profile, account });
 }));
@@ -2866,6 +2722,9 @@ app.get('/api/system/protocol-check', asyncRoute(async (_req, res) => {
 }));
 
 app.post('/api/system/protocol-check', asyncRoute(async (req, res) => {
+  if (clusterManager && (clusterManager.isConsoleOnly || !clusterManager.isEnabled())) {
+    return res.status(403).json({ ok: false, error: '纯管理控制台不直接探测豆包协议，由主调度云服务器定时静默监测' });
+  }
   const resetBaseline = Boolean(req.body?.resetBaseline);
   const probe = await protocolMonitor.probePublicVersion({ resetBaseline });
   res.json({ ...protocolMonitor.getStatus(), probe });
@@ -2876,7 +2735,7 @@ let _accountsQuotaCache = { at: 0, quotaById: new Map(), blocks: {} };
 app.get('/api/accounts/list', asyncRoute(async (req, res) => {
   const now = Date.now();
   const page = Math.max(1, Number(req.query.page) || 1);
-  const pageSize = Math.min(50, Math.max(5, Number(req.query.pageSize) || 20));
+  const pageSize = Math.min(200, Math.max(5, Number(req.query.pageSize) || 20));
   const kw = String(req.query.q || '').trim().toLowerCase();
   const kind = String(req.query.kind || '').trim(); // doubao | lark | vip | discount
   const session = String(req.query.session || '').trim(); // valid | invalid
@@ -2980,6 +2839,17 @@ app.get('/api/accounts/list', asyncRoute(async (req, res) => {
 
   const total = items.length;
   const start = (page - 1) * pageSize;
+  const enabledValidAll = all.filter((a) => !a.invalid && !a.disabled);
+  const warmingUpTotal = enabledValidAll.filter((a) => {
+    const w = accountNurture.getWarmupInfo(a, now);
+    const reb = healthTracker.getRebindProtectUntil ? healthTracker.getRebindProtectUntil(a.id) > now : false;
+    return Boolean(w?.warmingUp || reb);
+  }).length;
+  const coolingTotal = enabledValidAll.filter((a) => {
+    const blk = blocks[String(a.accId || a.userId || a.id)];
+    const rsk = accountNurture.isRiskCooldownPending ? accountNurture.isRiskCooldownPending(a.id, now) : false;
+    return Boolean((blk && Number(blk.blockedUntil || 0) > now) || rsk);
+  }).length;
   res.json({
     ok: true,
     total,
@@ -2987,10 +2857,12 @@ app.get('/api/accounts/list', asyncRoute(async (req, res) => {
     pageSize,
     summary: {
       total: all.length,
-      valid: all.filter((a) => !a.invalid && !a.disabled).length,
+      valid: enabledValidAll.length,
       disabled: all.filter((a) => a.disabled).length,
-      vip: all.filter((a) => !a.disabled && accountInspector.getProfile(a.id)?.isVip).length,
-      discount: all.filter((a) => !a.disabled && accountInspector.getProfile(a.id)?.hasDiscount).length,
+      vip: enabledValidAll.filter((a) => accountInspector.getProfile(a.id)?.isVip).length,
+      discount: enabledValidAll.filter((a) => accountInspector.getProfile(a.id)?.hasDiscount).length,
+      warmingUp: warmingUpTotal,
+      cooling: coolingTotal,
     },
     items: items.slice(start, start + pageSize),
   });
@@ -3097,7 +2969,18 @@ app.patch('/api/cluster/nodes/:nodeId', asyncRoute(async (req, res) => {
   const nodeId = String(req.params.nodeId || '').trim();
   const existing = await db.getClusterNode(nodeId);
   if (!existing) return res.status(404).json({ ok: false, error: '节点不存在' });
-  const updated = await db.updateClusterNode(nodeId, req.body || {});
+  const isConsole = nodeId.toLowerCase().startsWith('desktop-') || String(existing.nodeName || '').toLowerCase().startsWith('desktop-');
+  const patch = { ...(req.body || {}) };
+  if (isConsole && patch.enabled === true) {
+    return res.status(400).json({ ok: false, error: `节点「${existing.nodeName}」为纯管理控制台，已锁定禁止开启账号执行权限` });
+  }
+  if (patch.maxAccounts !== undefined) {
+    patch.maxAccounts = Math.max(1, Math.min(251, Math.round(Number(patch.maxAccounts) || 251)));
+  }
+  if (patch.maxConcurrency !== undefined) {
+    patch.maxConcurrency = Math.max(1, Math.min(10, Math.round(Number(patch.maxConcurrency) || 8)));
+  }
+  const updated = await db.updateClusterNode(nodeId, patch);
   if (nodeId === clusterManager.nodeId) {
     clusterManager.selfNode = updated;
     if (updated.nodeName) clusterManager.nodeName = updated.nodeName;
@@ -3142,8 +3025,8 @@ app.post('/api/accounts/:id/bind-node', asyncRoute(async (req, res) => {
   acc.homeNodeId = info.nodeId;
   acc.homeNodeName = info.nodeName;
   acc.failoverActive = false;
-  const protectMin = Number(clusterManager.config?.rebindProtectMinutes ?? 30);
-  if (prevNode && prevNode !== info.nodeId && protectMin > 0) {
+  const protectMin = Math.max(15, Number(clusterManager.config?.rebindProtectMinutes ?? 30));
+  if (prevNode !== info.nodeId && protectMin > 0) {
     await healthTracker.setRebindProtect(acc.id, Date.now() + protectMin * 60_000);
   }
   res.json({ ok: true, accountId: acc.id, boundNodeId: info.nodeId, boundNodeName: info.nodeName });
@@ -3157,20 +3040,26 @@ app.post('/api/accounts/batch-bind-node', asyncRoute(async (req, res) => {
 
   const node = await db.getClusterNode(targetNodeId);
   if (!node) return res.status(404).json({ ok: false, error: '目标服务器节点不存在' });
-  if (!node.enabled) {
-    return res.status(400).json({ ok: false, error: `节点「${node.nodeName}」尚未启用，禁止换绑入号` });
+  const isConsole = targetNodeId.toLowerCase().startsWith('desktop-') || String(node.nodeName || '').toLowerCase().startsWith('desktop-');
+  if (isConsole || !node.enabled) {
+    return res.status(400).json({ ok: false, error: `节点「${node.nodeName}」未启用或为纯管理控制台，禁止换绑入号` });
+  }
+  const timeoutMs = (clusterManager.config.heartbeatTimeoutSec || 45) * 1000;
+  const isOnline = node.lastHeartbeatAt > 0 && (Date.now() - node.lastHeartbeatAt) <= timeoutMs;
+  if (!isOnline || node.status === 'draining') {
+    return res.status(400).json({ ok: false, error: `节点「${node.nodeName}」当前离线或处于排空维护中，禁止换绑入号` });
   }
   const currentCount = await db.countBoundAccountsByNode(targetNodeId);
   const targets = (accountStore.accounts || []).filter((a) => ids.includes(String(a.id)));
-  const incomingNew = targets.filter((a) => String(a.boundNodeId || '') !== targetNodeId).length;
-  if (currentCount + incomingNew > node.maxAccounts) {
+  const incomingActiveNew = targets.filter((a) => !a.disabled && !a.invalid && String(a.boundNodeId || '') !== targetNodeId).length;
+  if (currentCount + incomingActiveNew > node.maxAccounts) {
     return res.status(400).json({
       ok: false,
-      error: `目标节点「${node.nodeName}」剩余名额不足（当前 ${currentCount}/${node.maxAccounts}，本次新增 ${incomingNew} 个）`,
+      error: `目标节点「${node.nodeName}」剩余名额不足（当前 ${currentCount}/${node.maxAccounts}，本次新增启用号 ${incomingActiveNew} 个）`,
     });
   }
   const now = Date.now();
-  const protectMin = Number(clusterManager.config?.rebindProtectMinutes ?? 30);
+  const protectMin = Math.max(15, Number(clusterManager.config?.rebindProtectMinutes ?? 30));
   for (const acc of targets) {
     const prevNode = String(acc.boundNodeId || '');
     await db.setDoubaoAccountNode(acc.id, node.nodeId, node.nodeName, { isFailover: false });
@@ -3180,7 +3069,7 @@ app.post('/api/accounts/batch-bind-node', asyncRoute(async (req, res) => {
     acc.homeNodeId = node.nodeId;
     acc.homeNodeName = node.nodeName;
     acc.failoverActive = false;
-    if (prevNode && prevNode !== node.nodeId && protectMin > 0) {
+    if (prevNode !== node.nodeId && protectMin > 0) {
       await healthTracker.setRebindProtect(acc.id, now + protectMin * 60_000);
     }
   }
@@ -3190,10 +3079,24 @@ app.post('/api/accounts/batch-bind-node', asyncRoute(async (req, res) => {
 
 app.post('/api/accounts/inspect-all', asyncRoute(async (req, res) => {
   const reqIds = Array.isArray(req.body?.ids) ? req.body.ids.map(String).filter(Boolean) : [];
-  const idSet = reqIds.length ? new Set(reqIds) : null;
+  if (!reqIds.length) {
+    return res.status(400).json({
+      ok: false,
+      error: '全池无差别巡检已禁用（防止同 IP 突发批量请求），请勾选不超过 5 个指定账号再重扫',
+    });
+  }
+  if (reqIds.length > 5) {
+    return res.status(400).json({
+      ok: false,
+      error: `单次手动重扫最多允许勾选 5 个账号（当前勾选了 ${reqIds.length} 个），其余账号请交由后台自动低频巡检`,
+    });
+  }
+  const idSet = new Set(reqIds);
+  const now = Date.now();
   const list = (accountStore.accounts || []).filter((a) => (
     a && a.cookies && a.cookies.sessionid && !a.invalid && !a.disabled
-    && (!idSet || idSet.has(String(a.id)))
+    && idSet.has(String(a.id))
+    && (!a.createdAt || (now - Number(a.createdAt)) >= 95 * 60_000)
   ));
   const results = [];
   let doubaoCount = 0;
@@ -3217,7 +3120,7 @@ app.post('/api/accounts/inspect-all', asyncRoute(async (req, res) => {
       failedCount += 1;
       results.push({ id: acc.id, name: acc.name, ok: false, error: e.message });
     }
-    if (i < list.length - 1) await new Promise((r) => setTimeout(r, 2500 + Math.floor(Math.random() * 2500)));
+    if (i < list.length - 1) await new Promise((r) => setTimeout(r, 10_000 + Math.floor(Math.random() * 5_000)));
   }
   _accountsQuotaCache.at = 0;
   res.json({
@@ -3242,60 +3145,18 @@ app.get('/api/nurture/status', asyncRoute(async (_req, res) => {
   res.json({ ok: true, ...accountNurture.getStatus() });
 }));
 
-app.post('/api/nurture/config', asyncRoute(async (req, res) => {
-  const config = await accountNurture.updateConfig(req.body || {});
-  res.json({ ok: true, config, status: accountNurture.getStatus() });
+app.post('/api/nurture/config', asyncRoute(async (_req, res) => {
+  return res.status(403).json({
+    ok: false,
+    error: '纯画布零对话防风控路线已硬锁，禁止开启后台对话闲聊',
+  });
 }));
 
-app.post('/api/nurture/run-now', asyncRoute(async (req, res) => {
-  if (!accountNurture.config.enabled) {
-    return res.status(400).json({
-      ok: false,
-      error: '纯画布模式下已关闭对话养号，防止触发机房 /chat/completion 对话风控（如需执行请先开启养号开关）',
-    });
-  }
-  const { id, ids, limit = 5, prompt = '' } = req.body || {};
-  if (id) {
-    const acc = (accountStore.accounts || []).find((a) => String(a.id) === String(id));
-    if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
-    const result = await executeOnBoundNode(acc, 'nurture', { prompt }, () =>
-      accountNurture.nurtureAccount(acc, { reason: 'manual', prompt }),
-    );
-    return res.json({ ok: true, result, status: accountNurture.getStatus() });
-  }
-  const reqIds = Array.isArray(ids) ? ids.map(String).filter(Boolean) : [];
-  if (reqIds.length) {
-    const idSet = new Set(reqIds);
-    const targets = (accountStore.accounts || []).filter(
-      (a) => a && !a.invalid && !a.disabled && a.cookies?.sessionid && idSet.has(String(a.id)),
-    );
-    const results = [];
-    for (let i = 0; i < targets.length; i += 1) {
-      const acc = targets[i];
-      try {
-        const r = await executeOnBoundNode(acc, 'nurture', { prompt }, () =>
-          accountNurture.nurtureAccount(acc, { reason: 'manual', prompt }),
-        );
-        results.push(r);
-      } catch (e) {
-        results.push({ id: acc.id, name: acc.name || acc.id, ok: false, risk: false, error: e.message });
-      }
-      if (i < targets.length - 1) {
-        await new Promise((resolve) => setTimeout(resolve, 4000 + Math.floor(Math.random() * 4000)));
-      }
-    }
-    return res.json({
-      ok: true,
-      skipped: false,
-      total: results.length,
-      okCount: results.filter((r) => r && r.ok).length,
-      riskCount: results.filter((r) => r && r.risk).length,
-      results,
-      status: accountNurture.getStatus(),
-    });
-  }
-  const round = await accountNurture.runDailyRound({ force: true, limit: Number(limit) || 5 });
-  res.json({ ok: true, ...round, status: accountNurture.getStatus() });
+app.post('/api/nurture/run-now', asyncRoute(async (_req, res) => {
+  return res.status(410).json({
+    ok: false,
+    error: '纯画布零对话模式下已永久下线手动闲聊接口',
+  });
 }));
 
 // ---------------- 清理执行池死信任务 ----------------
@@ -3316,7 +3177,7 @@ app.post('/api/system/clear-dead', asyncRoute(async (_req, res) => {
 }));
 
 // ---------------- 系统统一健康检查（主服务 / 执行器 / 签名服务 / 代理池 / 配额） ----------------
-app.get('/api/system/health', asyncRoute(async (_req, res) => {
+app.get('/api/system/health', asyncRoute(async (req, res) => {
   const net = require('node:net');
   const genTmp = path.join(PROJECT_ROOT, 'doubao_output', '.gen');
   const hbPath = path.join(genTmp, 'exec-pool-heartbeat.json');
@@ -3397,7 +3258,19 @@ app.get('/api/system/health', asyncRoute(async (_req, res) => {
   }
   alerts.push(...protocolMonitor.getAlerts());
 
-  const overallOk = execPool.ok && signServer.ok;
+  const overallOk = clusterManager.isConsoleOnly ? true : (execPool.ok && signServer.ok);
+  // 未登录外部请求仅返回基础存活状态，严禁向公网泄露手机号、特惠账号清单与服务器公网 IP
+  if (!req.authUser) {
+    return res.json({
+      ok: true,
+      healthy: overallOk,
+      now: Date.now(),
+      server: { ok: true, uptimeSec: Math.round(process.uptime()) },
+      signServer: { ok: Boolean(signServer.ok), port: 3009, latencyMs: signServer.latencyMs || 0 },
+      execPool: { ok: Boolean(execPool.ok), selfTest: execPool.selfTest ? { ok: execPool.selfTest.ok, detail: execPool.selfTest.detail } : null },
+      alerts: [],
+    });
+  }
   res.json({
     ok: true,
     healthy: overallOk,

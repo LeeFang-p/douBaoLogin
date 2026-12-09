@@ -44,8 +44,10 @@ export default function ApiDocsPage() {
   });
 
   const baseUrl = window.location.origin;
+  const isLocalOrigin = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(baseUrl);
   const apiKey = infoQ.data?.apiKey || '';
   const maskedKey = apiKey ? `${apiKey.slice(0, 6)}••••••••${apiKey.slice(-4)}` : '加载中...';
+  const shownKeyInCurl = showKey ? (apiKey || '<API_KEY>') : (apiKey ? maskedKey : '<API_KEY>');
 
   const copyText = async (val, label = '内容') => {
     if (!val) return;
@@ -70,7 +72,7 @@ export default function ApiDocsPage() {
     }
   };
 
-  const curlModels = `curl -X GET "${baseUrl}/v1/models" \\\n  -H "Authorization: Bearer ${apiKey || '<API_KEY>'}"`;
+  const curlModels = `curl -X GET "${baseUrl}/v1/models" \\\n  -H "Authorization: Bearer ${shownKeyInCurl}"`;
 
   const modelsRes = JSON.stringify(
     {
@@ -103,7 +105,7 @@ export default function ApiDocsPage() {
     2,
   );
 
-  const curlCreate = `curl -X POST "${baseUrl}/v1/videos" \\\n  -H "Authorization: Bearer ${apiKey || '<API_KEY>'}" \\\n  -H "Content-Type: application/json" \\\n  -d '${createBody}'`;
+  const curlCreate = `curl -X POST "${baseUrl}/v1/videos" \\\n  -H "Authorization: Bearer ${shownKeyInCurl}" \\\n  -H "Content-Type: application/json" \\\n  -d '${createBody}'`;
 
   const createRes = JSON.stringify(
     {
@@ -127,7 +129,7 @@ export default function ApiDocsPage() {
     2,
   );
 
-  const curlQuery = `curl -X GET "${baseUrl}/v1/videos/task_140" \\\n  -H "Authorization: Bearer ${apiKey || '<API_KEY>'}"`;
+  const curlQuery = `curl -X GET "${baseUrl}/v1/videos/task_140" \\\n  -H "Authorization: Bearer ${shownKeyInCurl}"`;
 
   const querySuccessRes = JSON.stringify(
     {
@@ -199,11 +201,16 @@ export default function ApiDocsPage() {
 
         <Descriptions bordered size="small" column={1} style={{ marginBottom: 16 }}>
           <Descriptions.Item label="Base URL">
-            <Space>
+            <Space wrap>
               <Text code>{baseUrl}</Text>
               <Button size="small" icon={<CopyOutlined />} onClick={() => copyText(baseUrl, 'Base URL')}>
                 复制
               </Button>
+              {isLocalOrigin && (
+                <Text type="warning" style={{ fontSize: 12 }}>
+                  提示：外部 New API 服务器接入时，请将 127.0.0.1 替换为任意在线云节点公网地址（如 http://47.93.200.247:3001）
+                </Text>
+              )}
             </Space>
           </Descriptions.Item>
           <Descriptions.Item label="API Key (Bearer)">

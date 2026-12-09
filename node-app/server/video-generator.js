@@ -246,7 +246,13 @@ class VideoGenerator {
 
   /** 主动触发（POST /:id/generate）：从当前阶段开始把任务推到 done。 */
   async startFrom(store, idOrKey, options = {}) {
+    if (this.clusterManager && (this.clusterManager.isConsoleOnly || !this.clusterManager.isEnabled())) {
+      throw new Error('当前节点为纯控制台或未启用，禁止在本机直接运行视频生成');
+    }
     const task = await store.get(idOrKey);
+    if (task.assignedNodeId && this.clusterManager && String(task.assignedNodeId) !== String(this.clusterManager.nodeId)) {
+      throw new Error(`该任务已分配给节点 ${task.assignedNodeId}，禁止跨节点直接执行`);
+    }
     if (['done', 'success'].includes(task.status)) {
       throw new Error('任务已完成，无需再生成');
     }
@@ -302,11 +308,9 @@ class VideoGenerator {
   #filterCandidates(task, all, options = {}) {
     const valid = (all || []).filter((a) => {
       if (!a || !a.cookies || !a.cookies.sessionid || a.invalid || a.disabled) return false;
-      if (!options.forceAccountId) {
-        const svid = String(a.cookies.s_v_web_id || '').trim();
-        if (!svid || /^verify_\d+$/.test(svid)) return false;
-      }
-      if (this.clusterManager && !options.forceAccountId && !this.clusterManager.isAccountOwnedBySelf(a)) {
+      const svid = String(a.cookies.s_v_web_id || '').trim();
+      if (!svid || /^verify_\d+$/.test(svid)) return false;
+      if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(a)) {
         return false;
       }
       if (this.nurture && !options.forceAccountId && this.nurture.isWarmingUp(a)) {
@@ -315,16 +319,18 @@ class VideoGenerator {
       if (this.nurture && !options.forceAccountId && this.nurture.isRiskCooldownPending && this.nurture.isRiskCooldownPending(a.id)) {
         return false;
       }
-      if (this.healthTracker && !options.forceAccountId) {
+      if (this.healthTracker) {
         const now = Date.now();
         if (this.healthTracker.getRebindProtectUntil(a.id) > now) return false;
-        if (this.healthTracker.isCanvasQuotaExhausted && this.healthTracker.isCanvasQuotaExhausted(a.id, now)) {
-          return false;
-        }
-        const minGapMs = Math.max(0, Number(this.clusterManager?.config?.perAccountMinGapSec) || 0) * 1000;
-        if (minGapMs > 0) {
-          const lastV = this.healthTracker.getLastVideoAt(a.id);
-          if (lastV > 0 && (now - lastV) < minGapMs) return false;
+        if (!options.forceAccountId) {
+          if (this.healthTracker.isCanvasQuotaExhausted && this.healthTracker.isCanvasQuotaExhausted(a.id, now)) {
+            return false;
+          }
+          const minGapMs = Math.max(0, Number(this.clusterManager?.config?.perAccountMinGapSec) || 0) * 1000;
+          if (minGapMs > 0) {
+            const lastV = this.healthTracker.getLastVideoAt(a.id);
+            if (lastV > 0 && (now - lastV) < minGapMs) return false;
+          }
         }
       }
       return true;

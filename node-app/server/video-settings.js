@@ -38,13 +38,13 @@ const DEFAULTS = Object.freeze({
 
 /** 归一化规则：整数区间 + 布尔 + 枚举；非法值回落到默认，避免脏数据把调度搞崩。 */
 const SPEC = {
-  maxSwitchAttempts: { min: 1, max: 30 },
+  maxSwitchAttempts: { min: 1, max: 8 },
   resourceWaitMinutes: { min: 1, max: 1440 },
-  accountCooldownMinutes: { min: 1, max: 10080 },
-  quotaCooldownMinutes: { min: 1, max: 1440 },
+  accountCooldownMinutes: { min: 15, max: 10080 },
+  quotaCooldownMinutes: { min: 5, max: 1440 },
   logLimit: { min: 10, max: 200 },
-  canvasDuration: { min: 1, max: 60 },
-  canvasPollIntervalSec: { min: 3, max: 120 },
+  canvasDuration: { min: 4, max: 15 },
+  canvasPollIntervalSec: { min: 8, max: 120 },
   canvasPollTimeoutSec: { min: 60, max: 3600 },
 };
 

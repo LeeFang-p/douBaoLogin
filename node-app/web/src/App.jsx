@@ -144,9 +144,8 @@ const VIEW_TITLE = {
   'video-tasks': '视频任务',
   accounts: '账号台账',
   subscriptions: '会员与特惠',
-  nurture: '养号与风控',
-  login: '账号入池',
-  batch: '批量接码',
+  nurture: '冷却与风控',
+  batch: '云端批量接码',
   'cluster-nodes': '节点管理',
   'cluster-commands': '跨机指令',
   'settings-cluster': '集群与调度',
@@ -369,12 +368,13 @@ function MainWorkspace({ authUser, onLogout }) {
   const [view, setView] = useState(() => {
     // 支持 #video-tasks 之类的深链，刷新后停留在当前视图
     const hash = window.location.hash.replace('#', '');
-    // 旧书签 #records 已并入账号台账，直接落到 accounts
+    // 旧书签 #records 已并入账号台账；旧单机 #login 已统一收敛至云端清单接码 #batch
     if (hash === 'records') return 'accounts';
+    if (hash === 'login') return 'batch';
     return [
       'dashboard', 'video-tasks', 'accounts', 'subscriptions', 'nurture',
-      'login', 'batch', 'cluster-nodes', 'cluster-commands',
-      'settings-cluster', 'settings', 'proxy',
+      'batch', 'cluster-nodes', 'cluster-commands',
+      'settings-cluster', 'settings', 'proxy', 'api-docs',
     ].includes(hash) ? hash : 'dashboard';
   });
 
@@ -461,23 +461,6 @@ function MainWorkspace({ authUser, onLogout }) {
   };
 
   useEffect(() => {
-    loadSession();
-    loadAccounts();
-    loadAccountMeta();
-  }, []);
-
-  // 账号列表页 15 秒轮询：自动保活由服务端错峰执行，这里反映其最新状态
-  useEffect(() => {
-    if (view !== 'accounts') return undefined;
-    const timer = setInterval(() => {
-      loadAccounts();
-      loadSession();
-    }, 15000);
-    return () => clearInterval(timer);
-  }, [view]);
-
-  useEffect(() => {
-    if (view === 'proxy') loadProxy();
     if (view === 'settings') loadVideoSettings();
   }, [view]);
 
@@ -629,65 +612,10 @@ function MainWorkspace({ authUser, onLogout }) {
   };
 
   useEffect(() => {
-    // 账号台账要展示登录方式/最近登录，进账号页时一并拉登录流水
-    if (view === 'accounts' || view === 'records') loadRecords();
-  }, [view]);
-
-  // ---- 目录批量 CK 导入：进行中 1.5s 轮询进度 ----
-  useEffect(() => {
-    let stopped = false;
-    const tick = async () => {
-      try {
-        const res = await fetch('/api/db/import-dir/progress');
-        const data = await res.json();
-        if (stopped) return;
-        setDirImp(data);
-        if (data && !data.running) {
-          setDirImpBusy(false);
-          const batchKey = `${data.startedAt || 0}:${data.finishedAt || 0}`;
-          if (
-            data.finishedAt &&
-            data.startedAt &&
-            data.finishedAt >= data.startedAt &&
-            dirImpNotifiedRef.current !== batchKey &&
-            dirImpStartedHereRef.current
-          ) {
-            dirImpNotifiedRef.current = batchKey;
-            dirImpStartedHereRef.current = false;
-            message.success(
-              `CK 导入完成：新增 ${data.valid || 0}，合并 ${data.dup || 0}，失效 ${data.invalid || 0}，跳过 ${data.noSession || 0}`,
-            );
-            loadOverview();
-          }
-        }
-      } catch {
-        /* 服务未启动时静默 */
-      }
-    };
-    tick();
-    // 空闲时只做一次状态同步；运行中才快速轮询，避免历史完成记录被反复弹提示。
-    const timer = dirImpBusy ? setInterval(tick, 1500) : null;
-    return () => {
-      stopped = true;
-      if (timer) clearInterval(timer);
-    };
-  }, [dirImpBusy]);
-
-  // ---- MainForm 同款逻辑 ----
-
-  useEffect(() => {
     if (!mfCountdown) return undefined;
     const timer = setTimeout(() => setMfCountdown((n) => n - 1), 1000);
     return () => clearTimeout(timer);
   }, [mfCountdown]);
-
-  // 账号总览：批量页 8 秒轮询，其余视图静止
-  useEffect(() => {
-    if (view !== 'batch') return undefined;
-    loadOverview();
-    const timer = setInterval(loadOverview, 8000);
-    return () => clearInterval(timer);
-  }, [view]);
 
   const loadOverview = async () => {
     try {
@@ -943,28 +871,7 @@ function MainWorkspace({ authUser, onLogout }) {
     }
   };
 
-  // 批量授权进行中：2.5s 轮询进度；结束时刷新台账
-  useEffect(() => {
-    loadFbBatch();
-  }, [loadFbBatch]);
-  useEffect(() => {
-    if (fbBatch?.running) {
-      fbTimerRef.current = setInterval(() => {
-        loadFbBatch().then((d) => {
-          if (d && !d.running) {
-            clearInterval(fbTimerRef.current);
-            fbTimerRef.current = null;
-            loadLedger();
-            message.success(
-              `批量授权完成：成功 ${d.success} / 失败 ${d.failed} / 跳过 ${d.skipped}`,
-            );
-          }
-        });
-      }, 2500);
-      return () => clearInterval(fbTimerRef.current);
-    }
-    return undefined;
-  }, [fbBatch?.running, loadFbBatch]);
+  // 历史飞书批量授权轮询已随单机链路停用，不在主界面挂载请求
 
   /** 单个账号：设置（或检测）去水印 + 合规承诺。 */
   const onWatermarkApply = async (id, check = false) => {
@@ -1588,11 +1495,7 @@ function MainWorkspace({ authUser, onLogout }) {
     } catch { /* ignore */ }
   };
 
-  useEffect(() => {
-    loadSysHealth();
-    const t = setInterval(loadSysHealth, 60_000);
-    return () => clearInterval(t);
-  }, []);
+  // 旧版 /api/system/health 与 /api/ledger 轮询已由 DashboardPage / AccountsPage 精简接口接管
 
   const onRunNurtureAll = async () => {
     setNurtureBusy(true);
@@ -1750,13 +1653,13 @@ function MainWorkspace({ authUser, onLogout }) {
     setLedgerPage(1);
   }, [ledgerSearch, ledgerPlatform, ledgerMethod, ledgerWatermark, ledgerHasPhone, ledgerSession, ledgerSource, phoneFilter]);
 
-  // 统一分页查询入口：260ms 防抖，搜索连续输入只发最后一次请求；
-  // 页码 / 页大小 / 筛选变化都会经过这里重新查询
+  // 仅当旧台账视图激活时才触发查询（默认各子视图使用独立精简接口）
   useEffect(() => {
+    if (view !== 'legacy-ledger') return undefined;
     const t = setTimeout(() => { loadLedger(); }, 260);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ledgerPage, ledgerPageSize, ledgerPlatform, ledgerMethod, ledgerWatermark, ledgerHasPhone, ledgerSession, ledgerSource, phoneFilter, ledgerSearch, ledgerTick]);
+  }, [view, ledgerPage, ledgerPageSize, ledgerPlatform, ledgerMethod, ledgerWatermark, ledgerHasPhone, ledgerSession, ledgerSource, phoneFilter, ledgerSearch, ledgerTick]);
 
   return (
     <Layout className="app-layout">
@@ -1791,25 +1694,23 @@ function MainWorkspace({ authUser, onLogout }) {
         </div>
         {collapsed ? (
           <nav className="rail-nav" aria-label="主导航">
-            <Tooltip title="登录会话" placement="right">
-              <button type="button" className={`rail-item ${view === 'login' ? 'active' : ''}`} onClick={() => setView('login')}>
-                <LoginOutlined />
+            <Tooltip title="总览看板" placement="right">
+              <button type="button" className={`rail-item ${view === 'dashboard' ? 'active' : ''}`} onClick={() => setView('dashboard')}>
+                <DashboardOutlined />
               </button>
             </Tooltip>
-            {/* 批量接码入口已按需求下线（飞书链路），代码保留可随时恢复
-            <Tooltip title="批量接码" placement="right">
+            <Tooltip title="云端批量接码" placement="right">
               <button type="button" className={`rail-item ${view === 'batch' ? 'active' : ''}`} onClick={() => setView('batch')}>
                 <ThunderboltOutlined />
               </button>
             </Tooltip>
-            */}
             <span className="rail-divider" aria-hidden="true" />
             <Tooltip title="视频任务" placement="right">
               <button type="button" className={`rail-item ${view === 'video-tasks' ? 'active' : ''}`} onClick={() => setView('video-tasks')}>
                 <VideoCameraOutlined />
               </button>
             </Tooltip>
-            <Tooltip title="账号列表" placement="right">
+            <Tooltip title="账号台账" placement="right">
               <button type="button" className={`rail-item ${view === 'accounts' ? 'active' : ''}`} onClick={() => setView('accounts')}>
                 <TeamOutlined />
               </button>
@@ -1850,9 +1751,8 @@ function MainWorkspace({ authUser, onLogout }) {
               children: [
                 { key: 'accounts', label: '账号台账' },
                 { key: 'subscriptions', label: '会员与特惠' },
-                { key: 'nurture', label: '养号与风控' },
-                { key: 'login', label: '账号入池' },
-                { key: 'batch', label: '批量接码' },
+                { key: 'nurture', label: '冷却与风控' },
+                { key: 'batch', label: '云端批量接码' },
               ],
             },
             {
@@ -1882,8 +1782,8 @@ function MainWorkspace({ authUser, onLogout }) {
           <span className="live-dot" aria-hidden="true" />
           {!collapsed && (
             <span className="foot-text">
-              自动保活巡检中
-              <span className="foot-ver">v2.0</span>
+              零打扰保号调度中
+              <span className="foot-ver">v2.1</span>
             </span>
           )}
         </div>
@@ -1896,14 +1796,17 @@ function MainWorkspace({ authUser, onLogout }) {
             <span className="top-nav-title">{VIEW_TITLE[view] || '工作台'}</span>
           </div>
           <nav className="top-nav-links" aria-label="快捷入口">
-            <button type="button" className={`top-nav-link${view === 'login' ? ' active' : ''}`} onClick={() => setView('login')}>
-              <LoginOutlined /><span>登录会话</span>
+            <button type="button" className={`top-nav-link${view === 'dashboard' ? ' active' : ''}`} onClick={() => setView('dashboard')}>
+              <DashboardOutlined /><span>总览看板</span>
             </button>
             <button type="button" className={`top-nav-link${view === 'video-tasks' ? ' active' : ''}`} onClick={() => setView('video-tasks')}>
               <VideoCameraOutlined /><span>视频任务</span>
             </button>
             <button type="button" className={`top-nav-link${view === 'accounts' ? ' active' : ''}`} onClick={() => setView('accounts')}>
-              <TeamOutlined /><span>账号列表</span>
+              <TeamOutlined /><span>账号台账</span>
+            </button>
+            <button type="button" className={`top-nav-link${view === 'batch' ? ' active' : ''}`} onClick={() => setView('batch')}>
+              <ThunderboltOutlined /><span>批量接码</span>
             </button>
             <button type="button" className={`top-nav-link${view === 'proxy' ? ' active' : ''}`} onClick={() => setView('proxy')}>
               <ApiOutlined /><span>代理设置</span>
@@ -2471,114 +2374,6 @@ function MainWorkspace({ authUser, onLogout }) {
           ) : view === 'proxy' ? (
             <div className="view-enter" key="view-proxy">
               <ProxyPoolsPanel />
-              <section className="card span-2">
-                <SectionHeader icon={<ApiOutlined />} title="IP 代理（易代理 ydaili.cn 等）" />
-
-                <Form
-                  form={proxyForm}
-                  layout="vertical"
-                  onFinish={saveProxy}
-                  disabled={proxyBusy === 'save'}
-                  className="proxy-form"
-                >
-                  <div className="advanced-grid">
-                    <Form.Item label="启用代理" name="enabled" valuePropName="checked" className="grid-item">
-                      <Switch />
-                    </Form.Item>
-                    <Form.Item label="接入方式" name="mode" className="grid-item">
-                      <Segmented
-                        options={[
-                          { label: '固定地址', value: 'fixed' },
-                          { label: 'API 提取', value: 'api' },
-                        ]}
-                      />
-                    </Form.Item>
-                    <Form.Item
-                      noStyle
-                      shouldUpdate={(p, c) => p.mode !== c.mode || p.enabled !== c.enabled}
-                    >
-                      {({ getFieldValue }) => {
-                        const mode = getFieldValue('mode');
-                        const enabled = getFieldValue('enabled');
-                        if (!enabled) {
-                          return <div className="grid-item" />;
-                        }
-                        if (mode === 'fixed') {
-                          return (
-                            <Form.Item
-                              label="代理地址"
-                              name="fixedProxy"
-                              className="grid-item"
-                              rules={[{ required: true, message: '填写 ip:port 或 http://ip:port' }]}
-                            >
-                              <Input placeholder="http://ip:port（可带账号密码 http://user:pass@ip:port）" allowClear />
-                            </Form.Item>
-                          );
-                        }
-                        return (
-                          <>
-                            <Form.Item
-                              label="API 提取链接"
-                              name="apiUrl"
-                              className="grid-item"
-                              rules={[{ required: true, message: '粘贴易代理生成的 API 提取链接' }]}
-                            >
-                              <Input placeholder="http://api.ydaili.cn/api/getip?..." allowClear />
-                            </Form.Item>
-                            <Form.Item label="刷新间隔（秒）" name="refreshSec" className="grid-item">
-                              <InputNumber min={30} max={3600} style={{ width: '100%' }} />
-                            </Form.Item>
-                            <Form.Item
-                              label="每次提取条数"
-                              name="extractCount"
-                              className="grid-item"
-                              tooltip="批量运行时自动按 ceil(并发/4) 提取 IP（如并发 30 → 8 个），此项仅作并发未知时的兜底值"
-                            >
-                              <InputNumber min={1} max={20} style={{ width: '100%' }} />
-                            </Form.Item>
-                          </>
-                        );
-                      }}
-                    </Form.Item>
-                  </div>
-
-                  <Space size={12} wrap>
-                    <Button type="primary" htmlType="submit" loading={proxyBusy === 'save'}>
-                      保存设置
-                    </Button>
-                    <Button loading={proxyBusy === 'test'} onClick={testProxy}>
-                      提取并测试
-                    </Button>
-                    {proxyConfig?.mode === 'api' && proxyConfig?.cacheCount ? (
-                      <Text type="secondary">代理池当前缓存 {proxyConfig.cacheCount} 个 IP</Text>
-                    ) : null}
-                    {proxyConfig?.cooldownSec > 0 ? (
-                      <Tag color="warning">API 不可达，直连冷却中 {proxyConfig.cooldownSec}s 后自动重试</Tag>
-                    ) : null}
-                  </Space>
-                </Form>
-
-                {proxyTest ? (
-                  <div style={{ marginTop: 16 }}>
-                    {proxyTest.ok ? (
-                      <Alert
-                        type="success"
-                        showIcon
-                        message={`代理可用 · 出口 IP ${proxyTest.exitIp} · 延迟 ${proxyTest.latencyMs}ms`}
-                        description={proxyTest.proxy ? <span className="mono small">经 {proxyTest.proxy}</span> : null}
-                      />
-                    ) : (
-                      <Alert type="error" showIcon message="代理不可用，本次请求将直连" description={proxyTest.error} />
-                    )}
-                  </div>
-                ) : (
-                  <div style={{ marginTop: 16 }}>
-                    <Text type="secondary" className="small">
-                      登录、注册、保活等上游请求在未单独填写代理时自动走这里；代理失效自动直连，不影响业务稳定性。
-                    </Text>
-                  </div>
-                )}
-              </section>
             </div>
           ) : view === 'dashboard' ? (
             <DashboardPage onNavigate={setView} />
@@ -2595,7 +2390,7 @@ function MainWorkspace({ authUser, onLogout }) {
           ) : view === 'settings-cluster' ? (
             <ClusterSettings key="settings-cluster" mode="config" />
           ) : view === 'accounts' ? (
-            <AccountsPage onOpenImport={() => setCkImportOpen(true)} />
+            <AccountsPage />
           ) : view === 'settings' ? (
             <div className="view-enter" key="view-settings">
               <section className="card span-2">
@@ -2621,9 +2416,9 @@ function MainWorkspace({ authUser, onLogout }) {
                       label="换号上限（次）"
                       name="maxSwitchAttempts"
                       className="grid-item"
-                      tooltip="生成失败后最多换几个账号尝试；耗尽即判任务失败。范围 1~30"
+                      tooltip="生成失败后最多换几个账号尝试；耗尽即判任务失败。安全范围 1~8"
                     >
-                      <InputNumber min={1} max={30} style={{ width: '100%' }} />
+                      <InputNumber min={1} max={8} style={{ width: '100%' }} />
                     </Form.Item>
                     <Form.Item
                       label="无资源等待（分钟）"
@@ -2634,20 +2429,20 @@ function MainWorkspace({ authUser, onLogout }) {
                       <InputNumber min={1} max={1440} style={{ width: '100%' }} />
                     </Form.Item>
                     <Form.Item
-                      label="账号冷却（分钟）"
+                      label="账号冷却（分钟，≥15）"
                       name="accountCooldownMinutes"
                       className="grid-item"
-                      tooltip="限流/风控类错误后该账号暂停调度的时长。范围 1~10080"
+                      tooltip="限流/风控类错误后该账号暂停调度的时长。安全范围 15~10080"
                     >
-                      <InputNumber min={1} max={10080} style={{ width: '100%' }} />
+                      <InputNumber min={15} max={10080} style={{ width: '100%' }} />
                     </Form.Item>
                     <Form.Item
-                      label="额度冷却（分钟）"
+                      label="额度冷却（分钟，≥5）"
                       name="quotaCooldownMinutes"
                       className="grid-item"
-                      tooltip="豆包回「额度已用完」时的冷却时长。额度按每天 2 条免费计算，不采信豆包原文里的「12月13日恢复」「本月额度」，所以只做短冷却后重试。范围 1~1440"
+                      tooltip="豆包回「额度已用完」时的冷却时长。额度按每天 2 条免费计算，做短冷却后重试。范围 5~1440"
                     >
-                      <InputNumber min={1} max={1440} style={{ width: '100%' }} />
+                      <InputNumber min={5} max={1440} style={{ width: '100%' }} />
                     </Form.Item>
                     <Form.Item
                       label="日志保留条数"
@@ -2701,17 +2496,22 @@ function MainWorkspace({ authUser, onLogout }) {
                       label="画布模型"
                       name="canvasModel"
                       className="grid-item"
-                      tooltip="提交参数 use_model，例如 seedance_v2.0"
+                      tooltip="提交参数 use_model"
                     >
-                      <Input placeholder="seedance_v2.0" />
+                      <Select
+                        options={[
+                          { value: 'seedance_v2.0', label: 'seedance_v2.0（Seedance 2.0 Fast 免费池）' },
+                          { value: 'seedance_v2.5', label: 'seedance_v2.5（Seedance 2.5 会员专供池）' },
+                        ]}
+                      />
                     </Form.Item>
                     <Form.Item
-                      label="时长（秒）"
+                      label="时长（秒，4~15）"
                       name="canvasDuration"
                       className="grid-item"
-                      tooltip="提交参数 video_param.duration。范围 1~60"
+                      tooltip="提交参数 video_param.duration。范围 4~15"
                     >
-                      <InputNumber min={1} max={60} style={{ width: '100%' }} />
+                      <InputNumber min={4} max={15} style={{ width: '100%' }} />
                     </Form.Item>
                     <Form.Item
                       label="比例"
@@ -2724,12 +2524,12 @@ function MainWorkspace({ authUser, onLogout }) {
                       />
                     </Form.Item>
                     <Form.Item
-                      label="轮询间隔（秒）"
+                      label="轮询间隔（秒，≥8）"
                       name="canvasPollIntervalSec"
                       className="grid-item"
-                      tooltip="画布没有独立进度接口，靠反复拉 doc/get 判断出片。范围 3~120"
+                      tooltip="画布靠拉 doc/get 判断出片，间隔过短易触发频控。安全范围 8~120"
                     >
-                      <InputNumber min={3} max={120} style={{ width: '100%' }} />
+                      <InputNumber min={8} max={120} style={{ width: '100%' }} />
                     </Form.Item>
                     <Form.Item
                       label="出片超时（秒）"

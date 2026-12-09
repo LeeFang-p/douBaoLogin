@@ -18,7 +18,7 @@ export default function ClusterCommandsPage() {
         <SectionHeader
           icon={<ApiOutlined />}
           title="跨机定向指令日志（dl_node_commands）"
-          desc="跨机器操作账号（重测/养号/去水印）通过共享 PG 下发目标绑定机本机 IP 执行，自动保留最近 7 天"
+          desc="跨机器操作（单号重测/去水印/取消在途任务/代理池测速）通过共享 PG 下发至目标节点本机执行，自动保留最近 7 天"
           action={
             <Button icon={<ReloadOutlined />} loading={q.isFetching} onClick={() => q.refetch()}>
               刷新

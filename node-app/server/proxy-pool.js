@@ -25,9 +25,7 @@ const DEFAULT_CONFIG = {
   ipMaxAgeSec: 90,      // 单条短效 IP 最长持有时长（秒，超时即使未满 4 号也主动弃用换新）
   extractCount: 8,      // API 模式：兜底提取条数（批量运行时按 ceil(并发/4) 自适应，见 #desiredExtractCount）
   probeUrl: 'https://myip.ipip.net', // 出口 IP 探测地址
-  // 🔴 2026-12-06：雨动 API 提取链接本机直连超时，必须经本机 Clash(7897) 才能访问。
-  // 该字段=拉取 API 时使用的代理调度器；留空则直连拉取。
-  apiProxy: 'http://127.0.0.1:7897',
+  apiProxy: process.env.PROXY_API_FETCH_PROXY || '',
 };
 
 /** 单个代理连续失败达到该次数后暂时拉黑（仅 API 模式） */
@@ -99,6 +97,9 @@ class ProxyPool {
         const saved = await this.db.getSetting(SETTINGS_KEY, null);
         if (saved && typeof saved === 'object') {
           this.config = { ...DEFAULT_CONFIG, ...saved };
+          if (this.config.apiProxy === 'http://127.0.0.1:7897' && !process.env.PROXY_API_FETCH_PROXY) {
+            this.config.apiProxy = '';
+          }
         }
         // 存量单链接平滑迁移进多池表（仅首次为空时执行一次）
         if (typeof this.db.listProxyPools === 'function' && this.config.apiUrl) {
@@ -717,7 +718,7 @@ class ProxyPool {
   }
 
   /** 单池实测（供代理设置页测试按钮） */
-  async testPoolById(poolId) {
+  async testPoolById(poolId, { allowMarkExhausted = true } = {}) {
     await this.#ensureLoaded();
     if (!this.db || typeof this.db.listProxyPools !== 'function') {
       return { ok: false, error: '数据库未就绪' };
@@ -742,7 +743,7 @@ class ProxyPool {
       }
       return { ok: false, exitIp: '', latencyMs: Date.now() - started, error: '提取到的 IP 均无法在 4.5s 内连通豆包', exhausted: false };
     } catch (err) {
-      if (err.isExhausted) {
+      if (err.isExhausted && allowMarkExhausted) {
         await this.db.setProxyPoolStatus(pool.id, 'exhausted', err.message).catch(() => {});
       }
       return {
