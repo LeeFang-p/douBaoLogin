@@ -227,12 +227,30 @@ async function localServerFetch(port, reqPath, opts = {}) {
 }
 
 async function setLocalDraining(port, draining) {
-  try {
-    await localServerFetch(port, '/api/internal/drain', {
-      method: 'POST',
-      body: JSON.stringify({ draining: Boolean(draining) }),
-    });
-  } catch { /* 本地服务未启动时忽略 */ }
+  const attempts = draining ? 2 : 6;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      const r = await localServerFetch(port, '/api/internal/drain', {
+        method: 'POST',
+        body: JSON.stringify({ draining: Boolean(draining) }),
+      });
+      if (r.ok) return true;
+    } catch { /* 等待服务启动就绪 */ }
+    if (i < attempts - 1) await sleep(2500);
+  }
+  return false;
+}
+
+async function waitForPortReady(port, timeoutSec = 30) {
+  const deadline = Date.now() + timeoutSec * 1000;
+  while (Date.now() < deadline) {
+    try {
+      const r = await localServerFetch(port, '/api/version');
+      if (r.ok) return true;
+    } catch { /* 等待启动 */ }
+    await sleep(1500);
+  }
+  return false;
 }
 
 async function waitForGracefulDrain(port, timeoutSec, onTick) {
@@ -574,7 +592,7 @@ async function handleSyncOrPush(latestResp, triggerReason = 'poll') {
       stopWorkerServices(cfg.localServerPort);
       await sleep(1500);
       startWorkerServices();
-      await sleep(3000);
+      await waitForPortReady(cfg.localServerPort, 30);
       await setLocalDraining(cfg.localServerPort, false);
     }
     currentState = 'up_to_date';
@@ -609,7 +627,7 @@ async function handleSyncOrPush(latestResp, triggerReason = 'poll') {
       stopWorkerServices(cfg.localServerPort);
       await sleep(1500);
       startWorkerServices();
-      await sleep(3000);
+      await waitForPortReady(cfg.localServerPort, 30);
       await setLocalDraining(cfg.localServerPort, false);
     }
     const postEnv = checkRuntimeEnv();

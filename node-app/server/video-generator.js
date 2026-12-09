@@ -769,8 +769,9 @@ class VideoGenerator {
             this.protocolMonitor?.recordRiskEvent({ accountId: acc.id, code: result.code, detail: result.error || '' });
           }
         }
-        // 仅网关级 710022004（risk）计入节点出口 IP 熔断；单账号未满额 code=3 属账号级隐性限制，不触发整机 IP 熔断连坐
-        if (result.code === 'risk' && this.clusterManager && acc.boundNodeId && !isPromptSuspectedRisk) {
+        // 网关级 710022004（risk）直接计入节点出口 IP 熔断；单机若短时高频触发画布未满额 code=3（如 5 分钟内多个不同号连撞），
+        // 也必须计入节点 IP 熔断，防止某台机器出口 IP 被豆包限流时一口气把整机 80 个号全烧进冷却！
+        if ((result.code === 'risk' || result.code === 'canvas_code3_risk') && this.clusterManager && acc.boundNodeId && !isPromptSuspectedRisk) {
           await this.clusterManager.recordNodeRisk(acc.boundNodeId, acc.id).catch(() => {});
         }
         if (isPromptSuspectedRisk) {
@@ -965,9 +966,9 @@ class VideoGenerator {
         }
       }
     }
-    // 换号次数耗尽：若全部失败都是「资源暂缺」类（账号额度用完 / 配额预占失败 /
-    // 豆包服务端繁忙），说明此刻没有可用资源 → 待调度等待后重试；否则才判失败。
-    const RESOURCE_CODES = new Set(['daily_quota', 'canvas_code3_risk', 'paid_wall', 'quota_reserve', 'server_busy']);
+    // 换号次数耗尽：仅「纯资源暂缺」类（真实日额度满 / 付费墙 / 配额预占 / 服务端繁忙）才退回待分配或待调度；
+    // canvas_code3_risk 严禁纳入无限 countAsSwitch=false 循环（否则单任务会一直卡在 triedCount=4 烧光整机 80 个号！）
+    const RESOURCE_CODES = new Set(['daily_quota', 'paid_wall', 'quota_reserve', 'server_busy']);
     const allResourceShortage = failureCodes.length > 0 && failureCodes.every((c) => RESOURCE_CODES.has(c));
     if (allResourceShortage) {
       if (this.clusterManager?.config?.enabled && !options.forceAccountId && typeof store.returnToUnassigned === 'function') {
@@ -981,6 +982,11 @@ class VideoGenerator {
         return;
       }
       await this.#defer(store, id, `连续 ${maxAttempts} 次均无资源可用：${String(lastError).slice(0, 160)}`);
+      return;
+    }
+    // 若是因为画布隐性拒单（canvas_code3_risk）耗尽换号预算，进入 15 分钟待调度冷静等待，不再立刻继续烧号池
+    if (failureCodes.length > 0 && failureCodes.every((c) => c === 'canvas_code3_risk')) {
+      await this.#defer(store, id, `连续换号均触发画布临时拒单（code=3），已止损暂缓 15 分钟等待节点恢复：${String(lastError).slice(0, 140)}`, 15 * 60_000);
       return;
     }
     await store.fail(id, `连续 ${maxAttempts} 次生成失败（换号上限 ${maxAttempts}）：${lastError}`);
