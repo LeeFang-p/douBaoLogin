@@ -377,8 +377,8 @@ class SmsListEngine {
 
   async status() {
     const [jobs, items, templates, pools] = await Promise.all([
-      this.db.listSmsListJobs(30),
-      this.db.listSmsListItems({ limit: 800 }),
+      this.db.listSmsListJobs(50),
+      this.db.listSmsListItems({ limit: 1500, newestFirst: true }),
       this.getTemplates(),
       this.db.listProxyPools(),
     ]);
@@ -386,17 +386,36 @@ class SmsListEngine {
     const exhaustedPools = pools.filter((p) => p.status === 'exhausted');
     const totalRemaining = activePools.reduce((sum, p) => sum + (p.remaining || 0), 0);
 
-    // 统一整理三类失败清单（最新任务优先）
+    // 按手机号取最新一次状态归档，自动剔除后续补跑已成功或已在有效号池中的号码
+    const activePhones = new Set(
+      (this.accountStore?.accounts || [])
+        .filter((a) => a && !a.disabled && !a.invalid && a.phone)
+        .map((a) => String(a.phone)),
+    );
+    const jobMap = new Map(jobs.map((j) => [j.jobId, j]));
+    const seenPhones = new Set();
     const failedSummary = {
       sms_failed: [],
       risk_blocked: [],
       proxy_error: [],
     };
     for (const it of items) {
+      const phoneKey = String(it.phone || '').trim();
+      if (phoneKey) {
+        if (seenPhones.has(phoneKey)) continue;
+        seenPhones.add(phoneKey);
+        if (activePhones.has(phoneKey)) continue;
+      }
       if (it.status !== 'failed') continue;
-      if (it.failCategory === 'sms_failed') failedSummary.sms_failed.push(it);
-      else if (it.failCategory === 'risk_blocked') failedSummary.risk_blocked.push(it);
-      else failedSummary.proxy_error.push(it);
+      const parentJob = jobMap.get(it.jobId);
+      const enriched = {
+        ...it,
+        sourceTag: parentJob?.sourceTag || '',
+        targetNodeName: parentJob?.targetNodeName || '',
+      };
+      if (it.failCategory === 'sms_failed') failedSummary.sms_failed.push(enriched);
+      else if (it.failCategory === 'risk_blocked') failedSummary.risk_blocked.push(enriched);
+      else failedSummary.proxy_error.push(enriched);
     }
 
     return {

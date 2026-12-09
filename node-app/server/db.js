@@ -2935,15 +2935,16 @@ class Db {
     }
   }
 
-  async listSmsListItems({ jobId = '', slotIndex = 0, limit = 500 } = {}) {
+  async listSmsListItems({ jobId = '', slotIndex = 0, limit = 500, newestFirst = false } = {}) {
     await this.ready;
     const conds = [];
     const vals = { limit: Math.max(1, Math.min(2000, Number(limit) || 500)) };
     if (jobId) { conds.push('job_id = @job_id'); vals.job_id = String(jobId); }
     if (slotIndex) { conds.push('slot_index = @slot_index'); vals.slot_index = Number(slotIndex); }
     const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+    const orderDir = newestFirst ? 'DESC' : 'ASC';
     const r = await this.#query(
-      `SELECT * FROM dl_sms_list_items ${where} ORDER BY id ASC LIMIT @limit`,
+      `SELECT * FROM dl_sms_list_items ${where} ORDER BY id ${orderDir} LIMIT @limit`,
       vals,
     );
     return r.rows.map(rowToSmsListItem);

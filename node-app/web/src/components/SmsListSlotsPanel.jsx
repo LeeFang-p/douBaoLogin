@@ -6,6 +6,7 @@ import {
   Badge,
   Button,
   Card,
+  Checkbox,
   Col,
   Input,
   Popconfirm,
@@ -14,6 +15,7 @@ import {
   Space,
   Table,
   Tag,
+  Tooltip,
   Typography,
 } from 'antd';
 import {
@@ -37,6 +39,39 @@ function countParsedPhones(raw) {
     if (m) seen.add(m[1]);
   }
   return seen.size;
+}
+
+function fmtTs(ts) {
+  const n = Number(ts || 0);
+  if (!n || Number.isNaN(n)) return '—';
+  const d = new Date(n);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${mi}:${ss}`;
+}
+
+function itemKeyOf(it) {
+  return String(it?.phone || it?.id || '');
+}
+
+async function writeClipboardText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;';
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  const ok = document.execCommand('copy');
+  document.body.removeChild(ta);
+  if (!ok) throw new Error('clipboard_failed');
 }
 
 const JOB_STATUS_TAG = {
@@ -64,6 +99,12 @@ export default function SmsListSlotsPanel({ nodes = [] }) {
   const [templatesLoaded, setTemplatesLoaded] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [retryBusyId, setRetryBusyId] = useState('');
+  const [selectedBySec, setSelectedBySec] = useState({
+    sms_failed: [],
+    risk_blocked: [],
+    proxy_error: [],
+  });
+  const [copyWithMeta, setCopyWithMeta] = useState(false);
 
   const statusQ = useQuery({
     queryKey: ['sms-list-status'],
@@ -193,13 +234,52 @@ export default function SmsListSlotsPanel({ nodes = [] }) {
     }
   };
 
-  const copyList = (list, label) => {
-    if (!list.length) return message.info(`暂无${label}`);
-    const text = list.map((it) => `${it.com ? `${it.com} ` : ''}${it.phone}`).join('\n');
-    navigator.clipboard.writeText(text).then(
-      () => message.success(`已复制 ${list.length} 条${label}`),
-      () => message.error('复制失败，请手动选中复制'),
-    );
+  const formatCopyLine = (it) => {
+    const base = `${it.com ? `${it.com} ` : ''}${it.phone}`;
+    if (!copyWithMeta) return base;
+    const ts = fmtTs(it.updatedAt || it.createdAt);
+    const src = it.sourceTag ? ` [${it.sourceTag}]` : '';
+    const msg = it.message ? ` · ${it.message}` : '';
+    return `${base} [${ts}]${src}${msg}`;
+  };
+
+  const copyItems = async (list, label) => {
+    if (!list.length) return message.info(`暂无可复制的${label}`);
+    const text = list.map(formatCopyLine).join('\n');
+    try {
+      await writeClipboardText(text);
+      message.success(list.length === 1 ? `已复制 ${list[0].com ? `${list[0].com} ` : ''}${list[0].phone}` : `已复制 ${list.length} 条${label}`);
+    } catch {
+      message.error('复制失败，请手动选中复制');
+    }
+  };
+
+  const toggleOneInSec = (secKey, k) => {
+    setSelectedBySec((prev) => {
+      const cur = new Set(prev[secKey] || []);
+      if (cur.has(k)) cur.delete(k);
+      else cur.add(k);
+      return { ...prev, [secKey]: Array.from(cur) };
+    });
+  };
+
+  const selectAllInSec = (secKey, list) => {
+    setSelectedBySec((prev) => ({
+      ...prev,
+      [secKey]: list.map(itemKeyOf),
+    }));
+  };
+
+  const invertInSec = (secKey, list) => {
+    setSelectedBySec((prev) => {
+      const cur = new Set(prev[secKey] || []);
+      const next = list.map(itemKeyOf).filter((k) => !cur.has(k));
+      return { ...prev, [secKey]: next };
+    });
+  };
+
+  const clearSelInSec = (secKey) => {
+    setSelectedBySec((prev) => ({ ...prev, [secKey]: [] }));
   };
 
   const runningCount = jobs.filter((j) => j.status === 'running' || j.status === 'queued' || j.status === 'preparing').length;
@@ -348,7 +428,7 @@ export default function SmsListSlotsPanel({ nodes = [] }) {
             },
             {
               title: '进度（成功 / 失败 / 总待导 / 跳过）',
-              width: 210,
+              width: 205,
               render: (_, r) => (
                 <Space size={4}>
                   <Tag color="green">成 {r.successCount}</Tag>
@@ -356,6 +436,17 @@ export default function SmsListSlotsPanel({ nodes = [] }) {
                   <Tag>共 {r.totalCount}</Tag>
                   {r.skippedCount > 0 && <Tag color="default">跳 {r.skippedCount}</Tag>}
                 </Space>
+              ),
+            },
+            {
+              title: '时间（创建 / 完成）',
+              key: 'time',
+              width: 155,
+              render: (_, r) => (
+                <div style={{ fontSize: 11, lineHeight: 1.4, fontFamily: 'monospace', color: '#475569' }}>
+                  <div>起 {fmtTs(r.startedAt || r.createdAt)}</div>
+                  {r.finishedAt > 0 && <div style={{ color: '#64748b' }}>完 {fmtTs(r.finishedAt)}</div>}
+                </div>
               ),
             },
             { title: '当前说明', dataIndex: 'message', ellipsis: true },
@@ -387,36 +478,128 @@ export default function SmsListSlotsPanel({ nodes = [] }) {
         />
       </Card>
 
-      <Card size="small" title="异常号码统一归档（不可用卡 / 风控拦截 / 代理异常）">
+      <Card
+        size="small"
+        title="异常号码统一归档（不可用卡 / 风控拦截 / 代理异常 · 自动过滤已补跑入池号）"
+        extra={
+          <Checkbox checked={copyWithMeta} onChange={(e) => setCopyWithMeta(e.target.checked)} style={{ fontSize: 12 }}>
+            复制时附带时间与原因
+          </Checkbox>
+        }
+      >
         <Row gutter={[12, 12]}>
           {[
-            { key: 'sms_failed', title: '🔴 不可用卡（二轮90s仍无短信）', color: '#dc2626' },
-            { key: 'risk_blocked', title: '🟠 风控 / 频控拦截', color: '#d97706' },
-            { key: 'proxy_error', title: '⚪ 代理异常（可点上方重跑）', color: '#64748b' },
+            { key: 'sms_failed', title: '🔴 不可用卡（终审仍无短信）', shortLabel: '不可用卡', color: '#dc2626' },
+            { key: 'risk_blocked', title: '🟠 风控 / 频控拦截', shortLabel: '风控拦截号', color: '#d97706' },
+            { key: 'proxy_error', title: '⚪ 代理异常（可点上方重跑）', shortLabel: '代理异常号', color: '#64748b' },
           ].map((sec) => {
             const list = failedSummary[sec.key] || [];
+            const validKeySet = new Set(list.map(itemKeyOf));
+            const activeSelSet = new Set((selectedBySec[sec.key] || []).filter((k) => validKeySet.has(k)));
+            const selList = list.filter((it) => activeSelSet.has(itemKeyOf(it)));
             return (
               <Col xs={24} md={8} key={sec.key}>
                 <Card
                   size="small"
                   title={<span style={{ color: sec.color, fontSize: 13 }}>{sec.title} ({list.length})</span>}
                   extra={
-                    <Button size="small" icon={<CopyOutlined />} onClick={() => copyList(list, sec.title)}>
-                      复制
+                    <Button
+                      size="small"
+                      icon={<CopyOutlined />}
+                      disabled={list.length === 0}
+                      onClick={() => copyItems(list, sec.shortLabel)}
+                    >
+                      复制全部
                     </Button>
                   }
                 >
-                  <div style={{ maxHeight: 180, overflowY: 'auto', fontSize: 12, fontFamily: 'monospace' }}>
+                  {list.length > 0 && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: 4,
+                        paddingBottom: 6,
+                        marginBottom: 6,
+                        borderBottom: '1px solid #e2e8f0',
+                      }}
+                    >
+                      <Space size={4} wrap>
+                        <Button size="small" style={{ fontSize: 11, padding: '0 6px' }} onClick={() => selectAllInSec(sec.key, list)}>
+                          全选
+                        </Button>
+                        <Button size="small" style={{ fontSize: 11, padding: '0 6px' }} onClick={() => invertInSec(sec.key, list)}>
+                          反选
+                        </Button>
+                        {selList.length > 0 && (
+                          <Button size="small" type="text" style={{ fontSize: 11, padding: '0 4px' }} onClick={() => clearSelInSec(sec.key)}>
+                            取消
+                          </Button>
+                        )}
+                      </Space>
+                      <Button
+                        size="small"
+                        type="primary"
+                        ghost
+                        icon={<CopyOutlined />}
+                        disabled={selList.length === 0}
+                        style={{ fontSize: 11 }}
+                        onClick={() => copyItems(selList, `已选${sec.shortLabel}`)}
+                      >
+                        复制已选 ({selList.length})
+                      </Button>
+                    </div>
+                  )}
+                  <div style={{ maxHeight: 230, overflowY: 'auto', fontSize: 12, fontFamily: 'monospace' }}>
                     {list.length === 0 ? (
                       <Text type="secondary">暂无记录</Text>
                     ) : (
-                      list.map((it) => (
-                        <div key={it.id} style={{ padding: '2px 0', borderBottom: '1px dashed #f1f5f9' }}>
-                          <b>{it.com ? `${it.com} ` : ''}{it.phone}</b>
-                          {it.delayedSmsFound && <Tag color="gold" style={{ marginLeft: 4 }}>慢卡</Tag>}
-                          <div style={{ color: '#64748b', fontSize: 11 }}>{it.message}</div>
-                        </div>
-                      ))
+                      list.map((it) => {
+                        const k = itemKeyOf(it);
+                        const checked = activeSelSet.has(k);
+                        const tsText = fmtTs(it.updatedAt || it.createdAt);
+                        return (
+                          <div
+                            key={it.id}
+                            style={{
+                              padding: '4px 2px',
+                              borderBottom: '1px dashed #f1f5f9',
+                              background: checked ? '#eef2ff' : 'transparent',
+                              borderRadius: 4,
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
+                              <div
+                                style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', flexWrap: 'wrap', minWidth: 0 }}
+                                onClick={() => toggleOneInSec(sec.key, k)}
+                              >
+                                <Checkbox checked={checked} onClick={(e) => e.stopPropagation()} onChange={() => toggleOneInSec(sec.key, k)} />
+                                <b>{it.com ? `${it.com} ` : ''}{it.phone}</b>
+                                {it.delayedSmsFound && <Tag color="gold" style={{ margin: 0, fontSize: 10, lineHeight: '16px' }}>慢卡</Tag>}
+                              </div>
+                              <Tooltip title="单独复制该号码">
+                                <Button
+                                  size="small"
+                                  type="text"
+                                  icon={<CopyOutlined />}
+                                  style={{ padding: '0 4px', height: 20, fontSize: 11, flexShrink: 0 }}
+                                  onClick={() => copyItems([it], '单条号码')}
+                                >
+                                  复制
+                                </Button>
+                              </Tooltip>
+                            </div>
+                            <div style={{ paddingLeft: 22, color: '#94a3b8', fontSize: 11, marginTop: 1 }}>
+                              <span>🕒 {tsText}</span>
+                              {it.targetNodeName && <span style={{ marginLeft: 6 }}>· {it.targetNodeName}</span>}
+                              {it.sourceTag && <span style={{ marginLeft: 6 }}>· {it.sourceTag}</span>}
+                            </div>
+                            <div style={{ paddingLeft: 22, color: '#64748b', fontSize: 11, marginTop: 1 }}>{it.message}</div>
+                          </div>
+                        );
+                      })
                     )}
                   </div>
                 </Card>
