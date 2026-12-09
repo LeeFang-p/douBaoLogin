@@ -63,9 +63,9 @@ const DEFAULT_PG = {
   database: 'qoraDoubaoLogin',
   user: 'postgres',
   password: 'PhZ7mNWmwW4SiB3b',
-  max: 20,
-  idleTimeoutMillis: 25_000,
-  connectionTimeoutMillis: 10_000,
+  max: Math.max(2, Math.min(12, Number(process.env.DB_POOL_MAX) || (process.env.CLUSTER_CONSOLE_ONLY === '1' ? 3 : 5))),
+  idleTimeoutMillis: 8_000,
+  connectionTimeoutMillis: 15_000,
   keepAlive: true,
   keepAliveInitialDelayMillis: 10_000,
 };
