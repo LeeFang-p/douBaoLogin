@@ -1145,7 +1145,66 @@ def main():
             _gc.collect()
             log(f"参考素材串行上传完成：{len(attachments)} 个（本地缓存命中+严格保序，已回收）")
 
-        time.sleep(random.uniform(0.9, 2.1))
+        def _pace_host_submit(min_gap_s=12.0, max_gap_s=20.0, lock_timeout_s=30.0):
+            """同机跨进程提交限流器：预上传照常并发，最终调用 tool/exec 前预约本机时间槽（间隔 12~20s 随机抖动）。"""
+            lock_dir = HERE / ".runtime_locks"
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            lock_file = lock_dir / "submit_pace.lock"
+            ts_file = lock_dir / "submit_pace.ts"
+            deadline = time.time() + lock_timeout_s
+            acquired = False
+            while time.time() < deadline:
+                try:
+                    if lock_file.exists() and (time.time() - lock_file.stat().st_mtime) > 30:
+                        lock_file.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                try:
+                    fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    os.write(fd, str(os.getpid()).encode("ascii"))
+                    os.close(fd)
+                    acquired = True
+                    break
+                except FileExistsError:
+                    time.sleep(0.15 + random.uniform(0.0, 0.2))
+                except Exception:
+                    break
+
+            wait_s = 0.0
+            try:
+                now_ts = time.time()
+                next_allowed = 0.0
+                if ts_file.exists():
+                    try:
+                        next_allowed = float(ts_file.read_text(encoding="utf-8").strip() or "0")
+                    except Exception:
+                        next_allowed = 0.0
+                # 防止系统时钟回拨或异常残留超大时间戳
+                if next_allowed > now_ts + 300.0:
+                    next_allowed = now_ts
+                fire_at = max(now_ts, next_allowed)
+                wait_s = max(0.0, fire_at - now_ts)
+                reserved_next = fire_at + random.uniform(min_gap_s, max_gap_s)
+                tmp_ts = lock_dir / f"submit_pace.{os.getpid()}.tmp"
+                tmp_ts.write_text(f"{reserved_next:.3f}", encoding="utf-8")
+                os.replace(tmp_ts, ts_file)
+            except Exception:
+                pass
+            finally:
+                if acquired:
+                    try:
+                        lock_file.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+
+            if wait_s > 0.05:
+                log(f"[pace] 同机提交排队节流：等待 {wait_s:.1f}s 后发起 tool/exec")
+                progress.write(phase="submitting", conversationId=conv, note=f"同机提交错峰排队 ({wait_s:.1f}s)")
+                time.sleep(wait_s)
+            else:
+                time.sleep(random.uniform(0.9, 2.1))
+
+        _pace_host_submit(12.0, 20.0)
         sub = cli.submit(cws, conv, item_id, version, args.prompt,
                          args.model, args.duration, args.ratio, attachments)
         progress.write(phase="rendering", conversationId=conv, vid="", note="已提交渲染")
