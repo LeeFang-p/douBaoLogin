@@ -715,7 +715,12 @@ const clusterManager = new ClusterManager({
 });
 clusterManager.setBindingSyncHandler({
   getLocalBoundCount: (nodeId) => (accountStore.accounts || []).filter((a) => !a.invalid && !a.disabled && String(a.boundNodeId || '') === String(nodeId)).length,
-  syncAccounts: () => accountStore.load(),
+  syncAccounts: (prevDigest, nextDigest) => {
+    if (prevDigest && nextDigest && prevDigest.total === nextDigest.total && prevDigest.maxUpdatedAt > 0 && typeof accountStore.syncIncremental === 'function') {
+      return accountStore.syncIncremental(prevDigest.maxUpdatedAt);
+    }
+    return accountStore.load();
+  },
   syncRuntime: async () => {
     await Promise.all([
       accountInspector.reloadFromDb().catch(() => {}),
@@ -784,6 +789,11 @@ const videoGenerator = new VideoGenerator({
   logger: (line) => console.log(line),
 });
 const autoDrive = (task) => videoGenerator.maybeDrive(videoTasks, task);
+clusterScheduler.setLocalAssignedHandler(() => {
+  if (!clusterManager.isConsoleOnly) {
+    drivePendingVideoTasks().catch(() => {});
+  }
+});
 accountStore.setVideoBusyChecker(() => videoGenerator.running.size >= 2);
 accountStore.setAccountBusyChecker((accId) => {
   if (videoGenerator.isAccountBusy(accId)) return true;
@@ -1061,10 +1071,8 @@ clusterManager.init()
   })
   .catch((err) => console.error('[集群] 初始化失败：', err.message));
 
-// 常驻自动编排：不再依赖列表页的「下一步」手动按钮。未结束的任务每 10s 交给
-// 管线一次，管线内部的 running Map 会去重；卡在素材提交/生成中的任务可自愈。
-// 「待调度」任务只有到点（nextRetryAt）才重新驱动，避免无资源时空转刷日志。
-const AUTO_DRIVE_TICK_MS = 10000;
+// 常驻自动编排：2s 极速轮询本机已分配任务，管线内部的 running Map 去重；大幅缩短 queued 领单延迟。
+const AUTO_DRIVE_TICK_MS = 2000;
 async function drivePendingVideoTasks() {
   try {
     const tasks = await videoTasks.listDrivable({
@@ -4394,6 +4402,38 @@ const MEDIA_DIR = path.join(PROJECT_ROOT, 'doubao_output');
 if (fs.existsSync(MEDIA_DIR)) {
   app.use('/media', express.static(MEDIA_DIR, { maxAge: '5m', fallthrough: true }));
 }
+// 跨节点 /media/ 兜底：若本机磁盘无该文件（例如本地控制台或另一台节点打开了尚未上传 OSS 的云机本地视频），自动重定向至实际生成节点的 /media/
+app.get('/media/:filename', asyncRoute(async (req, res) => {
+  const fname = path.basename(String(req.params.filename || '').trim());
+  if (!fname) return res.status(404).end();
+  const relUrl = `/media/${fname}`;
+  try {
+    const r = await db.pool.query(
+      `SELECT assigned_node_id, output_url, params FROM dl_video_tasks
+       WHERE output_url = $1 OR output_url LIKE $2
+       ORDER BY id DESC LIMIT 1`,
+      [relUrl, `%/${fname}%`],
+    );
+    const row = r.rows[0];
+    if (row) {
+      if (row.output_url && /^https?:\/\//i.test(row.output_url)) {
+        return res.redirect(302, row.output_url);
+      }
+      const p = typeof row.params === 'string' ? JSON.parse(row.params) : (row.params || {});
+      if (p?.extra?.oss?.url && /^https?:\/\//i.test(p.extra.oss.url)) {
+        return res.redirect(302, p.extra.oss.url);
+      }
+      if (row.assigned_node_id && String(row.assigned_node_id) !== String(clusterManager.nodeId)) {
+        const node = await db.getClusterNode(row.assigned_node_id).catch(() => null);
+        const pubIp = String(node?.hostInfo?.publicIp || '').trim();
+        if (pubIp) {
+          return res.redirect(302, `http://${pubIp}:${PORT}/media/${encodeURIComponent(fname)}`);
+        }
+      }
+    }
+  } catch { /* ignore */ }
+  return res.status(404).json({ ok: false, error: '媒体文件不存在' });
+}));
 
 // ---------------- 生产模式：托管前端构建产物 ----------------
 const WEB_DIST = path.resolve(__dirname, '../web/dist');

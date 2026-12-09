@@ -560,6 +560,8 @@ class ClusterManager {
   }
 
   async heartbeat() {
+    if (this._heartbeating) return;
+    this._heartbeating = true;
     try {
       await this.loadConfig();
       if (typeof this._onSettingsSync === 'function') {
@@ -634,8 +636,8 @@ class ClusterManager {
             || prev.stateHash !== digest.stateHash;
           const rtChanged = !prev || prev.runtimeMaxUpdated !== digest.runtimeMaxUpdated;
           if (accChanged) {
-            if (prev) this.log(`[集群] 检测到账号库更新（total=${digest.total}, hash=${digest.stateHash}），自动同步本机内存与运行态`);
-            await this._onBindingSync().catch(() => {});
+            if (prev) this.log(`[集群] 检测到账号库更新（total=${digest.total}, hash=${digest.stateHash}），自动增量同步本机内存`);
+            await this._onBindingSync(prev, digest).catch(() => {});
           }
           if (accChanged || rtChanged) {
             this._lastRuntimeSyncAt = Date.now();
@@ -656,6 +658,8 @@ class ClusterManager {
       }
     } catch (e) {
       this.log(`[集群] 心跳上报异常：${e.message}`);
+    } finally {
+      this._heartbeating = false;
     }
   }
 

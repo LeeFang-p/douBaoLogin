@@ -260,7 +260,8 @@ class AccountStore {
   async load() {
     if (this.db) {
       const isConsoleOnly = Boolean(this.clusterManager?.isConsoleOnly || process.env.CLUSTER_CONSOLE_ONLY === '1');
-      if (!isConsoleOnly) {
+      if (!isConsoleOnly && !this._bootMigrationDone) {
+        this._bootMigrationDone = true;
         await this.db.repairDoubaoAccIds();
         if (typeof this.db.alignWatermarkGenConfirmDone === 'function') {
           await this.db.alignWatermarkGenConfirmDone().catch(() => 0);
@@ -291,6 +292,43 @@ class AccountStore {
       this.accounts = Array.isArray(parsed.accounts) ? parsed.accounts : [];
     } catch {
       this.accounts = [];
+    }
+    return this.accounts;
+  }
+
+  /** 增量同步 updated_at >= sinceTs 的账号变更行，避免单号状态微变引发 6 机全表重拉（2MB×6）挤爆连接池。 */
+  async syncIncremental(sinceTs = 0) {
+    if (!this.db || typeof this.db.listDoubaoAccountsUpdatedSince !== 'function' || !this.accounts.length) {
+      return this.load();
+    }
+    const delta = await this.db.listDoubaoAccountsUpdatedSince(Math.max(0, Number(sinceTs) - 2000), 500);
+    if (!delta.length) return this.accounts;
+    const existingById = new Map();
+    for (const acc of this.accounts) {
+      if (acc && acc.id) existingById.set(String(acc.id), acc);
+    }
+    for (const fresh of delta) {
+      if (!fresh) continue;
+      const key = String(fresh.id || fresh.accId || '');
+      const prev = key ? existingById.get(key) : null;
+      if (prev) {
+        const prevCookies = prev.cookies && typeof prev.cookies === 'object' ? prev.cookies : {};
+        const freshCookies = fresh.cookies && typeof fresh.cookies === 'object' ? fresh.cookies : {};
+        const keepNextDue = (!fresh.invalid && Number(prev.nextDueAt || 0) > Number(fresh.nextDueAt || 0))
+          ? Number(prev.nextDueAt)
+          : Number(fresh.nextDueAt || 0);
+        Object.assign(prev, fresh);
+        Object.assign(prevCookies, freshCookies);
+        if (!freshCookies.fp && prevCookies.fp && (!prevCookies.s_v_web_id || /^verify_\d+$/.test(String(prevCookies.s_v_web_id)))) {
+          delete prevCookies.fp;
+        }
+        prev.cookies = prevCookies;
+        prev.cookieCount = Object.keys(prevCookies).length;
+        prev.nextDueAt = keepNextDue;
+      } else {
+        this.accounts.push(fresh);
+        if (key) existingById.set(key, fresh);
+      }
     }
     return this.accounts;
   }
@@ -806,9 +844,13 @@ class AccountStore {
       ).catch((e) => this.log(`[预检] 标记账号失效失败：${e.message}`));
     }
     const ok = acc.watermarkStatus === 'done' && acc.genConfirmStatus === 'done';
+    const rawErr = String(st.error || '');
+    const infraError = !ok && !st.expired && /curl_cffi|No module named|ENOENT|chromeFetch timeout|fetch failed/i.test(rawErr);
     this.log(`[预检] 账号 ${acc.name || acc.id} 去水印=${acc.watermarkStatus || '未设置'} 内容生成确认=${acc.genConfirmStatus || '未设置'}${ok ? ' ✓' : '（需处理）'}`);
     return {
       ok,
+      infraError,
+      error: rawErr,
       watermarkStatus: acc.watermarkStatus,
       genConfirmStatus: acc.genConfirmStatus,
       expired: acc.watermarkStatus === 'expired' || acc.genConfirmStatus === 'expired',

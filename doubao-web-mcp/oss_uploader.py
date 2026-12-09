@@ -15,11 +15,30 @@ import hmac
 import json
 import mimetypes
 import os
+import ssl
 from datetime import datetime, timezone
 from email.utils import formatdate
 from urllib.parse import quote, urlencode
 
 import aiohttp
+try:
+    import certifi as _certifi
+except Exception:
+    _certifi = None
+
+
+def _build_ssl_context():
+    """Windows Server 新镜像根证书库未预载雨云 OSS CA，显式加载 certifi 根证书束避免 CERTIFICATE_VERIFY_FAILED。"""
+    if _certifi is not None:
+        try:
+            return ssl.create_default_context(cafile=_certifi.where())
+        except Exception:
+            pass
+    return ssl.create_default_context()
+
+
+def _make_session():
+    return aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=_build_ssl_context()))
 
 try:
     from browser_persona import WEB_UA as _CDN_WEB_UA, WEB_SEC_CH_UA as _CDN_SEC_CH_UA
@@ -207,7 +226,7 @@ def _presigned_url(method, endpoint, bucket, key, ak, sk, region=DEFAULT_REGION,
 async def list_buckets(endpoint, ak, sk, region=DEFAULT_REGION, timeout=20):
     url = f"{endpoint}/"
     headers = _sign_headers("GET", url, {}, b"", ak, sk, region)
-    async with aiohttp.ClientSession() as s:
+    async with _make_session() as s:
         async with s.get(url, headers=headers,
                          timeout=aiohttp.ClientTimeout(total=timeout)) as r:
             text = await r.text()
@@ -250,7 +269,7 @@ async def put_file(endpoint, bucket, key, local_path, ak, sk,
         "Content-Length": str(len(body)),
     }
     last_err = ""
-    async with aiohttp.ClientSession() as s:
+    async with _make_session() as s:
         for px in _proxy_candidates(proxy):
             headers = _sign_headers("PUT", url, base_headers, body, ak, sk, region)
             try:
@@ -276,7 +295,7 @@ async def transfer_file(endpoint, bucket, key, src_url, ak, sk,
     from urllib.parse import urlsplit, quote as _q
     url = f"{endpoint}/{bucket}/{quote(key, safe='/~')}"
     last_err = ""
-    async with aiohttp.ClientSession() as s:
+    async with _make_session() as s:
         for px in _proxy_candidates(proxy):
             try:
                 pull_hdrs = _build_cdn_pull_headers(key, src_url)

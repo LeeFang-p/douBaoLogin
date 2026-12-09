@@ -63,8 +63,8 @@ const DEFAULT_PG = {
   database: 'qoraDoubaoLogin',
   user: 'postgres',
   password: 'PhZ7mNWmwW4SiB3b',
-  max: Math.max(2, Math.min(12, Number(process.env.DB_POOL_MAX) || (process.env.CLUSTER_CONSOLE_ONLY === '1' ? 3 : 5))),
-  idleTimeoutMillis: 8_000,
+  max: Math.max(2, Math.min(12, Number(process.env.DB_POOL_MAX) || (process.env.CLUSTER_CONSOLE_ONLY === '1' ? 3 : 7))),
+  idleTimeoutMillis: 30_000,
   connectionTimeoutMillis: 15_000,
   keepAlive: true,
   keepAliveInitialDelayMillis: 10_000,
@@ -1326,6 +1326,21 @@ class Db {
               ORDER BY updated_at DESC, id DESC
               LIMIT $1 OFFSET $2`,
     }, { limit: Number(limit) || 200 });
+    return rows.map(rowToDoubao);
+  }
+
+  /** 增量拉取 updated_at >= sinceTs 的豆包账号行，避免单号状态微变引发全集群重拉 2MB 全表。 */
+  async listDoubaoAccountsUpdatedSince(sinceTs = 0, limit = 500) {
+    await this.ready;
+    const ts = Math.max(0, Number(sinceTs) || 0);
+    const lim = Math.max(1, Math.min(2000, Number(limit) || 500));
+    const { rows } = await this.#query(
+      `SELECT * FROM dl_doubao_accounts
+       WHERE COALESCE(updated_at, 0) >= $1
+       ORDER BY updated_at DESC, id DESC
+       LIMIT $2`,
+      [ts, lim],
+    );
     return rows.map(rowToDoubao);
   }
 

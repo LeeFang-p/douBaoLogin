@@ -30,6 +30,7 @@ class ClusterScheduler {
     this.health = healthTracker;
     this.nurture = nurtureService;
     this.settings = settings;
+    this.onLocalAssigned = null;
     this.log = typeof logger === 'function' ? logger : () => {};
     this.timer = null;
     this.ticking = false;
@@ -39,6 +40,10 @@ class ClusterScheduler {
     this.nodeNextDispatchAt = new Map(); // nodeId -> 下一次允许派单时间戳（实现 dispatchJitter）
     this.accLastAssignedAt = new Map(); // accId -> Leader 内存最近派单时间戳（防 2s 相邻轮次连击穿透 perAccountMinGapSec）
     this.unassignedReasons = new Map(); // taskId -> 最近一轮未能分配的原因（透出到前端）
+  }
+
+  setLocalAssignedHandler(fn) {
+    this.onLocalAssigned = typeof fn === 'function' ? fn : null;
   }
 
   getUnassignedReason(taskId) {
@@ -103,8 +108,8 @@ class ClusterScheduler {
       }
 
       // 2) 拉取足够多的待分配任务（上限 50），避免前几条缺 VIP 的 2.5 任务把后面的 2.0 Fast 任务卡死（消除队头阻塞）
-      const maxRound = Math.max(1, Number(this.cluster.config.maxAssignPerRound) || 6);
-      const scanLimit = Math.max(maxRound * 5, 50);
+      const maxRound = Math.max(12, Number(this.cluster.config.maxAssignPerRound) || 16);
+      const scanLimit = Math.max(maxRound * 4, 50);
       const unassigned = typeof this.db.listUnassignedVideoTasks === 'function'
         ? await this.db.listUnassignedVideoTasks(scanLimit)
         : ((await this.db.listVideoTasks({ status: 'unassigned', limit: scanLimit, offset: 0 })).tasks || []);
@@ -194,9 +199,15 @@ class ClusterScheduler {
 
         const rawBounce = task.params?.extra?.bounceSkipAccounts;
         const bounceSkip = new Set();
+        const bouncedNodeIds = new Set();
+        const accNodeLookup = new Map(allAccounts.map((a) => [String(a.id), String(a.boundNodeId || '')]));
         if (rawBounce && typeof rawBounce === 'object') {
           for (const [bid, bts] of Object.entries(rawBounce)) {
-            if (bid && (now - Number(bts || 0)) < 45_000) bounceSkip.add(String(bid));
+            if (bid && (now - Number(bts || 0)) < 120_000) {
+              bounceSkip.add(String(bid));
+              const bn = accNodeLookup.get(String(bid));
+              if (bn) bouncedNodeIds.add(bn);
+            }
           }
         }
 
@@ -239,8 +250,8 @@ class ClusterScheduler {
           const bNodeId = String(acc.boundNodeId || '');
           const slot = slotMap.get(bNodeId);
           if (!slot || slot.free <= 0) { reasonCounts.slot += 1; return false; }
-          const nextDispatchAt = this.nodeNextDispatchAt.get(bNodeId) || 0;
-          if (nextDispatchAt > now) { reasonCounts.slot += 1; return false; }
+          // 注：不再用 nodeNextDispatchAt 整机锁死同节点的多余并发槽位！
+          // 选号派单在 1 轮内瞬时完成（消除「待分配」积压），真正的同 IP 出站发包错峰由各 Worker 本机 paceOutboundRequest(2~4.5s) 严格串行保障。
           return true;
         });
 
@@ -267,10 +278,11 @@ class ClusterScheduler {
           continue; // 跳过当前卡住的任务，继续分配队列后面的其他可执行任务！
         }
 
-        // 按策略排序：无风控记录优先 →（canvas-first 下当日画布未耗尽优先）→ 节点空闲度 + 账号健康度
+        // 按策略排序：未近期退单节点优先 → 已完成去水印预检就绪号优先 → 无风控记录优先 → 节点空闲度 + 账号健康度
         const strategy = this.cluster.config.loadBalanceStrategy || 'least_loaded';
         const scored = pool.map((acc) => {
-          const slot = slotMap.get(String(acc.boundNodeId));
+          const bNodeId = String(acc.boundNodeId || '');
+          const slot = slotMap.get(bNodeId);
           const loadRatio = slot ? slot.used / Math.max(1, slot.cap) : 1;
           const h = this.health
             ? this.health.compute({ acc, doubaoBlock: blocks[String(acc.accId || acc.id || acc.userId)] })
@@ -278,21 +290,25 @@ class ClusterScheduler {
           const hasRiskHistory = Number(h.riskCount7d || 0) > 0;
           const canvasExhausted = chainMode === 'canvas-first'
             && Boolean(this.health?.isCanvasQuotaExhausted?.(acc.id, now));
-          return { acc, slot, loadRatio, healthScore: h.score, hasRiskHistory, canvasExhausted };
+          const preflightReady = acc.watermarkStatus === 'done' && acc.genConfirmStatus === 'done';
+          const nodeBounced = bouncedNodeIds.has(bNodeId);
+          return { acc, slot, loadRatio, healthScore: h.score, hasRiskHistory, canvasExhausted, preflightReady, nodeBounced };
         });
 
+        const bounceNodeCmp = (a, b) => (a.nodeBounced ? 1 : 0) - (b.nodeBounced ? 1 : 0);
+        const readyCmp = (a, b) => (a.preflightReady ? 0 : 1) - (b.preflightReady ? 0 : 1);
         const riskCmp = (a, b) => (a.hasRiskHistory ? 1 : 0) - (b.hasRiskHistory ? 1 : 0);
         const canvasCmp = (a, b) => (a.canvasExhausted ? 1 : 0) - (b.canvasExhausted ? 1 : 0);
         if (strategy === 'health_first') {
-          scored.sort((a, b) => riskCmp(a, b) || canvasCmp(a, b) || (b.healthScore - a.healthScore) || (a.loadRatio - b.loadRatio));
+          scored.sort((a, b) => bounceNodeCmp(a, b) || readyCmp(a, b) || riskCmp(a, b) || canvasCmp(a, b) || (b.healthScore - a.healthScore) || (a.loadRatio - b.loadRatio));
         } else if (strategy === 'round_robin') {
           this.rrCursor = (this.rrCursor + 1) % scored.length;
           const rotated = [...scored.slice(this.rrCursor), ...scored.slice(0, this.rrCursor)];
-          rotated.sort((a, b) => riskCmp(a, b) || canvasCmp(a, b));
+          rotated.sort((a, b) => bounceNodeCmp(a, b) || readyCmp(a, b) || riskCmp(a, b) || canvasCmp(a, b));
           scored.splice(0, scored.length, ...rotated);
         } else {
-          // least_loaded（默认）：无风控记录优先 → 画布未耗尽优先 → 节点负载率最低 → 账号健康分最高
-          scored.sort((a, b) => riskCmp(a, b) || canvasCmp(a, b) || (a.loadRatio - b.loadRatio) || (b.healthScore - a.healthScore));
+          // least_loaded（默认）：未退单节点优先 → 已就绪免预检号优先 → 无风控记录优先 → 节点负载率最低 → 账号健康分最高
+          scored.sort((a, b) => bounceNodeCmp(a, b) || readyCmp(a, b) || riskCmp(a, b) || canvasCmp(a, b) || (a.loadRatio - b.loadRatio) || (b.healthScore - a.healthScore));
         }
 
         const pick = scored[0];
@@ -308,12 +324,6 @@ class ClusterScheduler {
           pick.slot.used += 1;
           accActiveCount.set(String(pick.acc.id), (accActiveCount.get(String(pick.acc.id)) || 0) + 1);
           this.accLastAssignedAt.set(String(pick.acc.id), now);
-          const jMin = Math.max(0, Number(this.cluster.config.dispatchJitterMinSec) || 0);
-          const jMax = Math.max(jMin, Number(this.cluster.config.dispatchJitterMaxSec) || 0);
-          if (jMax > 0) {
-            const waitMs = Math.round((jMin + Math.random() * (jMax - jMin)) * 1000);
-            this.nodeNextDispatchAt.set(String(pick.acc.boundNodeId), Date.now() + waitMs);
-          }
           await this.videoTasks.addLog(task.id, {
             level: 'info',
             stage: 'queued',
@@ -322,6 +332,9 @@ class ClusterScheduler {
           this.log(
             `[统一调度] ${task.taskKey} → 节点 ${pick.slot.node.nodeName} / 账号 ${pick.acc.name || pick.acc.id}（健康度 ${pick.healthScore}）`,
           );
+          if (String(pick.acc.boundNodeId) === String(this.cluster.nodeId) && this.onLocalAssigned) {
+            Promise.resolve(this.onLocalAssigned(task.id)).catch(() => {});
+          }
         }
       }
     } finally {

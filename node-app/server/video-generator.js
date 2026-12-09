@@ -30,9 +30,15 @@ const { spawn, execFile } = require('node:child_process');
 const { deviceFileForPhone, fingerprintFileFor } = require('./device');
 
 const MCP_DIR = path.resolve(__dirname, '..', '..', 'doubao-web-mcp');
-const PYTHON = process.env.DOUBAO_PYTHON || (process.platform === 'win32'
-  ? path.join(MCP_DIR, '.venv', 'Scripts', 'python.exe')
-  : 'python3');
+function resolveVideoPython() {
+  if (process.env.DOUBAO_PYTHON) return process.env.DOUBAO_PYTHON;
+  const winPy = path.join(MCP_DIR, '.venv', 'Scripts', 'python.exe');
+  if (fs.existsSync(winPy)) return winPy;
+  const nixPy = path.join(MCP_DIR, '.venv', 'bin', 'python');
+  if (fs.existsSync(nixPy)) return nixPy;
+  return process.platform === 'win32' ? 'python' : 'python3';
+}
+const PYTHON = resolveVideoPython();
 // 🔴 2026-12-06：执行器 spawn 原入口 video_generate_cli.py 会被本机安全软件整树击杀
 // （凌晨任务单风暴触发的行为签名：node→python(该脚本) 即杀；python -c 自检不受影响，
 // 手动直跑也不受影响）。复制一份换名 vgen_worker.py 作为执行器入口绕过签名，
@@ -43,7 +49,7 @@ const OUT_DIR = path.resolve(__dirname, '..', '..', 'doubao_output');
 const GEN_TMP = path.join(OUT_DIR, '.gen');
 
 const POLL_MS = 3000;            // 进度文件轮询间隔
-const META_STAGE_MS = 1200;      // script/prepare 自动停留时长
+const META_STAGE_MS = 150;       // script/prepare 自动停留时长（保留轨迹日志，砍掉 2.1s 纯人工等待）
 
 /**
  * 说明（2026-12-06 用户口径）：豆包回「额度已用完」时**不再解析原文里的恢复时间**。
@@ -661,9 +667,10 @@ class VideoGenerator {
 
       let confirmed = false;
       try {
-        // 同机出站串行节流：避免刚发生后台巡检紧接着同一毫秒提交视频
+        // 同机出站串行随机错峰（2.0~4.5s）：即使同机 8 并发瞬时派单，真正发往豆包的 HTTP 提交也严格拟人化错峰，防同 IP 毫秒级齐射
         if (this.clusterManager && this.clusterManager.paceOutboundRequest) {
-          await this.clusterManager.paceOutboundRequest(1200);
+          const jitterGap = 2000 + Math.floor(Math.random() * 2500);
+          await this.clusterManager.paceOutboundRequest(jitterGap);
         }
         // 🛡️ 硬锁纯画布链路（canvas）：物理熔断一切 /chat/completion 对话兜底与对话回查，杜绝机房 IP 降权与风控连坐！
         let result = await this.#runCli(store, task, acc, attempt, '', 'canvas');
