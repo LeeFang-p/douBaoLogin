@@ -102,11 +102,18 @@ class AccountHealthTracker {
     return this.stats;
   }
 
-  async reloadFromDb() {
-    if (!this.db) return this.stats;
+  async reloadFromDb(snapshot = null) {
+    if (!this.db && !snapshot) return this.stats;
     try {
-      const { healthStats } = await this.db.loadAccountRuntimeStates();
-      if (healthStats && typeof healthStats === 'object') this.stats = { ...healthStats };
+      const data = snapshot || await this.db.loadAccountRuntimeStates();
+      const healthStats = data?.healthStats;
+      if (healthStats && typeof healthStats === 'object') {
+        if (data?.incremental) {
+          Object.assign(this.stats, healthStats);
+        } else {
+          this.stats = { ...healthStats };
+        }
+      }
     } catch { /* ignore */ }
     return this.stats;
   }

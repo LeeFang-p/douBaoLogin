@@ -191,12 +191,18 @@ class AccountNurtureService {
     return this.config;
   }
 
-  async reloadFromDb() {
-    if (!this.db) return this.state;
+  async reloadFromDb(snapshot = null) {
+    if (!this.db && !snapshot) return this.state;
     try {
-      const { nurtureStates } = await this.db.loadAccountRuntimeStates();
+      const data = snapshot || await this.db.loadAccountRuntimeStates();
+      const nurtureStates = data?.nurtureStates;
       if (nurtureStates && typeof nurtureStates === 'object') {
-        this.state = this.#sanitizeRuntimeStates(nurtureStates);
+        if (data?.incremental) {
+          const sanitized = this.#sanitizeRuntimeStates(nurtureStates);
+          this.state = { ...this.state, ...sanitized };
+        } else {
+          this.state = this.#sanitizeRuntimeStates(nurtureStates);
+        }
       }
     } catch { /* ignore */ }
     return this.state;

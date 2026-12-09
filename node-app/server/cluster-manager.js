@@ -668,7 +668,7 @@ class ClusterManager {
           }
           if (accChanged || rtChanged) {
             this._lastRuntimeSyncAt = Date.now();
-            if (this._onRuntimeSync) await this._onRuntimeSync().catch(() => {});
+            if (this._onRuntimeSync) await this._onRuntimeSync(prev, digest).catch(() => {});
           }
         }
       } else if (this._getLocalBoundCount && this._onBindingSync) {
@@ -678,10 +678,10 @@ class ClusterManager {
           await this._onBindingSync().catch(() => {});
         }
       }
-      // 定期（每 60s）刷新运行态缓存，保证控制台看到别机最新养号/健康度/特惠结果
-      if (this._onRuntimeSync && Date.now() - Number(this._lastRuntimeSyncAt || 0) > 60_000) {
+      // 兜底同步间隔放宽至 5 分钟（平时已由 15s 摘要中的 runtimeMaxUpdated 精确增量触发，避免 6 机反复全表拉取打满 PG 带宽）
+      if (this._onRuntimeSync && Date.now() - Number(this._lastRuntimeSyncAt || 0) > 300_000) {
         this._lastRuntimeSyncAt = Date.now();
-        await this._onRuntimeSync().catch(() => {});
+        await this._onRuntimeSync(this._lastAccountDigest, this._lastAccountDigest).catch(() => {});
       }
     } catch (e) {
       this.log(`[集群] 心跳上报异常：${e.message}`);

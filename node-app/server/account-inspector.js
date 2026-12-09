@@ -284,11 +284,18 @@ class AccountInspector {
     return this.profiles;
   }
 
-  async reloadFromDb() {
-    if (!this.db) return this.profiles;
+  async reloadFromDb(snapshot = null) {
+    if (!this.db && !snapshot) return this.profiles;
     try {
-      const { profiles } = await this.db.loadAccountRuntimeStates();
-      if (profiles && typeof profiles === 'object') this.profiles = { ...profiles };
+      const data = snapshot || await this.db.loadAccountRuntimeStates();
+      const profiles = data?.profiles;
+      if (profiles && typeof profiles === 'object') {
+        if (data?.incremental) {
+          Object.assign(this.profiles, profiles);
+        } else {
+          this.profiles = { ...profiles };
+        }
+      }
     } catch { /* ignore */ }
     return this.profiles;
   }

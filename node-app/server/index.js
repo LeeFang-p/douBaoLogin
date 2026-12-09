@@ -722,11 +722,18 @@ clusterManager.setBindingSyncHandler({
     }
     return accountStore.load();
   },
-  syncRuntime: async () => {
+  syncRuntime: async (prevDigest, nextDigest) => {
+    const sinceMs = prevDigest && prevDigest.runtimeMaxUpdated > 0
+      ? Math.max(0, Number(prevDigest.runtimeMaxUpdated) - 2000)
+      : 0;
+    const snap = typeof db.loadAccountRuntimeStatesSince === 'function'
+      ? await db.loadAccountRuntimeStatesSince(sinceMs).catch(() => null)
+      : null;
+    if (!snap) return;
     await Promise.all([
-      accountInspector.reloadFromDb().catch(() => {}),
-      accountNurture.reloadFromDb().catch(() => {}),
-      healthTracker.reloadFromDb().catch(() => {}),
+      accountInspector.reloadFromDb(snap).catch(() => {}),
+      accountNurture.reloadFromDb(snap).catch(() => {}),
+      healthTracker.reloadFromDb(snap).catch(() => {}),
     ]);
   },
 });
@@ -1060,7 +1067,9 @@ clusterManager.init()
     await accountNurture.init().catch(() => {});
     accountNurture.start();
     clusterScheduler.start();
-    smsListEngine.startWorker();
+    if (!clusterManager.isConsoleOnly) {
+      smsListEngine.startWorker();
+    }
     healthTracker.startDailyCleanup({
       clusterManager,
       genTmpDir: path.join(PROJECT_ROOT, 'doubao_output', '.gen'),

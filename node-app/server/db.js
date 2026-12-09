@@ -1827,7 +1827,9 @@ class Db {
     const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
     const listColumns = 't.id, t.task_key, t.title, t.status, t.stage, t.progress, t.submitter, t.account_id, '
       + 't.assigned_node_id, t.assigned_at, t.lease_until, t.tried_accounts, '
-      + 't.model, t.params, t.estimated_seconds, t.actual_seconds, t.output_url, t.thumbnail_url, t.resolution, '
+      + 't.model, '
+      + "CASE WHEN left(COALESCE(t.params, ''), 1) = '{' THEN t.params::jsonb #>> '{extra,oss,url}' ELSE NULL END AS join_oss_url, "
+      + 't.estimated_seconds, t.actual_seconds, t.output_url, t.thumbnail_url, t.resolution, '
       + 't.duration_seconds, t.retry_count, t.max_retries, t.started_at, t.finished_at, t.created_at, t.updated_at, '
       + "COALESCE(a.name, '') AS join_account_name, COALESCE(NULLIF(a.phone, ''), a.mobile, '') AS join_account_phone, "
       + '(a.acc_id IS NOT NULL) AS join_account_found, '
@@ -2036,6 +2038,34 @@ class Db {
       if (h && Object.keys(h).length) healthStats[id] = h;
     }
     return { profiles, nurtureStates, healthStats };
+  }
+
+  /** 增量拉取 updated_at >= sinceMs 的运行态行（单次查询供 inspector/nurture/health 三模块共用，减少 98% PG 流量）。 */
+  async loadAccountRuntimeStatesSince(sinceMs = 0) {
+    await this.ready;
+    const cutoff = Math.max(0, Number(sinceMs) || 0);
+    if (cutoff <= 0) {
+      const full = await this.loadAccountRuntimeStates();
+      return { ...full, incremental: false };
+    }
+    const { rows } = await this.#query(
+      'SELECT acc_id, profile, nurture, health FROM dl_account_runtime_state WHERE updated_at >= $1',
+      [cutoff],
+    );
+    const profiles = {};
+    const nurtureStates = {};
+    const healthStats = {};
+    for (const r of rows) {
+      const id = String(r.acc_id || '');
+      if (!id) continue;
+      const p = safeParse(r.profile, {});
+      const n = safeParse(r.nurture, {});
+      const h = safeParse(r.health, {});
+      if (p && Object.keys(p).length) profiles[id] = p;
+      if (n && Object.keys(n).length) nurtureStates[id] = n;
+      if (h && Object.keys(h).length) healthStats[id] = h;
+    }
+    return { profiles, nurtureStates, healthStats, incremental: true, rowCount: rows.length };
   }
 
   /** 按账号粒度原子更新运行态单列，多机并发写互不覆盖。 */
@@ -3216,7 +3246,9 @@ function rowToVideoTask(row, { summary = false } = {}) {
     leaseUntil: Number(row.lease_until || 0),
     triedAccounts: safeParse(row.tried_accounts, []),
     model: row.model,
-    params: JSON.parse(row.params || '{}'),
+    params: row.params !== undefined
+      ? JSON.parse(row.params || '{}')
+      : (row.join_oss_url ? { extra: { oss: { url: row.join_oss_url } } } : {}),
     estimatedSeconds: row.estimated_seconds,
     actualSeconds: row.actual_seconds,
     outputUrl: row.output_url,

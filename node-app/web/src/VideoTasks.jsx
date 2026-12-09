@@ -841,8 +841,8 @@ export default function VideoTasksView() {
   useEffect(() => {
     if (!autoRefresh) return undefined;
     const timer = setInterval(() => {
-      if (!loading) load(true);
-    }, 5000);
+      if (!loading && !document.hidden) load(true);
+    }, 8000);
     return () => clearInterval(timer);
   }, [autoRefresh, load, loading]);
 
