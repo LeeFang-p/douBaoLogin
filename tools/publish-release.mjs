@@ -299,11 +299,13 @@ async function main() {
     const downloadUrl = await uploadToRainYunOss(ossCfg, ossKey, zipPath);
     console.log('    上传成功！');
 
-    // 9. 发布到独立版本控制中心
+    // 9. 发布到独立版本控制中心（优先 CLI 参数 > 环境变量 > runtime/release-center.json > release-server/config.json）
+    const rcInfoPath = path.join(PROJECT_ROOT, 'runtime', 'release-center.json');
+    const rcInfo = fs.existsSync(rcInfoPath) ? JSON.parse(fs.readFileSync(rcInfoPath, 'utf8')) : {};
     const relCfgPath = path.join(PROJECT_ROOT, 'release-server', 'config.json');
     const localRelCfg = fs.existsSync(relCfgPath) ? JSON.parse(fs.readFileSync(relCfgPath, 'utf8')) : {};
-    const serverUrl = String(args.server || process.env.RELEASE_SERVER_URL || (localRelCfg.port ? `http://127.0.0.1:${localRelCfg.port}` : '')).replace(/\/+$/, '');
-    const adminToken = String(args.token || process.env.RELEASE_ADMIN_TOKEN || localRelCfg.adminToken || '').trim();
+    const serverUrl = String(args.server || process.env.RELEASE_SERVER_URL || rcInfo.url || (localRelCfg.port ? `http://127.0.0.1:${localRelCfg.port}` : '')).replace(/\/+$/, '');
+    const adminToken = String(args.token || process.env.RELEASE_ADMIN_TOKEN || rcInfo.adminToken || localRelCfg.adminToken || '').trim();
     if (!serverUrl) {
       console.log('未指定 --server（版本中心地址），已上传 OSS，可手工在版本中心登记：', { version, ossKey, sha256, sizeBytes });
       return;

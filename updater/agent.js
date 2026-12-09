@@ -27,6 +27,9 @@ const NODE_ID_FILE = path.join(RUNTIME_DIR, 'node-id.json');
 const INTERNAL_TOKEN_FILE = path.join(RUNTIME_DIR, 'internal-token.txt');
 const LOCK_FILE = path.join(RUNTIME_DIR, 'updater.lock');
 const DEPS_STATE_FILE = path.join(RUNTIME_DIR, 'updater-deps.json');
+const CFG_STATE_FILE = path.join(RUNTIME_DIR, 'updater-config-state.json');
+const DB_CONFIG_FILE = path.join(RUNTIME_DIR, 'db-config.json');
+const OSS_CONFIG_FILE = path.join(PROJECT_ROOT, 'doubao-web-mcp', 'oss-config.json');
 const LOG_FILE = path.join(RUNTIME_DIR, 'updater.log');
 
 fs.mkdirSync(RUNTIME_DIR, { recursive: true });
@@ -416,39 +419,173 @@ async function reportToCenter(cfg, identity, payload) {
   } catch { /* 忽略上报网络抖动 */ }
 }
 
+function getAppliedConfigHash() {
+  const st = readJsonSafe(CFG_STATE_FILE, {}) || {};
+  return String(st.configHash || '');
+}
+
+/** 从版本中心同步雨云 OSS 与 PostgreSQL 配置（不走压缩包，走鉴权 API 直发），返回 { synced, dbChanged, configHash }。 */
+async function syncRuntimeConfigIfNeeded(cfg, remoteConfigHash) {
+  const targetHash = String(remoteConfigHash || '').trim();
+  const curHash = getAppliedConfigHash();
+  const missingOss = !fs.existsSync(OSS_CONFIG_FILE);
+  if (!targetHash || (targetHash === curHash && !missingOss)) {
+    return { synced: false, dbChanged: false, configHash: curHash };
+  }
+  const res = await fetch(`${cfg.releaseServerUrl}/api/releases/config`, {
+    headers: cfg.apiToken ? { 'x-release-token': cfg.apiToken } : {},
+    signal: AbortSignal.timeout(10_000),
+  });
+  const data = await res.json();
+  if (!res.ok || !data.ok) throw new Error(data.error || `拉取配置失败 HTTP ${res.status}`);
+
+  // 1) 写入雨云 OSS 配置（云机不写本地 Clash proxy，直连雨云）
+  if (data.oss && data.oss.access_key && data.oss.secret_key) {
+    const ossDoc = {
+      endpoint: String(data.oss.endpoint || 'https://cn-nb2.rains3.com').trim(),
+      region: String(data.oss.region || 'cn-nb2').trim(),
+      access_key: String(data.oss.access_key).trim(),
+      secret_key: String(data.oss.secret_key).trim(),
+      bucket: String(data.oss.bucket || 'qora1').trim(),
+    };
+    const nextOssText = `${JSON.stringify(ossDoc, null, 2)}\n`;
+    const prevOssText = fs.existsSync(OSS_CONFIG_FILE) ? fs.readFileSync(OSS_CONFIG_FILE, 'utf8') : '';
+    if (nextOssText !== prevOssText) {
+      fs.mkdirSync(path.dirname(OSS_CONFIG_FILE), { recursive: true });
+      fs.writeFileSync(OSS_CONFIG_FILE, nextOssText, 'utf8');
+      log(`已同步雨云 OSS 配置至 ${OSS_CONFIG_FILE} (bucket=${ossDoc.bucket})`);
+    }
+  }
+
+  // 2) 写入 PostgreSQL 配置（dbUrl 或 poolMax 变更时标记需重启 DoubaoServer）
+  let dbChanged = false;
+  if (data.database && data.database.dbUrl) {
+    const prevDb = readJsonSafe(DB_CONFIG_FILE, {}) || {};
+    const nextDb = {
+      dbUrl: String(data.database.dbUrl).trim(),
+      poolMax: Number(data.database.poolMax) || 7,
+      configVersion: Number(data.configVersion || 0),
+      configHash: targetHash,
+      updatedAt: Date.now(),
+    };
+    if (String(prevDb.dbUrl || '') !== nextDb.dbUrl || Number(prevDb.poolMax || 0) !== nextDb.poolMax) {
+      dbChanged = true;
+    }
+    fs.writeFileSync(DB_CONFIG_FILE, `${JSON.stringify(nextDb, null, 2)}\n`, 'utf8');
+    if (dbChanged) log(`已同步 PostgreSQL 配置至 ${DB_CONFIG_FILE} (poolMax=${nextDb.poolMax})`);
+  }
+
+  fs.writeFileSync(CFG_STATE_FILE, `${JSON.stringify({
+    configVersion: Number(data.configVersion || 0),
+    configHash: targetHash,
+    appliedAt: Date.now(),
+  }, null, 2)}\n`, 'utf8');
+
+  return { synced: true, dbChanged, configHash: targetHash };
+}
+
 let upgrading = false;
+let currentState = 'up_to_date';
+let currentMessage = '长连接已就绪';
+let agentWs = null;
+let wsReconnectDelay = 2000;
+let wsConnected = false;
 
-async function pollOnce() {
-  if (upgrading) return;
+function sampleLocalResources() {
+  let memFreeGb = Math.round((os.freemem() / (1024 ** 3)) * 100) / 100;
+  let diskFreeGb = null;
+  try {
+    if (typeof fs.statfsSync === 'function') {
+      const st = fs.statfsSync(PROJECT_ROOT);
+      diskFreeGb = Math.round(((Number(st.bavail || st.bfree || 0) * Number(st.bsize || 0)) / (1024 ** 3)) * 10) / 10;
+    }
+  } catch { /* ignore */ }
+  return { memFreeGb, diskFreeGb };
+}
+
+async function sampleLocalActivity(port) {
+  try {
+    const r = await localServerFetch(port, '/api/internal/activity');
+    if (r.ok) {
+      return { videoRunning: Number(r.data.videoRunning || 0), smsRunning: Number(r.data.smsRunning || 0) };
+    }
+  } catch { /* ignore */ }
+  return { videoRunning: 0, smsRunning: 0 };
+}
+
+async function sendWsHeartbeat() {
+  if (!agentWs || agentWs.readyState !== 1) return;
   const cfg = loadUpdaterConfig();
-  if (!cfg.enabled || !cfg.releaseServerUrl) return;
+  const identity = getNodeIdentity();
+  const cur = getLocalVersionInfo();
+  const envCheck = checkRuntimeEnv();
+  const res = sampleLocalResources();
+  const act = await sampleLocalActivity(cfg.localServerPort);
+  try {
+    agentWs.send(JSON.stringify({
+      type: 'heartbeat',
+      nodeId: identity.nodeId,
+      nodeName: identity.nodeName,
+      currentVersion: cur.version,
+      commit: cur.commit,
+      codeHash: cur.codeHash,
+      configHash: getAppliedConfigHash(),
+      state: currentState,
+      message: currentMessage,
+      envOk: envCheck.ok,
+      envDetail: envCheck.detail,
+      videoRunning: act.videoRunning,
+      smsRunning: act.smsRunning,
+      memFreeGb: res.memFreeGb,
+      diskFreeGb: res.diskFreeGb,
+      uptimeSec: Math.round(process.uptime()),
+    }));
+  } catch { /* ignore */ }
+}
 
+async function handleSyncOrPush(latestResp, triggerReason = 'poll') {
+  if (upgrading || !latestResp) return;
+  const cfg = loadUpdaterConfig();
   const identity = getNodeIdentity();
   const cur = getLocalVersionInfo();
   const envCheck = checkRuntimeEnv();
 
-  let latestResp;
-  try {
-    const qs = new URLSearchParams({ nodeId: identity.nodeId, nodeName: identity.nodeName });
-    const res = await fetch(`${cfg.releaseServerUrl}/api/releases/latest?${qs}`, {
-      headers: cfg.apiToken ? { 'x-release-token': cfg.apiToken } : {},
-      signal: AbortSignal.timeout(10_000),
-    });
-    latestResp = await res.json();
-    if (!res.ok || !latestResp.ok) throw new Error(latestResp.error || `HTTP ${res.status}`);
-  } catch (err) {
-    log(`拉取版本中心失败：${err.message}`);
-    return;
+  // 先同步集中下发的 OSS / PostgreSQL 配置
+  let appliedConfigHash = getAppliedConfigHash();
+  let pendingDbRestart = false;
+  if (latestResp.configHash) {
+    try {
+      const cfgSync = await syncRuntimeConfigIfNeeded(cfg, latestResp.configHash);
+      appliedConfigHash = cfgSync.configHash || appliedConfigHash;
+      pendingDbRestart = Boolean(cfgSync.dbChanged);
+    } catch (cfgErr) {
+      log(`同步集中配置失败：${cfgErr.message}`);
+    }
   }
 
   const latest = latestResp.latest;
   if (!latest || !latestResp.eligible) {
+    if (pendingDbRestart) {
+      log('检测到数据库配置变更，优雅排空并重启 DoubaoServer 使新连接生效...');
+      currentState = 'draining';
+      currentMessage = '数据库配置变更，排空重启中';
+      await sendWsHeartbeat();
+      await waitForGracefulDrain(cfg.localServerPort, cfg.drainTimeoutSec);
+      stopWorkerServices(cfg.localServerPort);
+      await sleep(1500);
+      startWorkerServices();
+      await sleep(3000);
+      await setLocalDraining(cfg.localServerPort, false);
+    }
+    currentState = 'up_to_date';
+    currentMessage = pendingDbRestart ? '已同步最新 OSS/数据库配置' : (latest ? '不在灰度目标列表内' : '已连接控制中心');
     await reportToCenter(cfg, identity, {
       currentVersion: cur.version,
       commit: cur.commit,
       codeHash: cur.codeHash,
-      state: 'up_to_date',
-      message: latest ? '不在灰度目标列表内' : '版本中心尚未发布版本',
+      configHash: appliedConfigHash,
+      state: currentState,
+      message: currentMessage,
       envOk: envCheck.ok,
       envDetail: envCheck.detail,
     });
@@ -459,19 +596,33 @@ async function pollOnce() {
     || (!latest.codeHash && cur.version === latest.version);
 
   if (alreadyLatest) {
-    // 即使代码已是最新，若检测到环境缺件则自动静默补齐
     if (!envCheck.ok) {
       log(`代码已是最新 v${cur.version}，但检测到环境异常（${envCheck.detail}），触发自愈...`);
       healRuntimeEnv(latest.deps || {});
     }
+    if (pendingDbRestart) {
+      log('检测到数据库配置变更，优雅排空并重启 DoubaoServer 使新连接生效...');
+      currentState = 'draining';
+      currentMessage = '数据库配置变更，排空重启中';
+      await sendWsHeartbeat();
+      await waitForGracefulDrain(cfg.localServerPort, cfg.drainTimeoutSec);
+      stopWorkerServices(cfg.localServerPort);
+      await sleep(1500);
+      startWorkerServices();
+      await sleep(3000);
+      await setLocalDraining(cfg.localServerPort, false);
+    }
     const postEnv = checkRuntimeEnv();
+    currentState = 'up_to_date';
+    currentMessage = pendingDbRestart ? '已同步最新数据库与 OSS 配置并重启生效' : '已运行最新版本';
     await reportToCenter(cfg, identity, {
       currentVersion: cur.version,
       commit: cur.commit,
       codeHash: cur.codeHash,
+      configHash: appliedConfigHash,
       targetVersion: latest.version,
-      state: 'up_to_date',
-      message: '已运行最新版本',
+      state: currentState,
+      message: currentMessage,
       envOk: postEnv.ok,
       envDetail: postEnv.detail,
     });
@@ -479,14 +630,17 @@ async function pollOnce() {
   }
 
   if (!latestResp.rollingAllowed) {
-    log(`发现新版本 v${latest.version}，当前正在升级节点数已达滚动并发上限（${(latestResp.updatingNodes || []).join(',')}），本轮礼让排队`);
+    log(`[${triggerReason}] 发现新版本 v${latest.version}，当前升级节点已达滚动并发上限，排队等待唤醒`);
+    currentState = 'idle';
+    currentMessage = '排队等待滚动升级令牌';
     await reportToCenter(cfg, identity, {
       currentVersion: cur.version,
       commit: cur.commit,
       codeHash: cur.codeHash,
+      configHash: appliedConfigHash,
       targetVersion: latest.version,
-      state: 'idle',
-      message: '排队等待滚动升级配额',
+      state: currentState,
+      message: currentMessage,
       envOk: envCheck.ok,
       envDetail: envCheck.detail,
     });
@@ -500,14 +654,17 @@ async function pollOnce() {
   const backupDir = path.join(RELEASES_DIR, `_backup_${cur.version || 'prev'}_${Date.now()}`);
 
   try {
-    log(`发现新版本 v${latest.version}（当前 v${cur.version} #${cur.codeHash} → 目标 #${latest.codeHash}），开始下载...`);
+    log(`[${triggerReason}] 收到新版本 v${latest.version}（当前 v${cur.version} #${cur.codeHash} → 目标 #${latest.codeHash}），立即开始下载...`);
+    currentState = 'downloading';
+    currentMessage = `正在从雨云 OSS 下载 v${latest.version}`;
     await reportToCenter(cfg, identity, {
       currentVersion: cur.version,
       commit: cur.commit,
       codeHash: cur.codeHash,
+      configHash: appliedConfigHash,
       targetVersion: latest.version,
-      state: 'downloading',
-      message: `正在从雨云 OSS 下载 v${latest.version}`,
+      state: currentState,
+      message: currentMessage,
       envOk: envCheck.ok,
       envDetail: envCheck.detail,
     });
@@ -523,21 +680,25 @@ async function pollOnce() {
     }
     log(`安装包下载并校验 SHA256 通过（${(buf.length / (1024 * 1024)).toFixed(2)} MB）`);
 
-    // 优雅排空（除非紧急强制更新）
     if (!latest.forceImmediate) {
+      currentState = 'draining';
+      currentMessage = '已切为排空状态，等待在途任务跑完';
       await reportToCenter(cfg, identity, {
         currentVersion: cur.version,
         commit: cur.commit,
         codeHash: cur.codeHash,
+        configHash: appliedConfigHash,
         targetVersion: latest.version,
-        state: 'draining',
-        message: '已切为排空状态，等待在途任务跑完',
+        state: currentState,
+        message: currentMessage,
       });
       await waitForGracefulDrain(cfg.localServerPort, cfg.drainTimeoutSec, async (msg) => {
+        currentMessage = msg;
         await reportToCenter(cfg, identity, {
           currentVersion: cur.version,
           commit: cur.commit,
           codeHash: cur.codeHash,
+          configHash: appliedConfigHash,
           targetVersion: latest.version,
           state: 'draining',
           message: msg,
@@ -547,46 +708,47 @@ async function pollOnce() {
       log('检测到强制立即更新标记，跳过排空直接重启升级');
     }
 
+    currentState = 'deploying';
+    currentMessage = '备份旧版本并部署新代码与环境自检';
     await reportToCenter(cfg, identity, {
       currentVersion: cur.version,
       commit: cur.commit,
       codeHash: cur.codeHash,
+      configHash: appliedConfigHash,
       targetVersion: latest.version,
-      state: 'deploying',
-      message: '备份旧版本并部署新代码与环境自检',
+      state: currentState,
+      message: currentMessage,
     });
 
-    // 解压到临时目录 + 备份当前旧版本
     extractZip(zipPath, extractDir);
     backupCurrentCode(backupDir);
 
-    // 停服务 → 严格白名单覆盖 → 环境依赖自检补齐 → 重启 3 大服务
     stopWorkerServices(cfg.localServerPort);
     await sleep(1500);
     copyFiltered(extractDir, PROJECT_ROOT, '');
     healRuntimeEnv(latest.deps || {});
     startWorkerServices();
 
-    // 健康自检
+    currentState = 'verifying';
+    currentMessage = '新服务已启动，正在进行 3001/3009 健康自检';
     await reportToCenter(cfg, identity, {
       currentVersion: cur.version,
       commit: cur.commit,
       codeHash: cur.codeHash,
+      configHash: appliedConfigHash,
       targetVersion: latest.version,
-      state: 'verifying',
-      message: '新服务已启动，正在进行 3001/3009 健康自检',
+      state: currentState,
+      message: currentMessage,
     });
     const health = await waitServiceHealthy(cfg.localServerPort, latest.version, latest.codeHash, 35);
     if (!health.ok) {
       throw new Error(health.error || '健康自检未通过');
     }
 
-    // 自检通过 → 解除排空 → 立即删除旧版本备份与安装包释放磁盘！
     await setLocalDraining(cfg.localServerPort, false);
     fs.rmSync(backupDir, { recursive: true, force: true });
     fs.rmSync(zipPath, { force: true });
     fs.rmSync(extractDir, { recursive: true, force: true });
-    // 清理历史残留备份
     for (const ent of fs.readdirSync(RELEASES_DIR, { withFileTypes: true })) {
       if (ent.isDirectory() && ent.name.startsWith('_backup_')) {
         fs.rmSync(path.join(RELEASES_DIR, ent.name), { recursive: true, force: true });
@@ -595,14 +757,17 @@ async function pollOnce() {
 
     const nextVer = getLocalVersionInfo();
     const postEnv = checkRuntimeEnv();
+    currentState = 'up_to_date';
+    currentMessage = `已成功升级至 v${nextVer.version} 并清理旧版本`;
     log(`✅ 升级成功：v${cur.version} → v${nextVer.version} (#${nextVer.codeHash})，旧版本备份与安装包已清理`);
     await reportToCenter(cfg, identity, {
       currentVersion: nextVer.version,
       commit: nextVer.commit,
       codeHash: nextVer.codeHash,
+      configHash: appliedConfigHash,
       targetVersion: latest.version,
-      state: 'up_to_date',
-      message: `已成功升级至 v${nextVer.version} 并清理旧版本`,
+      state: currentState,
+      message: currentMessage,
       envOk: postEnv.ok,
       envDetail: postEnv.detail,
     });
@@ -625,30 +790,108 @@ async function pollOnce() {
     fs.rmSync(extractDir, { recursive: true, force: true });
 
     const curAfter = getLocalVersionInfo();
+    currentState = 'rolled_back';
+    currentMessage = `升级失败已回滚：${String(err.message || err).slice(0, 180)}`;
     await reportToCenter(cfg, identity, {
       currentVersion: curAfter.version,
       commit: curAfter.commit,
       codeHash: curAfter.codeHash,
+      configHash: appliedConfigHash,
       targetVersion: latest.version,
-      state: 'rolled_back',
-      message: `升级失败已回滚：${String(err.message || err).slice(0, 180)}`,
+      state: currentState,
+      message: currentMessage,
     });
   } finally {
     upgrading = false;
   }
 }
 
-acquireSingleInstanceLock();
-log(`DoubaoUpdater 守护进程已启动 (pid=${process.pid}, root=${PROJECT_ROOT})`);
-pollOnce().catch(() => {});
+async function pollOnce() {
+  if (upgrading) return;
+  const cfg = loadUpdaterConfig();
+  if (!cfg.enabled || !cfg.releaseServerUrl) return;
+  const identity = getNodeIdentity();
+  try {
+    const qs = new URLSearchParams({ nodeId: identity.nodeId, nodeName: identity.nodeName });
+    const res = await fetch(`${cfg.releaseServerUrl}/api/releases/latest?${qs}`, {
+      headers: cfg.apiToken ? { 'x-release-token': cfg.apiToken } : {},
+      signal: AbortSignal.timeout(10_000),
+    });
+    const latestResp = await res.json();
+    if (!res.ok || !latestResp.ok) throw new Error(latestResp.error || `HTTP ${res.status}`);
+    await handleSyncOrPush(latestResp, 'http_poll');
+  } catch (err) {
+    log(`HTTP 兜底拉取失败：${err.message}`);
+  }
+}
 
+function connectAgentWebSocket() {
+  const cfg = loadUpdaterConfig();
+  if (!cfg.enabled || !cfg.releaseServerUrl || typeof WebSocket !== 'function') return;
+  const identity = getNodeIdentity();
+  const baseWs = cfg.releaseServerUrl.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
+  const qs = new URLSearchParams({
+    nodeId: identity.nodeId,
+    nodeName: identity.nodeName,
+    ...(cfg.apiToken ? { token: cfg.apiToken } : {}),
+  });
+  const wsUrl = `${baseWs}/ws/agent?${qs.toString()}`;
+  try {
+    const ws = new WebSocket(wsUrl);
+    agentWs = ws;
+    ws.addEventListener('open', () => {
+      wsConnected = true;
+      wsReconnectDelay = 2000;
+      log(`✅ 已与控制中心建立 WebSocket 长连接 (${baseWs}/ws/agent)`);
+      sendWsHeartbeat().catch(() => {});
+    });
+    ws.addEventListener('message', (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data || '{}'));
+        if (msg.type === 'sync' || msg.type === 'release_update') {
+          handleSyncOrPush(msg, `ws_${msg.reason || msg.type}`).catch((e) => log(`处理推送异常：${e.message}`));
+        } else if (msg.type === 'config_update') {
+          log(`收到控制中心即时配置推送 (#${msg.configHash || '-'})，立即同步...`);
+          handleSyncOrPush({ configHash: msg.configHash, latest: null, eligible: false }, 'ws_config_push').catch((e) => log(`配置同步异常：${e.message}`));
+        }
+      } catch { /* ignore */ }
+    });
+    ws.addEventListener('close', () => {
+      wsConnected = false;
+      if (agentWs === ws) {
+        agentWs = null;
+        const delay = wsReconnectDelay;
+        wsReconnectDelay = Math.min(30_000, wsReconnectDelay * 2);
+        log(`长连接已断开，${Math.round(delay / 1000)}s 后自动重连...`);
+        setTimeout(() => connectAgentWebSocket(), delay);
+      }
+    });
+    ws.addEventListener('error', () => {
+      // close 事件会紧随触发重连
+    });
+  } catch (err) {
+    log(`建立长连接失败：${err.message}`);
+    setTimeout(() => connectAgentWebSocket(), 5000);
+  }
+}
+
+acquireSingleInstanceLock();
+log(`DoubaoUpdater 长连接守护进程已启动 (pid=${process.pid}, root=${PROJECT_ROOT})`);
+connectAgentWebSocket();
+
+// 每 15 秒通过长连接持续发送心跳（上报版本、配置、环境、在途任务、内存磁盘）
+setInterval(() => {
+  if (wsConnected) sendWsHeartbeat().catch(() => {});
+}, 15_000);
+
+// HTTP 兜底巡检：仅在长连接意外断开时保底轮询，不断档
 const scheduleNext = () => {
   const cfg = loadUpdaterConfig();
   setTimeout(async () => {
     try {
-      await pollOnce();
+      if (!wsConnected) await pollOnce();
     } catch (e) {
-      log('轮询异常：', e.message);
+      log('兜底轮询异常：', e.message);
     } finally {
       scheduleNext();
     }

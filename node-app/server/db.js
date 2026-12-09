@@ -13,6 +13,8 @@
  */
 
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
 const { Pool } = require('pg');
 
 function hashPassword(password) {
@@ -105,6 +107,22 @@ class Db {
   constructor(config = {}) {
     const { parse } = require('pg-connection-string');
     let cfg = { ...DEFAULT_PG };
+    // 优先读取版本中心自动下发的 runtime/db-config.json（环境变量 DB_URL 仍具最高优先级）
+    try {
+      const dbCfgPath = path.resolve(__dirname, '..', '..', 'runtime', 'db-config.json');
+      if (fs.existsSync(dbCfgPath)) {
+        const diskCfg = JSON.parse(fs.readFileSync(dbCfgPath, 'utf8'));
+        if (diskCfg && typeof diskCfg === 'object') {
+          if (diskCfg.dbUrl) {
+            const parsedDisk = parse(String(diskCfg.dbUrl).trim());
+            cfg = { ...cfg, ...parsedDisk, password: parsedDisk.password || cfg.password };
+          }
+          if (Number(diskCfg.poolMax) >= 2 && process.env.CLUSTER_CONSOLE_ONLY !== '1' && !process.env.DB_POOL_MAX) {
+            cfg.max = Math.max(2, Math.min(20, Math.round(Number(diskCfg.poolMax))));
+          }
+        }
+      }
+    } catch { /* ignore */ }
     if (process.env.DB_URL) {
       const parsed = parse(process.env.DB_URL);
       cfg = { ...cfg, ...parsed, password: process.env.DB_PASSWORD || parsed.password };

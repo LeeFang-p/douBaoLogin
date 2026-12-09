@@ -2,8 +2,11 @@
   "name": "doubao-release-server",
   "version": "1.0.0",
   "private": true,
-  "description": "独立版本控制中心（不接任务、不绑账号，仅管理版本元数据、雨云 OSS 安装包直链与节点升级状态）",
+  "description": "独立版本控制中心（WebSocket 长连接实时心跳 + 毫秒级推送 + 雨云 OSS 直传）",
   "scripts": {
     "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
   }
 }
