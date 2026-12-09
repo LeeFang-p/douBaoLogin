@@ -293,6 +293,7 @@ function isProtectedRelPath(rel) {
   if (!norm || norm.includes('..')) return true;
   const parts = norm.split('/');
   if (PROTECTED_TOP.has(parts[0])) return true;
+  if (parts.some((p) => p.startsWith('.doubao-'))) return true;
   if (parts.includes('node_modules') || parts.includes('.venv') || parts.includes('__pycache__') || parts.includes('risk-debug')) return true;
   if (norm === 'doubao-web-mcp/oss-config.json') return true;
   return false;

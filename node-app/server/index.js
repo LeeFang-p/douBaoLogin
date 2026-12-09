@@ -456,7 +456,7 @@ async function resolveAuthSession(req) {
   return { token, ...sess };
 }
 
-const PUBLIC_API_PATHS = new Set(['/auth/login', '/auth/logout', '/auth/me', '/system/health']);
+const PUBLIC_API_PATHS = new Set(['/auth/login', '/auth/logout', '/auth/me', '/system/health', '/version']);
 
 app.use('/api', async (req, res, next) => {
   const internalHdr = String(req.headers['x-internal-token'] || '').trim();

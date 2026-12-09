@@ -225,11 +225,11 @@ async function main() {
     fs.mkdirSync(path.join(stageRoot, 'node-app'), { recursive: true });
     fs.copyFileSync(path.join(PROJECT_ROOT, 'node-app', 'package.json'), path.join(stageRoot, 'node-app', 'package.json'));
 
-    // 2. node-app/server/（排除 node_modules 与临时日志）
+    // 2. node-app/server/（排除 node_modules、.doubao-profile-* 隐藏目录、test 与临时日志）
     copyFiltered(
       path.join(PROJECT_ROOT, 'node-app', 'server'),
       path.join(stageRoot, 'node-app', 'server'),
-      (_p, name, isDir) => (isDir && name === 'node_modules') || name.endsWith('.log') || name.endsWith('.tmp'),
+      (_p, name, isDir) => (isDir && (name === 'node_modules' || name === 'test' || name.startsWith('.'))) || name.endsWith('.log') || name.endsWith('.tmp'),
     );
 
     // 3. node-app/web/dist/
