@@ -14,6 +14,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { AsyncLocalStorage } = require('node:async_hooks');
+const { getServerVersion } = require('./version');
 
 const CLUSTER_CONFIG_KEY = 'cluster_config';
 const NODE_CIRCUIT_KEY = 'cluster_node_circuits';
@@ -370,6 +371,7 @@ class ClusterManager {
       publicIp: this.publicIp || '',
       pid: process.pid,
       uptimeSec: Math.round(process.uptime()),
+      version: getServerVersion(),
       services: svcSnapshot || this._lastSvcSnapshot || null,
       ipDriftAlert: drift,
     };
@@ -705,12 +707,25 @@ class ClusterManager {
     ]);
     const now = Date.now();
     const timeoutMs = (this.config.heartbeatTimeoutSec || 45) * 1000;
+    const localVer = getServerVersion();
+    let expectedHash = localVer.codeHash;
+    let expectedBuiltAt = Number(localVer.builtAt || 0);
+    for (const n of nodes) {
+      const online = n.lastHeartbeatAt > 0 && (now - n.lastHeartbeatAt) <= timeoutMs;
+      const v = n.hostInfo?.version;
+      if (online && v?.codeHash && Number(v.builtAt || 0) > expectedBuiltAt) {
+        expectedBuiltAt = Number(v.builtAt || 0);
+        expectedHash = v.codeHash;
+      }
+    }
     return nodes.map((n) => {
       const ageSec = n.lastHeartbeatAt ? Math.max(0, Math.round((now - n.lastHeartbeatAt) / 1000)) : 9999;
       const online = n.lastHeartbeatAt > 0 && (now - n.lastHeartbeatAt) <= timeoutMs;
       const circuitUntil = this.getNodeCircuitUntil(n.nodeId, now);
       const isConsoleOnly = (n.nodeId === this.nodeId && this.isConsoleOnly) || isConsoleOnlyNodeId(n.nodeId, n.nodeName);
       const effectiveEnabled = isConsoleOnly ? false : Boolean(n.enabled);
+      const nodeVer = n.nodeId === this.nodeId ? localVer : (n.hostInfo?.version || null);
+      const versionMismatch = Boolean(online && expectedHash && (!nodeVer?.codeHash || nodeVer.codeHash !== expectedHash));
       return {
         ...n,
         enabled: effectiveEnabled,
@@ -720,6 +735,9 @@ class ClusterManager {
         heartbeatAgeSec: ageSec,
         circuitUntil,
         circuitRemainingMin: circuitUntil > now ? Math.max(1, Math.ceil((circuitUntil - now) / 60_000)) : 0,
+        version: nodeVer,
+        expectedCodeHash: expectedHash,
+        versionMismatch,
         displayStatus: !online
           ? 'offline'
           : (isConsoleOnly

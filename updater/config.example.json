@@ -1,0 +1,8 @@
+{
+  "enabled": true,
+  "releaseServerUrl": "http://127.0.0.1:3780",
+  "apiToken": "CHANGE_ME_AGENT_TOKEN",
+  "pollIntervalSec": 60,
+  "drainTimeoutSec": 1200,
+  "localServerPort": 3001
+}

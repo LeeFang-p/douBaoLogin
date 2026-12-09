@@ -162,6 +162,24 @@ export default function ClusterSettings({ mode = 'all' }) {
           <div style={{ color: '#64748b' }}>
             {n.hostInfo?.hostname || ''} {n.hostInfo?.cpus ? `· ${n.hostInfo.cpus}C/${n.hostInfo.memGb}G` : ''}
           </div>
+          {(() => {
+            const v = n.version || n.hostInfo?.version;
+            if (!v) return null;
+            return (
+              <div style={{ marginTop: 3 }}>
+                <Tag
+                  color={n.versionMismatch ? 'warning' : 'cyan'}
+                  style={{ margin: 0, fontSize: 11 }}
+                  className="mono"
+                >
+                  v{v.version}{v.commit ? `·${v.commit}` : ''} #{v.codeHash || '?'}
+                </Tag>
+                {n.versionMismatch && (
+                  <Tag color="error" style={{ marginLeft: 4, fontSize: 11 }}>版本滞后</Tag>
+                )}
+              </div>
+            );
+          })()}
         </div>
       ),
     },

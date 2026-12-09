@@ -1,0 +1,14 @@
+{
+  "port": 3780,
+  "host": "0.0.0.0",
+  "apiToken": "CHANGE_ME_AGENT_TOKEN",
+  "adminToken": "CHANGE_ME_ADMIN_TOKEN",
+  "rollingMaxConcurrent": 2,
+  "oss": {
+    "endpoint": "https://cn-nb2.rains3.com",
+    "region": "cn-nb2",
+    "bucket": "qora1",
+    "accessKey": "",
+    "secretKey": ""
+  }
+}

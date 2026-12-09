@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Qora 集群版本控制中心</title>
+  <style>
+    :root { --bg:#0f172a; --card:#1e293b; --line:#334155; --text:#f1f5f9; --muted:#94a3b8; --blue:#38bdf8; --green:#22c55e; --orange:#f59e0b; --red:#ef4444; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; background:var(--bg); color:var(--text); }
+    .wrap { max-width: 1180px; margin: 0 auto; padding: 24px 20px 60px; }
+    .top { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin-bottom:20px; }
+    .title { font-size:20px; font-weight:700; display:flex; align-items:center; gap:10px; }
+    .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600; background:#1d4ed8; color:#dbeafe; }
+    .badge.ok { background:#14532d; color:#86efac; }
+    .badge.warn { background:#78350f; color:#fde68a; }
+    .badge.err { background:#7f1d1d; color:#fecaca; }
+    .badge.muted { background:#334155; color:#cbd5e1; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px 18px; margin-bottom:16px; }
+    .card h3 { margin:0 0 12px; font-size:15px; display:flex; align-items:center; justify-content:space-between; }
+    .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+    input, textarea, select { background:#0f172a; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:7px 10px; font-size:13px; }
+    button { background:#2563eb; color:#fff; border:none; border-radius:8px; padding:7px 14px; font-size:13px; font-weight:600; cursor:pointer; }
+    button:hover { background:#1d4ed8; }
+    button.ghost { background:#334155; }
+    button.ghost:hover { background:#475569; }
+    button.danger { background:#b91c1c; }
+    button.danger:hover { background:#991b1b; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th, td { text-align:left; padding:10px 8px; border-bottom:1px solid var(--line); vertical-align:middle; }
+    th { color:var(--muted); font-weight:600; font-size:12px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:12px; }
+    .muted { color:var(--muted); font-size:12px; }
+    .stats { display:grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap:12px; margin-bottom:16px; }
+    .stat { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; }
+    .stat .v { font-size:22px; font-weight:700; margin-bottom:4px; }
+    .stat .k { font-size:12px; color:var(--muted); }
+    .hidden { display:none !important; }
+    .toast { position:fixed; right:20px; bottom:20px; background:#0284c7; color:#fff; padding:10px 16px; border-radius:10px; font-size:13px; box-shadow:0 8px 24px rgba(0,0,0,.35); }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div class="title">
+      <span>Qora 独立版本控制中心</span>
+      <span class="badge">RainYun OSS 分发</span>
+    </div>
+    <div class="row">
+      <input id="adminTokenInput" type="password" placeholder="输入管理员 Admin Token" style="width:240px" />
+      <button onclick="saveTokenAndLoad()">连接 / 刷新</button>
+    </div>
+  </div>
+
+  <div id="authHint" class="card muted">
+    请在右上角输入版本中心 <span class="mono">config.json</span> 中的 <span class="mono">adminToken</span> 以管理版本发布、一键回滚与查看所有云机升级进度。
+  </div>
+
+  <div id="mainApp" class="hidden">
+    <div class="stats">
+      <div class="stat"><div class="v mono" id="stActive">—</div><div class="k">当前全集群生效版本</div></div>
+      <div class="stat"><div class="v" id="stNodes">0 / 0</div><div class="k">已同步最新 / 在线节点</div></div>
+      <div class="stat"><div class="v" id="stRolling">2</div><div class="k">滚动升级并发上限（台）</div></div>
+      <div class="stat"><div class="v" id="stOss">—</div><div class="k">雨云 OSS 动态续签直链</div></div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span>滚动升级策略设置</span>
+        <span class="muted">平时发版自动排空在途任务并错峰滚动升级；紧急止血可勾选强制立即更新</span>
+      </h3>
+      <div class="row">
+        <label class="muted">同时升级节点数：</label>
+        <input id="rollingInput" type="number" min="1" max="20" value="2" style="width:76px" />
+        <button class="ghost" onclick="saveRolling()">保存并发上限</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span>云工作机实时版本与环境状态</span>
+        <button class="ghost" onclick="loadAll()">刷新状态</button>
+      </h3>
+      <table>
+        <thead>
+          <tr>
+            <th>节点名称 / ID</th>
+            <th>当前版本</th>
+            <th>升级状态</th>
+            <th>运行环境自检</th>
+            <th>最近上报</th>
+          </tr>
+        </thead>
+        <tbody id="nodesTbody"></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h3>
+        <span>历史版本与一键发布 / 回滚</span>
+        <span class="muted">推荐使用本地脚本 <span class="mono">node tools/publish-release.mjs --version 1.0.x --notes "..."</span> 一键打包上传雨云 OSS 并发布</span>
+      </h3>
+      <table>
+        <thead>
+          <tr>
+            <th>版本号 / Commit</th>
+            <th>代码指纹 / 体积</th>
+            <th>更新说明</th>
+            <th>策略（灰度 / 强更）</th>
+            <th>发布时间</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="releasesTbody"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+<div id="toast" class="toast hidden"></div>
+<script>
+const $ = (id) => document.getElementById(id);
+let token = localStorage.getItem('qora_release_admin_token') || '';
+if (token) $('adminTokenInput').value = token;
+
+function showToast(msg, isErr = false) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.style.background = isErr ? '#dc2626' : '#0284c7';
+  el.classList.remove('hidden');
+  clearTimeout(window._tt);
+  window._tt = setTimeout(() => el.classList.add('hidden'), 3200);
+}
+
+async function api(path, opts = {}) {
+  const headers = { 'Content-Type': 'application/json', 'x-admin-token': token, ...(opts.headers || {}) };
+  const res = await fetch(path, { ...opts, headers });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function fmtTime(ts) {
+  if (!ts) return '—';
+  return new Date(Number(ts)).toLocaleString('zh-CN', { hour12: false });
+}
+
+function fmtSize(b) {
+  if (!b) return '—';
+  return (b / (1024 * 1024)).toFixed(2) + ' MB';
+}
+
+const STATE_LABEL = {
+  up_to_date: ['已同步', 'ok'],
+  idle: ['空闲', 'ok'],
+  draining: ['排空等待中', 'warn'],
+  downloading: ['下载校验中', 'warn'],
+  deploying: ['部署重启中', 'warn'],
+  verifying: ['健康自检中', 'warn'],
+  rolled_back: ['自检失败已回滚', 'err'],
+  error: ['升级异常', 'err'],
+};
+
+async function loadAll() {
+  if (!token) return;
+  try {
+    const data = await api('/api/releases');
+    $('authHint').classList.add('hidden');
+    $('mainApp').classList.remove('hidden');
+    $('stActive').textContent = data.activeVersion || '未发布';
+    $('stRolling').textContent = data.rollingMaxConcurrent || 2;
+    $('rollingInput').value = data.rollingMaxConcurrent || 2;
+    $('stOss').textContent = data.ossAutoSign ? '已开启（永不过期）' : '使用发布直链';
+
+    const nodes = data.nodes || [];
+    const onlineNodes = nodes.filter((n) => n.online);
+    const synced = onlineNodes.filter((n) => data.activeVersion && n.currentVersion === data.activeVersion);
+    $('stNodes').textContent = `${synced.length} / ${onlineNodes.length}`;
+
+    $('nodesTbody').innerHTML = nodes.length ? nodes.map((n) => {
+      const [stText, stCls] = STATE_LABEL[n.state] || [n.state || '未知', 'muted'];
+      const verMatch = data.activeVersion && n.currentVersion === data.activeVersion;
+      return `<tr>
+        <td><b>${n.nodeName || n.nodeId}</b><div class="mono muted">${n.nodeId}</div></td>
+        <td>
+          <span class="badge ${verMatch ? 'ok' : 'warn'} mono">${n.currentVersion || '未知'}</span>
+          <div class="mono muted">#${n.codeHash || '—'} ${n.commit ? '· ' + n.commit : ''}</div>
+        </td>
+        <td>
+          <span class="badge ${stCls}">${stText}</span>
+          ${n.message ? `<div class="muted" style="margin-top:3px;max-width:260px">${n.message}</div>` : ''}
+        </td>
+        <td>
+          <span class="badge ${n.envOk === false ? 'err' : 'ok'}">${n.envOk === false ? '环境异常' : '依赖完整'}</span>
+          ${n.envDetail ? `<div class="muted" style="margin-top:3px">${n.envDetail}</div>` : ''}
+        </td>
+        <td class="mono muted">${n.online ? `${n.ageSec}s 前` : `离线 ${n.ageSec}s`}</td>
+      </tr>`;
+    }).join('') : '<tr><td colspan="5" class="muted">暂无节点上报，请在云工作机启动 DoubaoUpdater 守护进程</td></tr>';
+
+    const rels = data.releases || [];
+    $('releasesTbody').innerHTML = rels.length ? rels.map((r) => {
+      const isActive = r.version === data.activeVersion;
+      const gray = (r.targetNodes || []).length ? `仅灰度：${r.targetNodes.join(', ')}` : '全集群推送';
+      return `<tr>
+        <td>
+          <b class="mono">${r.version}</b> ${isActive ? '<span class="badge ok">当前生效</span>' : ''}
+          <div class="mono muted">${r.commit || '—'}</div>
+        </td>
+        <td class="mono">
+          #${r.codeHash || '—'}<div class="muted">${fmtSize(r.sizeBytes)}</div>
+        </td>
+        <td style="max-width:280px">${r.notes || '—'}</td>
+        <td>
+          <div class="muted">${gray}</div>
+          ${r.forceImmediate ? '<span class="badge err" style="margin-top:3px">强制立即重启</span>' : '<span class="badge ok" style="margin-top:3px">优雅排空滚动</span>'}
+        </td>
+        <td class="mono muted">${fmtTime(r.publishedAt)}</td>
+        <td>
+          <div class="row">
+            ${!isActive ? `<button onclick="activateVersion('${r.version}', false)">切换为此版本</button>` : `<button class="ghost" onclick="activateVersion('${r.version}', ${!r.forceImmediate})">${r.forceImmediate ? '改回优雅排空' : '切为强制重启'}</button>`}
+            ${(r.targetNodes || []).length && isActive ? `<button class="ghost" onclick="promoteAll('${r.version}')">灰度转全量</button>` : ''}
+            ${!isActive ? `<button class="danger" onclick="deleteVersion('${r.version}')">删除</button>` : ''}
+          </div>
+        </td>
+      </tr>`;
+    }).join('') : '<tr><td colspan="6" class="muted">尚未发布任何版本</td></tr>';
+  } catch (e) {
+    showToast(e.message, true);
+  }
+}
+
+function saveTokenAndLoad() {
+  token = $('adminTokenInput').value.trim();
+  localStorage.setItem('qora_release_admin_token', token);
+  loadAll();
+}
+
+async function saveRolling() {
+  try {
+    const val = Math.max(1, Number($('rollingInput').value) || 2);
+    await api('/api/releases/activate', { method: 'POST', body: JSON.stringify({ rollingMaxConcurrent: val }) });
+    showToast(`滚动升级并发上限已更新为 ${val} 台`);
+    loadAll();
+  } catch (e) { showToast(e.message, true); }
+}
+
+async function activateVersion(version, forceImmediate) {
+  if (!confirm(`确认将全集群目标版本切换为 ${version}（${forceImmediate ? '强制立即重启' : '优雅排空滚动升级'}）？`)) return;
+  try {
+    await api('/api/releases/activate', { method: 'POST', body: JSON.stringify({ version, forceImmediate }) });
+    showToast(`已切换生效版本为 ${version}`);
+    loadAll();
+  } catch (e) { showToast(e.message, true); }
+}
+
+async function promoteAll(version) {
+  if (!confirm(`确认将灰度版本 ${version} 放开推送给全集群所有在线云机？`)) return;
+  try {
+    await api('/api/releases/activate', { method: 'POST', body: JSON.stringify({ version, targetNodes: [] }) });
+    showToast(`版本 ${version} 已转为全量推送`);
+    loadAll();
+  } catch (e) { showToast(e.message, true); }
+}
+
+async function deleteVersion(version) {
+  if (!confirm(`确认删除历史版本记录 ${version}？`)) return;
+  try {
+    await api(`/api/releases/${encodeURIComponent(version)}`, { method: 'DELETE' });
+    showToast(`已删除版本 ${version}`);
+    loadAll();
+  } catch (e) { showToast(e.message, true); }
+}
+
+if (token) loadAll();
+setInterval(() => { if (token && !$('mainApp').classList.contains('hidden')) loadAll(); }, 15000);
+</script>
+</body>
+</html>

@@ -43,6 +43,7 @@ const { AccountNurtureService } = require('./account-nurture');
 const { resolvePythonBin } = require('./http-persona');
 const { ClusterManager } = require('./cluster-manager');
 const { ClusterScheduler } = require('./cluster-scheduler');
+const { getServerVersion } = require('./version');
 const { AccountHealthTracker } = require('./account-health');
 const { ReauthJob } = require('./reauth-job');
 const { SmsChannelRegistry } = require('./sms-channels/registry');
@@ -2951,6 +2952,8 @@ async function buildClusterServicesSnapshot() {
       runningCount: Number(ep?.runningCount ?? n.runningCount ?? 0),
       deadCount: Number(ep?.deadCount || 0),
       signLatencyMs: Number(ss?.latencyMs || 0),
+      version: n.version || null,
+      versionMismatch: Boolean(n.versionMismatch),
     });
   }
 
@@ -2958,17 +2961,23 @@ async function buildClusterServicesSnapshot() {
   const allWorkersOnline = hasWorkers ? onlineWorkers.length === enabledWorkers.length : !clusterManager.isConsoleOnly;
   const execAllOk = hasWorkers ? (onlineWorkers.length > 0 && execUnhealthyNodes.length === 0) : Boolean(localSvc.execPool?.ok);
   const signAllOk = hasWorkers ? (onlineWorkers.length > 0 && signUnhealthyNodes.length === 0) : Boolean(localSvc.signServer?.ok);
+  const localVersion = getServerVersion();
+  const mismatchedNodes = nodes.filter((n) => n.online && n.versionMismatch).map((n) => n.nodeName);
 
   return {
     ok: true,
     isConsoleOnly: Boolean(clusterManager.isConsoleOnly),
     healthy: Boolean(onlineWorkers.length > 0 && execAllOk && signAllOk),
+    version: localVersion,
     nodes,
     server: {
       ok: hasWorkers ? onlineWorkers.length > 0 : true,
       allOnline: allWorkersOnline,
       onlineWorkers: onlineWorkers.length,
       totalWorkers: enabledWorkers.length,
+      version: localVersion,
+      versionAligned: mismatchedNodes.length === 0,
+      mismatchedNodes,
       pid: process.pid,
       uptimeSec: Math.round(process.uptime()),
     },
@@ -2994,6 +3003,39 @@ async function buildClusterServicesSnapshot() {
     workers: workerRows,
   };
 }
+
+// 本机版本信息与更新器内部排空接口（仅限本机 internal-token 调用）
+app.get('/api/version', (_req, res) => {
+  res.json({
+    ok: true,
+    nodeId: clusterManager.nodeId,
+    nodeName: clusterManager.nodeName,
+    ...getServerVersion(),
+  });
+});
+
+app.get('/api/internal/activity', (req, res) => {
+  const tok = String(req.headers['x-internal-token'] || '').trim();
+  if (!tok || tok !== INTERNAL_API_TOKEN) return res.status(401).json({ ok: false, error: '未授权内部调用' });
+  res.json({
+    ok: true,
+    nodeId: clusterManager.nodeId,
+    draining: Boolean(clusterManager.isDraining && clusterManager.isDraining()),
+    videoRunning: videoGenerator ? videoGenerator.running.size : 0,
+    smsRunning: smsListEngine && typeof smsListEngine.isRunning === 'function' ? (smsListEngine.isRunning() ? 1 : 0) : 0,
+  });
+});
+
+app.post('/api/internal/drain', asyncRoute(async (req, res) => {
+  const tok = String(req.headers['x-internal-token'] || '').trim();
+  if (!tok || tok !== INTERNAL_API_TOKEN) return res.status(401).json({ ok: false, error: '未授权内部调用' });
+  const draining = Boolean(req.body?.draining);
+  const nextStatus = draining ? 'draining' : 'online';
+  await db.updateClusterNode(clusterManager.nodeId, { status: nextStatus }).catch(() => {});
+  if (clusterManager.selfNode) clusterManager.selfNode.status = nextStatus;
+  console.log(`[更新器排空] 本机节点状态已切换为 ${nextStatus}`);
+  res.json({ ok: true, status: nextStatus });
+}));
 
 // ---------------- 单一职责精简接口（全局集群工作节点聚合监控，杜绝控制台本机假红灯） ----------------
 app.get('/api/system/services', asyncRoute(async (_req, res) => {
@@ -3034,6 +3076,13 @@ app.get('/api/system/alerts', asyncRoute(async (_req, res) => {
       level: 'warn',
       code: 'worker_offline',
       message: `部分云工作节点离线：${offlineWorkers.map((n) => n.nodeName).join('、')}`,
+    });
+  }
+  if (Array.isArray(snap.server.mismatchedNodes) && snap.server.mismatchedNodes.length > 0) {
+    alerts.push({
+      level: 'warn',
+      code: 'version_mismatch',
+      message: `部分节点代码版本未与最新一致：${snap.server.mismatchedNodes.join('、')}（可通过版本中心自动更新对齐）`,
     });
   }
   if (discounts.length > 0) {

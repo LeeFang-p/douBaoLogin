@@ -53,3 +53,7 @@ archive/
 .env
 .env.*
 .DS_Store
+release-server/config.json
+release-server/data/
+releases/
+node-app/server/build-info.json

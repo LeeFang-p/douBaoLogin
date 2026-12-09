@@ -68,7 +68,7 @@ export default function DashboardPage({ onNavigate }) {
       ok: Boolean(svc.server?.ok),
       detail: svc.server
         ? (svc.server.totalWorkers != null
-            ? `在线工作节点 ${svc.server.onlineWorkers}/${svc.server.totalWorkers} 台 · 当前端运行 ${Math.round((svc.server.uptimeSec || 0) / 60)} 分钟`
+            ? `在线工作节点 ${svc.server.onlineWorkers}/${svc.server.totalWorkers} 台${svc.server.version?.label ? ` · ${svc.server.version.label}` : ''}${svc.server.versionAligned === false ? ` · 版本滞后: ${(svc.server.mismatchedNodes || []).join(',')}` : ''}`
             : `PID ${svc.server.pid} · 运行 ${Math.round((svc.server.uptimeSec || 0) / 60)} 分钟`)
         : '检测中',
     },
@@ -219,6 +219,20 @@ export default function DashboardPage({ onNavigate }) {
                   };
                   const m = map[n.displayStatus] || map.offline;
                   return <Tag color={m.color}>{m.text}</Tag>;
+                },
+              },
+              {
+                title: '版本',
+                key: 'ver',
+                width: 125,
+                render: (_, n) => {
+                  const v = n.version || n.hostInfo?.version;
+                  if (!v) return <span className="mono" style={{ color: '#94a3b8' }}>—</span>;
+                  return (
+                    <Tag color={n.versionMismatch ? 'warning' : 'cyan'} style={{ margin: 0 }} className="mono">
+                      v{v.version} #{v.codeHash || '?'}
+                    </Tag>
+                  );
                 },
               },
               {
