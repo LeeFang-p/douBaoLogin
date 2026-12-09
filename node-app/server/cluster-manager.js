@@ -200,43 +200,47 @@ class ClusterManager {
   }
 
   async recordNodeRisk(nodeId, accId, now = Date.now()) {
-    const nid = String(nodeId || this.nodeId);
-    const threshold = Number(this.config.nodeCircuitRiskThreshold) || 0;
-    if (!nid || threshold <= 0) return { tripped: false, circuitUntil: 0 };
-    const cur = this.db && typeof this.db.getNodeCircuit === 'function'
-      ? await this.db.getNodeCircuit(nid).catch(() => ({ events: [], circuitUntil: 0, lastClearedAt: 0 }))
-      : ((this.circuits && this.circuits[nid]) || { events: [], circuitUntil: 0, lastClearedAt: 0 });
-    const winMs = Math.max(1, Number(this.config.nodeCircuitWindowMin) || 10) * 60_000;
-    const coolMs = Math.max(1, Number(this.config.nodeCircuitCooldownMin) || 20) * 60_000;
-    const prevUntil = Number(cur.circuitUntil || 0);
-    // 上一轮熔断自然恢复后，不把熔断前的历史旧风控事件带入新一轮计数，防止恢复后第 1 个风控瞬间二次复熔断
-    const lastClearedAt = prevUntil > 0 && prevUntil <= now
-      ? Math.max(Number(cur.lastClearedAt || 0), prevUntil)
-      : Number(cur.lastClearedAt || 0);
-    const cutoff = Math.max(now - winMs, lastClearedAt);
-    const byAcc = new Map();
-    for (const e of (cur.events || [])) {
-      const eat = Number(e?.at || 0);
-      const eid = String(e?.accId || '');
-      if (eid && eat > cutoff) byAcc.set(eid, eat);
-    }
-    if (accId) byAcc.set(String(accId), now);
-    const events = [...byAcc.entries()]
-      .map(([id, at]) => ({ accId: id, at }))
-      .sort((a, b) => a.at - b.at)
-      .slice(-20);
-    const distinctAccs = events.length;
-    let circuitUntil = prevUntil > now ? prevUntil : 0;
-    let tripped = false;
-    if (distinctAccs >= threshold && circuitUntil <= now) {
-      circuitUntil = now + coolMs;
-      tripped = true;
-      this.log(`[节点熔断] 节点 ${nid} 在 ${this.config.nodeCircuitWindowMin} 分钟内有 ${distinctAccs} 个不同账号触发风控，暂停派单 ${this.config.nodeCircuitCooldownMin} 分钟`);
-    }
-    const nextObj = { events, circuitUntil, lastClearedAt };
-    this.circuits = { ...(this.circuits || {}), [nid]: nextObj };
-    await this.#saveNodeCircuit(nid, nextObj);
-    return { tripped, circuitUntil, distinctAccs };
+    const run = async () => {
+      const nid = String(nodeId || this.nodeId);
+      const threshold = Number(this.config.nodeCircuitRiskThreshold) || 0;
+      if (!nid || threshold <= 0) return { tripped: false, circuitUntil: 0 };
+      const cur = this.db && typeof this.db.getNodeCircuit === 'function'
+        ? await this.db.getNodeCircuit(nid).catch(() => ({ events: [], circuitUntil: 0, lastClearedAt: 0 }))
+        : ((this.circuits && this.circuits[nid]) || { events: [], circuitUntil: 0, lastClearedAt: 0 });
+      const winMs = Math.max(1, Number(this.config.nodeCircuitWindowMin) || 10) * 60_000;
+      const coolMs = Math.max(1, Number(this.config.nodeCircuitCooldownMin) || 20) * 60_000;
+      const prevUntil = Number(cur.circuitUntil || 0);
+      const lastClearedAt = prevUntil > 0 && prevUntil <= now
+        ? Math.max(Number(cur.lastClearedAt || 0), prevUntil)
+        : Number(cur.lastClearedAt || 0);
+      const cutoff = Math.max(now - winMs, lastClearedAt);
+      const byAcc = new Map();
+      for (const e of (cur.events || [])) {
+        const eat = Number(e?.at || 0);
+        const eid = String(e?.accId || '');
+        if (eid && eat > cutoff) byAcc.set(eid, eat);
+      }
+      if (accId) byAcc.set(String(accId), now);
+      const events = [...byAcc.entries()]
+        .map(([id, at]) => ({ accId: id, at }))
+        .sort((a, b) => a.at - b.at)
+        .slice(-20);
+      const distinctAccs = events.length;
+      let circuitUntil = prevUntil > now ? prevUntil : 0;
+      let tripped = false;
+      if (distinctAccs >= threshold && circuitUntil <= now) {
+        circuitUntil = now + coolMs;
+        tripped = true;
+        this.log(`[节点熔断] 节点 ${nid} 在 ${this.config.nodeCircuitWindowMin} 分钟内有 ${distinctAccs} 个不同账号触发风控，暂停派单 ${this.config.nodeCircuitCooldownMin} 分钟`);
+      }
+      const nextObj = { events, circuitUntil, lastClearedAt };
+      this.circuits = { ...(this.circuits || {}), [nid]: nextObj };
+      await this.#saveNodeCircuit(nid, nextObj);
+      return { tripped, circuitUntil, distinctAccs };
+    };
+    const next = (this._circuitLock || Promise.resolve()).then(run, run);
+    this._circuitLock = next.catch(() => {});
+    return next;
   }
 
   async clearNodeCircuit(nodeId) {
@@ -317,7 +321,11 @@ class ClusterManager {
     }
   }
 
-  #buildHostInfo() {
+  setLocalServiceProbe(fn) {
+    this._localServiceProbe = typeof fn === 'function' ? fn : null;
+  }
+
+  #buildHostInfo(svcSnapshot = null) {
     const totalMem = os.totalmem();
     const freeMem = os.freemem();
     const memGb = Math.round((totalMem / (1024 ** 3)) * 10) / 10;
@@ -344,6 +352,10 @@ class ClusterManager {
       else if (cpuUsedPct >= 80) alerts.push({ level: 'warning', code: 'cpu_high', text: `CPU 偏高(${cpuUsedPct}%)` });
     }
 
+    const drift = this.ipDriftAlert && (Date.now() - Number(this.ipDriftAlert.at || 0) < 2 * 3600_000)
+      ? this.ipDriftAlert
+      : null;
+
     return {
       hostname: os.hostname(),
       platform: `${os.platform()}-${os.arch()}`,
@@ -357,6 +369,9 @@ class ClusterManager {
       localIp: getLocalIp(),
       publicIp: this.publicIp || '',
       pid: process.pid,
+      uptimeSec: Math.round(process.uptime()),
+      services: svcSnapshot || this._lastSvcSnapshot || null,
+      ipDriftAlert: drift,
     };
   }
 
@@ -373,6 +388,7 @@ class ClusterManager {
 
   #enforceSafeConfig(cfg = {}) {
     const out = { ...DEFAULT_CLUSTER_CONFIG, ...cfg };
+    out.enabled = true;
     if (process.env.ALLOW_LOOSE_NODE_BINDING !== '1') {
       out.strictNodeBinding = true;
     }
@@ -384,6 +400,8 @@ class ClusterManager {
     out.rebindProtectMinutes = Math.max(15, Math.min(240, Number(out.rebindProtectMinutes) || 30));
     out.dispatchJitterMinSec = Math.max(2, Math.min(60, Number(out.dispatchJitterMinSec) || 3));
     out.dispatchJitterMaxSec = Math.max(out.dispatchJitterMinSec, Math.min(120, Number(out.dispatchJitterMaxSec) || 12));
+    out.inspectDelayMinSec = Math.max(2, Math.min(30, Number(out.inspectDelayMinSec) || 2));
+    out.inspectDelayMaxSec = Math.max(out.inspectDelayMinSec, Math.min(60, Number(out.inspectDelayMaxSec) || 6));
     out.nodeCircuitRiskThreshold = Math.max(1, Math.min(8, Number(out.nodeCircuitRiskThreshold) || 3));
     out.maxAccountSwitches = Math.max(1, Math.min(8, Number(out.maxAccountSwitches) || 5));
     out.defaultMaxAccounts = Math.max(1, Math.min(251, Number(out.defaultMaxAccounts) || 251));
@@ -576,10 +594,16 @@ class ClusterManager {
       const leaderChanged = nextLeader !== this.isLeader;
       this.isLeader = nextLeader;
 
+      let svcSnapshot = null;
+      if (typeof this._localServiceProbe === 'function' && !this.isConsoleOnly) {
+        svcSnapshot = await this._localServiceProbe().catch(() => null);
+        if (svcSnapshot) this._lastSvcSnapshot = svcSnapshot;
+      }
+
       this.selfNode = await this.db.upsertClusterNode({
         nodeId: this.nodeId,
         nodeName: freshSelf?.nodeName || this.nodeName,
-        hostInfo: this.#buildHostInfo(),
+        hostInfo: this.#buildHostInfo(svcSnapshot),
         status: draining ? 'draining' : 'online',
         enabled,
         maxConcurrency: freshSelf?.maxConcurrency || this.config.defaultMaxConcurrency,
@@ -595,20 +619,26 @@ class ClusterManager {
         if (typeof this._onLeaderChange === 'function') this._onLeaderChange(this.isLeader);
       }
 
-      // 全量摘要同步（总数 + MAX(updated_at) + 失效数）：哪怕换绑/刷新 CK 数量没变也能立刻感知并同步内存
+      // 全量摘要同步（消除跨机时钟偏差：比对 total / maxUpdatedAt / sumUpdated / invalidCount / disabledCount / stateHash / runtimeMaxUpdated）
       if (this._onBindingSync && typeof this.db.getDoubaoAccountSyncDigest === 'function') {
         const digest = await this.db.getDoubaoAccountSyncDigest().catch(() => null);
         if (digest) {
           const prev = this._lastAccountDigest;
           this._lastAccountDigest = digest;
-          const changed = prev && (
-            prev.total !== digest.total
+          const accChanged = !prev
+            || prev.total !== digest.total
             || prev.maxUpdatedAt !== digest.maxUpdatedAt
+            || prev.sumUpdated !== digest.sumUpdated
             || prev.invalidCount !== digest.invalidCount
-          );
-          if (changed) {
-            this.log(`[集群] 检测到账号库更新（total=${digest.total}, updatedAt=${digest.maxUpdatedAt}），自动同步本机内存与运行态`);
+            || prev.disabledCount !== digest.disabledCount
+            || prev.stateHash !== digest.stateHash;
+          const rtChanged = !prev || prev.runtimeMaxUpdated !== digest.runtimeMaxUpdated;
+          if (accChanged) {
+            if (prev) this.log(`[集群] 检测到账号库更新（total=${digest.total}, hash=${digest.stateHash}），自动同步本机内存与运行态`);
             await this._onBindingSync().catch(() => {});
+          }
+          if (accChanged || rtChanged) {
+            this._lastRuntimeSyncAt = Date.now();
             if (this._onRuntimeSync) await this._onRuntimeSync().catch(() => {});
           }
         }

@@ -132,6 +132,15 @@ class VideoGenerator {
     return this.running.has(String(taskId));
   }
 
+  isAccountBusy(accId) {
+    const key = String(accId || '').trim();
+    if (!key) return false;
+    for (const g of this.running.values()) {
+      if (g && String(g.accountId || '') === key) return true;
+    }
+    return false;
+  }
+
   /** 任意阶段流转/建单后调用：按当前阶段决定下一步（非阻塞）。 */
   maybeDrive(store, task) {
     this.#syncExecPoolConfig();
@@ -143,10 +152,23 @@ class VideoGenerator {
       if (this.clusterScheduler) this.clusterScheduler.triggerNow();
       return;
     }
-    // 集群执行约束：未启用节点不执行；已分配给其他节点的任务本机不抢跑；遵守本机并发上限
+    // 集群执行约束：未启用节点不执行；已分配给其他节点的任务本机不抢跑；遵守本机并发上限与节点熔断避让
     if (this.clusterManager) {
       if (!this.clusterManager.isEnabled()) return;
       if (task.assignedNodeId && String(task.assignedNodeId) !== String(this.clusterManager.nodeId)) {
+        return;
+      }
+      const circuitUntil = typeof this.clusterManager.getNodeCircuitUntil === 'function'
+        ? this.clusterManager.getNodeCircuitUntil(this.clusterManager.nodeId)
+        : 0;
+      if (circuitUntil > Date.now() && ['queued', 'script', 'prepare'].includes(task.stage) && !task.params?.extra?.forceAccountId && !this.running.has(id)) {
+        store.returnToUnassigned(task.id, {
+          reason: `节点 ${this.clusterManager.nodeName} 处于出口 IP 熔断冷却中，未提交任务自动改派其他健康节点`,
+          failedAccountId: task.accountId || '',
+          countAsSwitch: false,
+        }).then(() => {
+          if (this.clusterScheduler) this.clusterScheduler.triggerNow();
+        }).catch(() => {});
         return;
       }
       const cap = Math.max(1, Number(this.clusterManager.selfNode?.maxConcurrency || this.clusterManager.config?.defaultMaxConcurrency || 1));
@@ -215,11 +237,12 @@ class VideoGenerator {
     this.waitTimers.set(key, timer);
   }
 
-  /** queued → script → prepare 自动推进，随后进入真实生成。 */
+  /** queued → script → prepare 自动推进，随后无缝交接同一 running 锁进入真实生成（零空窗防 10s 轮询并发重入）。 */
   async #driveMetaStages(store, id) {
     if (this.running.has(id)) return;
-    const guard = { metaDriving: true, any: true };
+    const guard = { metaDriving: true, any: true, accountId: '' };
     this.running.set(id, guard);
+    let handoffToStart = false;
     try {
       const stops = {
         script: '自动脚本生成：按提示词产出单镜头分镜（模板）',
@@ -230,18 +253,22 @@ class VideoGenerator {
         await this.#sleep(META_STAGE_MS);
         const t = await store.get(id);
         if (this.#stopped(t)) return;
-        // 只向前推进：任务已经停在 prepare/generating 时不能再倒退回 script，
-        // 否则 transition 会抛 INVALID_TRANSITION，常驻轮询下线上一直接卡在「素材提交」。
         if ((metaOrder[t.stage] ?? -1) >= metaOrder[stage]) continue;
         await store.transition(id, stage, { note: stops[stage], operator: 'auto-pipeline' });
         this.log(`[video-gen] ${t.taskKey} → ${stage}`);
       }
+      handoffToStart = true;
     } finally {
-      this.running.delete(id);
+      if (!handoffToStart) {
+        this.running.delete(id);
+      }
     }
-    // 进入真实生成（重新读最新任务，拿到 taskKey）
-    await this.#sleep(200);
-    this.#start(store, id).catch((e) => this.log(`[video-gen] 生成调度异常：${e.message}`));
+    if (handoffToStart) {
+      await this.#start(store, id, { _reuseGuard: guard }).catch((e) => {
+        this.running.delete(id);
+        this.log(`[video-gen] 生成调度异常：${e.message}`);
+      });
+    }
   }
 
   /** 主动触发（POST /:id/generate）：从当前阶段开始把任务推到 done。 */
@@ -357,30 +384,44 @@ class VideoGenerator {
   }
 
   async #start(store, id, options = {}) {
-    if (this.running.has(id)) return;
-    const guard = { any: true };
+    const reuseGuard = options && options._reuseGuard ? options._reuseGuard : null;
+    if (!reuseGuard && this.running.has(id)) return;
+    const guard = reuseGuard || { any: true, accountId: '' };
+    guard.metaDriving = false;
     this.running.set(id, guard);
-    // 长任务租约自动续期：每 60s 刷新一次 lease_until，避免渲染期间被 Leader 误判超时回收
+    // 长任务租约立即续期一次 + 每 60s 自动续期，避免进入生成前或渲染期间被 Leader 误判超时回收
     let leaseTimer = null;
     if (this.clusterManager && store?.db?.renewTaskLease) {
-      leaseTimer = setInterval(() => {
+      const renewOnce = () => {
         const leaseMs = Math.max(5, Number(this.clusterManager.config?.leaseTimeoutMin) || 20) * 60_000;
         store.db.renewTaskLease(id, this.clusterManager.nodeId, Date.now() + leaseMs).catch(() => {});
-      }, 60_000);
+      };
+      renewOnce();
+      leaseTimer = setInterval(renewOnce, 60_000);
       if (typeof leaseTimer.unref === 'function') leaseTimer.unref();
     }
+    const cleanOptions = { ...options };
+    delete cleanOptions._reuseGuard;
     try {
-      await this.#runWithRotation(store, id, options);
+      await this.#runWithRotation(store, id, cleanOptions);
     } finally {
       if (leaseTimer) clearInterval(leaseTimer);
       this.running.delete(id);
     }
   }
 
-  async #runWithRotation(store, id, options = {}) {
+  async #runWithRotation(store, id, rawOptions = {}) {
     const cfg = this.#cfg();
     let task = await store.get(id);
     if (this.#stopped(task)) return;
+    const taskExtra = (task?.params && typeof task.params.extra === 'object') ? task.params.extra : {};
+    const options = {
+      ...rawOptions,
+      forceAccountId: String(rawOptions.forceAccountId || taskExtra.forceAccountId || '').trim(),
+      ignoreQuota: Boolean(rawOptions.ignoreQuota || taskExtra.ignoreQuota),
+    };
+    const guardRef = this.running.get(String(id));
+    if (guardRef && task.accountId) guardRef.accountId = String(task.accountId);
     // 元阶段（queued/waiting/script/prepare）在轮换前同步推完，保证后续能进 generating
     const META_NOTES = {
       script: '自动脚本生成：按提示词产出单镜头分镜（模板）',
@@ -418,6 +459,16 @@ class VideoGenerator {
       if (is25) {
         const vipCandidates = candidates.filter((a) => Boolean(this.inspector.getProfile(a.id)?.canSeedance25));
         if (!vipCandidates.length) {
+          if (this.clusterManager?.config?.enabled && typeof store.returnToUnassigned === 'function') {
+            await store.returnToUnassigned(id, {
+              reason: '本节点当前无可用 Seedance 2.5 付费会员号，退回集群统一派单',
+              failedAccountId: task.accountId || '',
+              countAsSwitch: false,
+              delayMs: 15_000,
+            });
+            if (this.clusterScheduler) this.clusterScheduler.triggerNow();
+            return;
+          }
           await this.#defer(store, id, '没有已开通豆包付费会员的账号可用于 Seedance 2.5（请先在账号台账检测会员/特惠并开通会员）');
           return;
         }
@@ -425,6 +476,16 @@ class VideoGenerator {
       } else {
         const nonVipCandidates = candidates.filter((a) => !this.inspector.getProfile(a.id)?.canSeedance25);
         if (!nonVipCandidates.length && candidates.length > 0) {
+          if (this.clusterManager?.config?.enabled && typeof store.returnToUnassigned === 'function') {
+            await store.returnToUnassigned(id, {
+              reason: '原分配账号为 2.5 专供付费会员号，退回集群改派普通 2.0 Fast 账号',
+              failedAccountId: task.accountId || '',
+              countAsSwitch: false,
+              delayMs: 5_000,
+            });
+            if (this.clusterScheduler) this.clusterScheduler.triggerNow();
+            return;
+          }
           await this.#defer(store, id, '当前账号均为付费会员号（专供 Seedance 2.5），没有可用于 2.0 Fast 的普通免费账号');
           return;
         }
@@ -514,6 +575,7 @@ class VideoGenerator {
     const maxAttempts = Math.max(1, Math.min(configuredSwitches, candidates.length));
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       const acc = candidates[attempt];
+      if (guardRef) guardRef.accountId = String(acc.id || '');
       // 生成中先确保任务在 generating 阶段（从 review 驳回重生成等场景）
       task = await store.get(id);
       if (this.#stopped(task)) return;
@@ -606,6 +668,11 @@ class VideoGenerator {
         // 🛡️ 硬锁纯画布链路（canvas）：物理熔断一切 /chat/completion 对话兜底与对话回查，杜绝机房 IP 降权与风控连坐！
         let result = await this.#runCli(store, task, acc, attempt, '', 'canvas');
         const resultFromCanvas = true;
+
+        // 任务在执行期间已被人工取消或被集群回收换主：立即无副作用退出，严禁误扣账号健康分或覆写终态
+        if (result.code === 'canceled' || this.#stopped(await store.get(id).catch(() => null))) {
+          return;
+        }
 
         if (result.ok) {
           if (this.healthTracker) {
@@ -853,11 +920,13 @@ class VideoGenerator {
             await store.fail(id, `连续 ${freshRiskCount + 1} 个不同健康号均真实触发网关风控（疑似提示词或素材本身异常），已止损不再消耗号池`);
             return;
           }
-          if (triedCount + 1 < maxSwitches) {
+          const countAsSwitch = result.code !== 'daily_quota';
+          const effectiveNextTried = countAsSwitch ? (triedCount + 1) : triedCount;
+          if (effectiveNextTried < maxSwitches) {
             await store.returnToUnassigned(id, {
               reason: `账号 ${acc.name || acc.id} 触发 ${result.code}（${String(lastError).slice(0, 80)}）`,
               failedAccountId: acc.id,
-              countAsSwitch: true,
+              countAsSwitch,
               isRisk: result.code === 'risk',
               isModeration: isModerationFail,
             });
@@ -894,6 +963,16 @@ class VideoGenerator {
     const RESOURCE_CODES = new Set(['daily_quota', 'canvas_code3_risk', 'paid_wall', 'quota_reserve', 'server_busy']);
     const allResourceShortage = failureCodes.length > 0 && failureCodes.every((c) => RESOURCE_CODES.has(c));
     if (allResourceShortage) {
+      if (this.clusterManager?.config?.enabled && !options.forceAccountId && typeof store.returnToUnassigned === 'function') {
+        await store.returnToUnassigned(id, {
+          reason: `本机候选账号暂缺可用额度/资源（${String(lastError).slice(0, 120)}），退回集群重新分配`,
+          failedAccountId: task.accountId || '',
+          countAsSwitch: false,
+          delayMs: 20_000,
+        });
+        if (this.clusterScheduler) this.clusterScheduler.triggerNow();
+        return;
+      }
       await this.#defer(store, id, `连续 ${maxAttempts} 次均无资源可用：${String(lastError).slice(0, 160)}`);
       return;
     }
@@ -1018,18 +1097,38 @@ class VideoGenerator {
    *   用于确认超时后的回查——避免重启 CLI 又开新对话刷屏（2026-12-05 实证丢过一次成品）。
    */
   async #runCli(store, task, acc, attempt = 0, resumeConv = '', chainOverride = '') {
-    // 每次换号尝试必须用独立文件名：否则多个 attempt 共用同一套 cookie/progress/result/exit/job，
-    // 后一次 attempt 覆盖/删除前一次仍在运行的 python 的 cookie 文件 → CLI 读不到 cookie 早退 exit=5。
-    // 加 _aN + 时间戳后缀，保证并发/迟到进程之间文件完全隔离。
+    if (this.healthTracker && typeof this.healthTracker.touchVideoAt === 'function') {
+      await this.healthTracker.touchVideoAt(acc.id).catch(() => {});
+    }
     const taskBase = task.taskKey || `VT_gen_${Date.now()}`;
     const resumeTag = resumeConv ? `_r${String(resumeConv).slice(-6)}` : '';
     const chainTag = chainOverride ? `_${chainOverride === 'canvas' ? 'cv' : 'ch'}` : '';
-    const base = `${taskBase}_a${attempt}${resumeTag}${chainTag}_${Date.now()}`;
+
+    // 主服务重启无损续接：若 DoubaoExecPool 中仍有该任务的在途子进程（或刚写完结果），直接附着等待原结果文件，绝不重复提交第 2 条视频！
+    let reattachBase = '';
+    const prevJobBase = String(task?.params?.extra?.activeJobBase || '').trim();
+    if (prevJobBase && attempt === 0) {
+      const prevExit = path.join(GEN_TMP, `${prevJobBase}_runner_exit.json`);
+      const prevRes = path.join(GEN_TMP, `${prevJobBase}_result.json`);
+      let stillActiveInPool = false;
+      try {
+        const hb = JSON.parse(fs.readFileSync(path.join(GEN_TMP, 'exec-pool-heartbeat.json'), 'utf8'));
+        if ((Date.now() - Number(hb.at || 0)) < 25_000 && Array.isArray(hb.activeTags) && hb.activeTags.includes(prevJobBase)) {
+          stillActiveInPool = true;
+        }
+      } catch { /* ignore */ }
+      if (stillActiveInPool || fs.existsSync(prevRes) || fs.existsSync(prevExit)) {
+        reattachBase = prevJobBase;
+        this.log(`[video-gen] 检测到执行池存在在途/刚结束任务单 ${reattachBase}，直接无损附着回收，跳过重复提交`);
+      }
+    }
+
+    const base = reattachBase || `${taskBase}_a${attempt}${resumeTag}${chainTag}_${Date.now()}`;
     await fsp.mkdir(GEN_TMP, { recursive: true });
-    const cookieFile = path.join(GEN_TMP, `${base}_cookies.json`);
-    const progressFile = path.join(GEN_TMP, `${base}_progress.json`);
-    const resultFile = path.join(GEN_TMP, `${base}_result.json`);
-    const safeName = String(base).replace(/[^A-Za-z0-9_-]/g, '_');
+    const safeName = reattachBase || String(base).replace(/[^A-Za-z0-9_-]/g, '_');
+    const cookieFile = path.join(GEN_TMP, `${reattachBase ? safeName : base}_cookies.json`);
+    const progressFile = path.join(GEN_TMP, `${reattachBase ? safeName : base}_progress.json`);
+    const resultFile = path.join(GEN_TMP, `${reattachBase ? safeName : base}_result.json`);
 
     // 把账号配套的设备指纹三元组一并注入 cookie 文件，供 CLI 读取对齐抓包：
     // s_v_web_id 优先作为 fp，避免旧顶层 acc.fp 覆盖真实 s_v_web_id。
@@ -1042,10 +1141,12 @@ class VideoGenerator {
     } else {
       delete cookiePayload.fp;
     }
-    await fsp.writeFile(cookieFile, JSON.stringify(cookiePayload), 'utf8');
-    await fsp.writeFile(progressFile, JSON.stringify({ phase: 'starting', elapsed: 0 }), 'utf8');
-    // 清掉可能残留的旧结果
-    await fsp.rm(resultFile, { force: true });
+    if (!reattachBase) {
+      await fsp.writeFile(cookieFile, JSON.stringify(cookiePayload), 'utf8');
+      await fsp.writeFile(progressFile, JSON.stringify({ phase: 'starting', elapsed: 0 }), 'utf8');
+      // 清掉可能残留的旧结果
+      await fsp.rm(resultFile, { force: true });
+    }
 
     const cfg = this.#cfg();
     // 硬锁纯画布链路（canvas）：彻底阻断任何调用方传 conversation 撞 /chat/completion
@@ -1153,30 +1254,38 @@ class VideoGenerator {
     const pidFile = path.join(GEN_TMP, `${safeName}_runner.pid`);
     const exitFile = path.join(GEN_TMP, `${safeName}_runner_exit.json`);
     const cliLog = path.join(GEN_TMP, `${safeName}_cli.log`);
-    await fsp.mkdir(queueDir, { recursive: true });
-    await fsp.rm(pidFile, { force: true }).catch(() => {});
-    await fsp.rm(exitFile, { force: true }).catch(() => {});
-    await fsp.writeFile(path.join(queueDir, `${safeName}_job.json`), JSON.stringify({
-      base: safeName,
-      python: PYTHON,
-      args,
-      cwd: MCP_DIR,
-      env: {
-        PYTHONIOENCODING: 'utf-8',
-        ...(!useCanvas ? { DOUBAO_FP_MODE: process.env.DOUBAO_FP_MODE || 'web' } : {}),
-        ...(proxy ? { HTTPS_PROXY: proxy, HTTP_PROXY: proxy } : {}),
-      },
-      pidFile,
-      exitFile,
-      logFile: cliLog,
-      // 任务单自带 cookie 快照：服务等待超时/进程重启时可能删掉磁盘上的
-      // cookie 文件，执行器领单后按快照重写，避免「cookies 读取失败」。
-      cookieFile,
-      cookies: cookiePayload,
-      // 断点续传：执行器据此记录「只 poll 不新提交」，args 里已含 --resume-conv
-      convId: resumeConv ? String(resumeConv) : '',
-    }), 'utf8');
-    this.log(`[video-gen] ${base} CLI 任务单已入队（服务外执行器代跑）${proxy ? `（代理 ${proxy}）` : '（直连）'}`);
+    if (!reattachBase) {
+      await fsp.mkdir(queueDir, { recursive: true });
+      await fsp.rm(pidFile, { force: true }).catch(() => {});
+      await fsp.rm(exitFile, { force: true }).catch(() => {});
+      await fsp.writeFile(path.join(queueDir, `${safeName}_job.json`), JSON.stringify({
+        base: safeName,
+        python: PYTHON,
+        args,
+        cwd: MCP_DIR,
+        env: {
+          PYTHONIOENCODING: 'utf-8',
+          ...(!useCanvas ? { DOUBAO_FP_MODE: process.env.DOUBAO_FP_MODE || 'web' } : {}),
+          ...(proxy ? { HTTPS_PROXY: proxy, HTTP_PROXY: proxy } : {}),
+        },
+        pidFile,
+        exitFile,
+        logFile: cliLog,
+        cookieFile,
+        cookies: cookiePayload,
+        convId: resumeConv ? String(resumeConv) : '',
+      }), 'utf8');
+      if (store?.db?.updateVideoTask) {
+        const curT = await store.db.getVideoTask(task.id).catch(() => null);
+        if (curT) {
+          const p0 = (curT.params && typeof curT.params === 'object') ? curT.params : {};
+          await store.db.updateVideoTask(task.id, {
+            params: { ...p0, extra: { ...(p0.extra || {}), activeJobBase: safeName } },
+          }).catch(() => {});
+        }
+      }
+      this.log(`[video-gen] ${base} CLI 任务单已入队（服务外执行器代跑）${proxy ? `（代理 ${proxy}）` : '（直连）'}`);
+    }
 
     const killRunner = () => {
       fsp.writeFile(path.join(GEN_TMP, `${safeName}_cancel.flag`), '1').catch(() => {});
@@ -1263,6 +1372,15 @@ class VideoGenerator {
         }
       } catch { /* 临时文件不存在或损坏则忽略 */ }
       await fsp.rm(cookieFile, { force: true }).catch(() => {});
+      if (store?.db?.updateVideoTask) {
+        const curT = await store.db.getVideoTask(task.id).catch(() => null);
+        if (curT && curT.params?.extra?.activeJobBase === safeName) {
+          const p0 = (curT.params && typeof curT.params === 'object') ? curT.params : {};
+          await store.db.updateVideoTask(task.id, {
+            params: { ...p0, extra: { ...(p0.extra || {}), activeJobBase: '' } },
+          }).catch(() => {});
+        }
+      }
     } else {
       this.log(`[video-gen] ${base} 未确认 runner 退出，保留 cookie 文件避免迟到进程读取失败`);
     }
@@ -1370,8 +1488,15 @@ class VideoGenerator {
   }
 
   #stopped(task) {
-    return !task || ['canceled', 'failed', 'success'].includes(task.status)
-      || (task.stage === 'done' && task.status === 'success');
+    if (!task || ['canceled', 'failed', 'success'].includes(task.status) || (task.stage === 'done' && task.status === 'success')) {
+      return true;
+    }
+    // 归属栅栏（Fencing）：一旦任务被集群租约回收退回待分配或改派到其他节点，旧节点在途循环立即停止写库，彻底消灭双机脑裂覆写
+    if (this.clusterManager?.config?.enabled) {
+      if (task.status === 'unassigned' || task.stage === 'unassigned') return true;
+      if (task.assignedNodeId && String(task.assignedNodeId) !== String(this.clusterManager.nodeId)) return true;
+    }
+    return false;
   }
 
   #sleep(ms) {

@@ -182,6 +182,7 @@ class AccountStore {
     this.nurtureService = null;
     this.healthTracker = null;
     this._isVideoBusy = null;
+    this._isAccountBusy = null;
     this._passiveCheckAtById = new Map();
     this._expiredConfirmById = new Map();
   }
@@ -204,6 +205,10 @@ class AccountStore {
 
   setVideoBusyChecker(fn) {
     this._isVideoBusy = typeof fn === 'function' ? fn : null;
+  }
+
+  setAccountBusyChecker(fn) {
+    this._isAccountBusy = typeof fn === 'function' ? fn : null;
   }
 
   get(idOrKey) {
@@ -254,48 +259,25 @@ class AccountStore {
 
   async load() {
     if (this.db) {
-      await this.db.repairDoubaoAccIds();
-      if (typeof this.db.alignWatermarkGenConfirmDone === 'function') {
-        await this.db.alignWatermarkGenConfirmDone().catch(() => 0);
-      }
-      // 同飞书侧：LIMIT 只防内存异常膨胀，不作为业务上限（原来 1000 会导致静默截断）
-      this.#mergeAccountsInPlace(await this.db.listDoubaoAccounts(5000));
-      // 快照只「补缺」：先比对内存里的 DB 行，只把缺失/关键字段为空的那几条批量写回，
-      // 不再整份快照上传（187 条含 Cookie ≈ 540KB，远程 PG 要走 3~9s）。
-      try {
-        const raw = await fs.readFile(this.storeFile, 'utf8');
-        const parsed = JSON.parse(raw);
-        const snapshot = (Array.isArray(parsed.accounts) ? parsed.accounts : [])
-          .filter((acc) => acc && (acc.userId || acc.id));
-        if (snapshot.length) {
-          const byId = new Map(this.accounts.map((a) => [a.accId || a.id, a]));
-          const missing = snapshot.filter((acc) => {
-            const cur = byId.get(acc.accId || acc.id || (acc.userId ? `db${acc.userId}` : ''));
-            if (!cur) return true;
-            const dbCookies = cur.cookies ? Object.keys(cur.cookies).length : 0;
-            const fpCookies = acc.cookies ? Object.keys(acc.cookies).length : 0;
-            return (!cur.userId && acc.userId)
-              || (!cur.name && acc.name)
-              || (!dbCookies && fpCookies);
-          });
-          if (missing.length) {
-            await this.db.backfillDoubaoAccounts(missing.map((acc) => this.#toDbRow(acc)));
-            // 真有补写才重查一次（合并 DB 已有的值，避免内存被旧快照覆盖）
-            this.#mergeAccountsInPlace(await this.db.listDoubaoAccounts(5000));
-          }
+      const isConsoleOnly = Boolean(this.clusterManager?.isConsoleOnly || process.env.CLUSTER_CONSOLE_ONLY === '1');
+      if (!isConsoleOnly) {
+        await this.db.repairDoubaoAccIds();
+        if (typeof this.db.alignWatermarkGenConfirmDone === 'function') {
+          await this.db.alignWatermarkGenConfirmDone().catch(() => 0);
         }
-      } catch {
-        /* 没有快照文件则跳过 */
       }
-      await this.#writeSnapshot(); // 回填后立即重写快照，保证两边一致
-      // 为历史缺指纹账号补齐独立 device_id / web_id，并清洗残余假 fp
+      // PG 是唯一事实源，禁止从本地 doubao_accounts.json 快照反向回写数据库，杜绝多机旧快照复活已删/已改账号
+      this.#mergeAccountsInPlace(await this.db.listDoubaoAccounts(5000));
+      await this.#writeSnapshot().catch(() => {});
+      // 为历史缺指纹账号补齐独立 device_id / web_id，并清洗残余假 fp（仅归属本机的工作节点回写 DB，防止多机启动并发写冲突）
       for (const acc of this.accounts) {
         if (!acc || !acc.cookies || !acc.cookies.sessionid) continue;
         const { cookies: patched, changed } = ensureAccountDeviceTriplet(acc.cookies, acc.userId || acc.id || acc.phone);
         if (changed) {
           acc.cookies = patched;
           acc.cookieCount = Object.keys(patched).length;
-          if (this.db && typeof this.db.patchDoubaoAccountCookies === 'function') {
+          const ownedBySelf = !isConsoleOnly && (!this.clusterManager || this.clusterManager.isAccountOwnedBySelf(acc));
+          if (ownedBySelf && this.db && typeof this.db.patchDoubaoAccountCookies === 'function') {
             await this.db.patchDoubaoAccountCookies(acc.id, patched, { bumpUpdatedAt: false }).catch(() => {});
           }
         }
@@ -364,7 +346,13 @@ class AccountStore {
    */
   async saveOne(acc) {
     if (!acc) return;
-    if (this.db) await this.db.saveDoubaoAccount(this.#toDbRow(acc));
+    if (this.db) {
+      const savedId = await this.db.saveDoubaoAccount(this.#toDbRow(acc));
+      if (savedId && savedId !== acc.id) {
+        acc.id = String(savedId);
+        acc.accId = String(savedId);
+      }
+    }
     await this.#writeSnapshot();
   }
 
@@ -496,7 +484,7 @@ class AccountStore {
     ).trim();
     if (!key) return null;
     const acc = this.accounts.find(
-      (a) => a && (a.id === key || a.userId === key || a.name === key),
+      (a) => a && (a.id === key || a.accId === key || a.userId === key || a.name === key),
     );
     if (!acc) return null;
     const changed = !acc.invalid || acc.lastError !== String(reason || '');
@@ -504,7 +492,14 @@ class AccountStore {
     acc.lastError = String(reason || '登录态已失效').slice(0, 300);
     // 已失效的号没有保活价值：清掉到期时间，避免巡检再排它（巡检本身也按 !invalid 过滤）。
     acc.nextDueAt = 0;
-    if (changed) await this.saveOne(acc);
+    if (changed) {
+      if (this.db && typeof this.db.markDoubaoAccountInvalidOnly === 'function') {
+        await this.db.markDoubaoAccountInvalidOnly(acc.id, acc.lastError);
+        await this.#writeSnapshot().catch(() => {});
+      } else {
+        await this.saveOne(acc);
+      }
+    }
     return acc;
   }
 
@@ -519,8 +514,9 @@ class AccountStore {
 
   async init(defaultCookieFile) {
     await this.load();
-    // 兼容旧流程：库为空且默认 Cookie 文件已有登录态时，导入为默认账号
-    if (!this.accounts.length && defaultCookieFile) {
+    const isConsoleOnly = Boolean(this.clusterManager?.isConsoleOnly || process.env.CLUSTER_CONSOLE_ONLY === '1');
+    // 兼容旧流程：库为空且默认 Cookie 文件已有登录态时，导入为默认账号（纯控制台节点跳过）
+    if (!isConsoleOnly && !this.accounts.length && defaultCookieFile) {
       try {
         const cookies = JSON.parse(await fs.readFile(defaultCookieFile, 'utf8'));
         if (cookies && cookies.sessionid) {
@@ -538,8 +534,9 @@ class AccountStore {
         /* 没有默认 Cookie 则跳过 */
       }
     }
-    // 批量任务期间重启时用 DOUBAO_KEEPALIVE_PAUSED=1 启动，避免巡检一上来就抢浏览器名额
-    if (process.env.DOUBAO_KEEPALIVE_PAUSED === '1') {
+    if (isConsoleOnly) {
+      this.log('[账号] 纯控制台模式（CLUSTER_CONSOLE_ONLY=1），不启动本机保活巡检');
+    } else if (process.env.DOUBAO_KEEPALIVE_PAUSED === '1') {
       this.log('[账号] DOUBAO_KEEPALIVE_PAUSED=1，巡检不自动启动（可 POST /api/keepalive/resume 恢复）');
     } else {
       this.start();
@@ -977,12 +974,18 @@ class AccountStore {
   async setupWatermarkAll({ onlyPending = true, minAgeMs = 0, limit = 5 } = {}) {
     const now = Date.now();
     const maxBatch = Math.max(1, Number(limit) || 5);
-    const allTargets = this.accounts.filter(
-      (a) => !a.invalid && !a.disabled
-        && (!onlyPending || a.watermarkStatus !== 'done' || a.genConfirmStatus !== 'done')
-        && (!minAgeMs || !a.createdAt || (now - Number(a.createdAt)) >= minAgeMs)
-        && (!this.clusterManager || this.clusterManager.isAccountOwnedBySelf(a)),
-    );
+    const allTargets = this.accounts.filter((a) => {
+      if (!a || a.invalid || a.disabled) return false;
+      if (onlyPending && a.watermarkStatus === 'done' && a.genConfirmStatus === 'done') return false;
+      if (this.clusterManager && !this.clusterManager.isAccountOwnedBySelf(a)) return false;
+      if (this.nurtureService && typeof this.nurtureService.isWarmingUp === 'function' && this.nurtureService.isWarmingUp(a, now)) {
+        const info = this.nurtureService.getWarmupInfo(a, now);
+        if (info.remainingMin > 22) return false;
+      }
+      const refTs = Math.max(Number(a.createdAt || 0), Number(a.lastLoginAt || 0));
+      if (minAgeMs && refTs > 0 && (now - refTs) < minAgeMs) return false;
+      return true;
+    });
     const targets = allTargets.slice(0, maxBatch);
     const results = [];
     for (let i = 0; i < targets.length; i += 1) {
@@ -1010,15 +1013,26 @@ class AccountStore {
     // 批量接码重复命中同一豆包账号（按官方 userId 优先，其次按手机号）→ 覆盖 CK/session/昵称，
     // 保留原 acc.id 与 dl_video_quota_ledger 今日已用配额不变！
     let acc = this.accounts.find((a) => (userId && a.userId === userId) || (normPhone && a.phone === normPhone && (!a.userId || !userId)));
+    // 跨机内存尚未 15s 同步时，先直查一次 PG 防止同一手机号/userId 在异机创建重复账号行
+    if (!acc && this.db && (userId || normPhone)) {
+      try {
+        const freshAll = await this.db.listDoubaoAccounts(5000);
+        this.#mergeAccountsInPlace(freshAll);
+        acc = this.accounts.find((a) => (userId && a.userId === userId) || (normPhone && a.phone === normPhone && (!a.userId || !userId)));
+      } catch { /* ignore */ }
+    }
     const isBrandNew = !acc;
+    const isSmsRelogin = String(meta.loginMethod || '').startsWith('doubao_sms');
+    const needWarmup = isBrandNew || isSmsRelogin;
     // 集群准入与单机账号上限硬拦截：未启用节点或已达上限一律拒绝新增/绑定账号
     let bindInfo = null;
     if (this.clusterManager) {
       const targetNodeId = String(meta.targetNodeId || '').trim() || this.clusterManager.nodeId;
       bindInfo = await this.clusterManager.assertCanBindAccount(targetNodeId, {
-        existingAccId: acc?.id || '',
+        existingAccId: (!acc || acc.disabled) ? '' : (acc.id || ''),
       });
     }
+    const loginNow = Date.now();
     if (!acc) {
       const { cookies: safeCookies } = ensureAccountDeviceTriplet(cookies || {}, userId || normPhone);
       acc = this.#blank({
@@ -1031,25 +1045,29 @@ class AccountStore {
         cookies: safeCookies,
         // 登录方式只在账号首次创建时定下；后续保活/重授权传空值也不覆盖
         loginMethod: meta.loginMethod || '',
-        nextDueAt: Date.now() + KEEPALIVE_MIN_MS + Math.floor(Math.random() * FIRST_DUE_JITTER_MS),
+        lastLoginAt: loginNow,
+        nextDueAt: loginNow + KEEPALIVE_MIN_MS + Math.floor(Math.random() * FIRST_DUE_JITTER_MS),
       });
       this.accounts.push(acc);
     } else {
       const { cookies: safeCookies } = ensureAccountDeviceTriplet(cookies || acc.cookies || {}, userId || acc.id || normPhone);
       acc.name = user.name || acc.name;
+      acc.userId = userId || acc.userId;
       acc.secUid = user.secUid || acc.secUid;
       acc.mobile = user.mobile || acc.mobile;
       acc.avatar = user.avatar || acc.avatar || '';
       acc.cookies = safeCookies;
       acc.cookieFile = cookieFileName || acc.cookieFile;
       acc.invalid = false;
+      acc.disabled = false;
       acc.lastError = '';
+      acc.lastLoginAt = loginNow;
       // 会话已换新：之前由「过期」推导出的去水印/合规承诺状态一律作废，
       // 否则页面会一边显示会话有效、一边显示「需重新登录」，互相打架。
       // 真实状态交给 autoSetupWatermark 重新检测后回填。
       if (acc.watermarkStatus === 'expired') acc.watermarkStatus = '';
       if (acc.genConfirmStatus === 'expired') acc.genConfirmStatus = '';
-      acc.nextDueAt = Date.now() + KEEPALIVE_MIN_MS + Math.floor(Math.random() * KEEPALIVE_JITTER_MS);
+      acc.nextDueAt = loginNow + KEEPALIVE_MIN_MS + Math.floor(Math.random() * KEEPALIVE_JITTER_MS);
     }
     acc.com = meta.com || acc.com || '';
     acc.phone = meta.phone || acc.phone || '';
@@ -1077,24 +1095,26 @@ class AccountStore {
     // 严格遵守“账号绑定到哪台机器，所有请求就由哪台机器发起”：
     //   - 归属本机：新号加入随机冷启动错峰（去水印 15~60s、画像检测 60~180s），避免批量接码瞬间同 IP 齐射触发风控；
     //   - 归属远端节点：本机绝不代发，交由目标绑定节点的定时任务/远程指令从目标机 IP 执行。
-    // 仅新注册/新入池账号：先启动 2 小时纯静默冷启动冷却期，避免刚在动态家宽代理注册完 15 秒就瞬移到机房 IP 连戳去水印/体检！
+    // 新注册或短信重新接码入池账号：统一启动 2 小时纯静默冷启动冷却期，避免刚在动态家宽代理登录完就瞬移到机房 IP 连戳去水印/体检！
     let warmMin = 0;
-    if (isBrandNew && this.nurtureService) {
+    if (needWarmup && this.nurtureService) {
       warmMin = Math.max(0, Number(this.nurtureService.config?.warmupMinutes) || 120);
       await this.nurtureService.scheduleWarmupForNewAccount(acc).catch(() => {});
     }
     const ownedBySelf = !this.clusterManager || this.clusterManager.isAccountOwnedBySelf(acc);
     if (ownedBySelf) {
-      // 新号若配置了 2h 静默冷启动（warmMin>=30），将首次机房直连去水印与特惠体检推迟到静默期最后 20 分钟内慢速串行完成，
-      // 既杜绝“家宽注册完 15 秒瞬移机房 IP”特征，又保证满 120 分钟解禁接单前状态 100% 就绪！
-      const lateWarmBaseMs = (isBrandNew && warmMin >= 30) ? Math.max(60_000, (warmMin - 22) * 60_000) : 0;
-      const wmDelay = isBrandNew
+      // 若配置了 2h 静默冷启动（warmMin>=30），将首次机房直连去水印与特惠体检推迟到静默期最后 20 分钟内慢速串行完成，
+      // 既杜绝“家宽登录完 15 秒瞬移机房 IP”特征，又保证满 120 分钟解禁接单前状态 100% 就绪！
+      const lateWarmBaseMs = (needWarmup && warmMin >= 30) ? Math.max(60_000, (warmMin - 22) * 60_000) : 0;
+      const wmDelay = needWarmup
         ? (lateWarmBaseMs > 0 ? (lateWarmBaseMs + Math.floor(Math.random() * 7 * 60_000)) : (45_000 + Math.floor(Math.random() * 75_000)))
         : 0;
-      const inspDelay = isBrandNew
+      const inspDelay = needWarmup
         ? (lateWarmBaseMs > 0 ? (lateWarmBaseMs + 8 * 60_000 + Math.floor(Math.random() * 6 * 60_000)) : (120_000 + Math.floor(Math.random() * 120_000)))
         : 0;
-      if (!meta.skipWatermark) this.autoSetupWatermark(acc, { delayMs: wmDelay });
+      if (!meta.skipWatermark && (acc.watermarkStatus !== 'done' || acc.genConfirmStatus !== 'done')) {
+        this.autoSetupWatermark(acc, { delayMs: wmDelay });
+      }
       this.autoInspect(acc, { delayMs: inspDelay });
     } else {
       this.log(`[账号] ${acc.name || acc.id} 已绑定至远端节点「${acc.boundNodeName || acc.boundNodeId}」，本机跳过入池直连去水印/巡检（交由绑定节点 IP 执行）`);
@@ -1106,8 +1126,11 @@ class AccountStore {
     const before = this.accounts.length;
     this.accounts = this.accounts.filter((a) => a.id !== String(id));
     const removed = this.accounts.length < before;
-    if (removed && this.db) await this.db.deleteDoubaoAccount(String(id));
-    // 仅无 PG 时回写本地文件；有 PG 时绝不调用全量 save() 覆盖他机数据
+    if (removed && this.db) {
+      await this.db.deleteDoubaoAccount(String(id));
+      await this.#writeSnapshot().catch(() => {});
+    }
+    // 仅无 PG 时回写全量 save()；有 PG 时绝不调用全量 save() 覆盖他机数据，仅刷新本机快照
     if (!this.db) await this.save();
     return removed;
   }
@@ -1534,6 +1557,7 @@ class AccountStore {
    */
   start() {
     if (this.timer) return;
+    if (this.clusterManager?.isConsoleOnly || process.env.CLUSTER_CONSOLE_ONLY === '1') return;
     const sleepAbortable = async (ms) => {
       const end = Date.now() + Math.max(0, ms);
       while (Date.now() < end) {
@@ -1580,12 +1604,17 @@ class AccountStore {
             continue;
           }
           if (acc.invalid || acc.disabled || !acc.cookies || !acc.cookies.sessionid) continue;
-
-          // 新注册/新登录 2 小时静默保护期内绝不从后台发起机房 IP 探活
-          const ageMs = acc.createdAt ? (Date.now() - Number(acc.createdAt)) : Infinity;
-          if (ageMs >= 0 && ageMs < 2 * 3600 * 1000) continue;
+          if (this._isAccountBusy && this._isAccountBusy(acc.id)) continue;
 
           const curNow = Date.now();
+          // 新注册/新登录 2 小时静默保护期内绝不从后台发起机房 IP 探活
+          if (this.nurtureService && typeof this.nurtureService.isWarmingUp === 'function' && this.nurtureService.isWarmingUp(acc, curNow)) {
+            continue;
+          }
+          const refTs = Math.max(Number(acc.createdAt || 0), Number(acc.lastLoginAt || 0));
+          const ageMs = refTs > 0 ? (curNow - refTs) : Infinity;
+          if (ageMs >= 0 && ageMs < 2 * 3600 * 1000) continue;
+
           const guard = parseSidGuard(acc.cookies && acc.cookies.sid_guard);
           if (!isDoubaoKeepaliveAccount(acc, this.inspector)) {
             const passiveDue = guard && (guard.expiresAt <= curNow || (guard.expiresAt - curNow < DAY_MS));

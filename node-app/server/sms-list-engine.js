@@ -114,12 +114,23 @@ function getMaxMessageId(messages) {
 function matchSmsItem(item, com, phone) {
   const comNum = String(com || '').replace(/^COM/i, '').trim();
   const itemCom = String(item?.com ?? '').replace(/^COM/i, '').trim();
-  const sim = String(item?.simnum ?? '').trim();
+  const rawSim = String(item?.simnum ?? '').trim().replace(/^\+?86(?=\d{7,}|1[3-9])/, '');
+  const simMatchPhone = (s, p) => {
+    if (!s || p.length !== 11) return true;
+    const digits = s.replace(/\D/g, '');
+    if (digits.length === 11) return digits === p;
+    return s.startsWith(p.slice(0, 3)) && s.endsWith(p.slice(-4));
+  };
   if (comNum && itemCom) {
-    return itemCom === comNum;
+    if (itemCom !== comNum) return false;
+    // 若网关同时回传了可读 simnum，交叉核验号段前后缀以防卡槽换卡串号
+    if (rawSim && /\d{3}/.test(rawSim) && phone.length === 11) {
+      return simMatchPhone(rawSim, phone);
+    }
+    return true;
   }
-  if (sim && phone.length === 11) {
-    if (sim.startsWith(phone.slice(0, 2)) && sim.endsWith(phone.slice(-4))) return true;
+  if (rawSim && phone.length === 11) {
+    if (rawSim.startsWith(phone.slice(0, 3)) && rawSim.endsWith(phone.slice(-4))) return true;
   }
   return false;
 }
@@ -138,7 +149,48 @@ function isProxyOrNetworkError(msg) {
 function isRiskError(msg) {
   const s = String(msg || '');
   if (isProxyOrNetworkError(s)) return false;
-  return /2156|2046|安全验证|滑块|验证码校验失败（error_code=7）|访问太频繁|1206|发送太频繁|命中风控|触发风控|暂不支持此操作/i.test(s);
+  // error_code=7（访问太频繁）在换代理重试仍失败时本质是短效代理出口拥塞而非卡本身风控，归入 proxy_error 允许后续换代理补跑
+  return /2156|2046|安全验证|滑块|1206|发送太频繁|命中风控|触发风控|暂不支持此操作/i.test(s);
+}
+
+/** 趁同一动态代理 Chrome 未关，导航至 doubao.com/chat/ 同 IP 采齐 s_v_web_id + web_id + device_id 三元组 */
+async function harvestSameIpTriplet(browser, cookies) {
+  if (!browser || !cookies) return;
+  try {
+    await browser.navigateAny('https://www.doubao.com/chat/', 11_000).catch(() => {});
+    for (let k = 0; k < 8; k++) {
+      const live = await browser.cookies().catch(() => null);
+      if (live) {
+        for (const [ck, cv] of Object.entries(live)) {
+          if (cv) cookies[ck] = cv;
+        }
+      }
+      if (cookies.s_v_web_id) break;
+      await sleep(1200);
+    }
+    if (typeof browser.evalJs === 'function') {
+      const extracted = await browser.evalJs(`(() => {
+        const out = {};
+        try {
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i) || '';
+            if (k.includes('__tea_cache_tokens')) {
+              const obj = JSON.parse(localStorage.getItem(k) || '{}');
+              if (obj.web_id) out.web_id = String(obj.web_id);
+              if (obj.user_unique_id && !out.device_id) out.device_id = String(obj.user_unique_id);
+            }
+          }
+        } catch {}
+        return out;
+      })()`).catch(() => ({}));
+      if (extracted && typeof extracted === 'object') {
+        if (extracted.web_id) cookies.web_id = String(extracted.web_id);
+        if (extracted.device_id) cookies.device_id = String(extracted.device_id);
+        else if (extracted.web_id && !cookies.device_id) cookies.device_id = String(extracted.web_id);
+      }
+    }
+    if (cookies.s_v_web_id) cookies.fp = String(cookies.s_v_web_id);
+  } catch { /* 非致命 */ }
 }
 
 async function safeRemoveDir(dir) {
@@ -169,9 +221,19 @@ class SmsListEngine {
     this.log = typeof logger === 'function' ? logger : (l) => console.log(`[sms-list] ${l}`);
 
     this._running = false;
+    this._activePhone = '';
     this._timer = null;
     this._stoppedJobIds = new Set();
     this._lastSentAtByPhone = new Map();
+  }
+
+  isRunning() {
+    return Boolean(this._running);
+  }
+
+  isPhoneBusy(phone) {
+    const norm = String(phone || '').replace(/\D/g, '').slice(-11);
+    return Boolean(norm && this._activePhone && this._activePhone === norm);
   }
 
   startWorker() {
@@ -228,21 +290,38 @@ class SmsListEngine {
       throw new Error('当前没有任何可用的动态代理池（或全部已耗尽），请先在「代理设置」添加/启用动态代理池后再启动');
     }
 
-    // 2. 加载节点清单、各节点当前有效绑号数与已启用手机号集合
-    const [nodes, boundByNode] = await Promise.all([
+    // 2. 加载节点清单、各节点当前有效绑号数、在途接码明细与已启用手机号集合
+    const [nodes, boundByNode, activeRes, inflightRes] = await Promise.all([
       this.db.listClusterNodes(),
       typeof this.db.countBoundAccountsByNode === 'function' ? this.db.countBoundAccountsByNode().catch(() => ({})) : {},
+      this.db.pool.query(
+        `SELECT phone FROM dl_doubao_accounts WHERE disabled = 0 AND invalid = 0 AND phone IS NOT NULL AND phone != ''`,
+      ),
+      this.db.pool.query(
+        `SELECT i.phone, j.target_node_id
+           FROM dl_sms_list_items i
+           JOIN dl_sms_list_jobs j ON j.job_id = i.job_id
+          WHERE j.status IN ('preparing', 'queued', 'running')
+            AND i.status IN ('queued', 'running', 'retry_slow')`,
+      ),
     ]);
+    const now = Date.now();
     const nodeMap = new Map(nodes.map((n) => [n.nodeId, n]));
     const plannedByNode = new Map();
-    const activeRes = await this.db.pool.query(
-      `SELECT phone FROM dl_doubao_accounts WHERE disabled = 0 AND invalid = 0 AND phone IS NOT NULL AND phone != ''`,
-    );
+    const inflightPhones = new Set();
+    for (const r of inflightRes.rows) {
+      const p = String(r.phone || '').trim();
+      const nid = String(r.target_node_id || '').trim();
+      if (p) inflightPhones.add(p);
+      if (nid) plannedByNode.set(nid, (plannedByNode.get(nid) || 0) + 1);
+    }
     const activePhones = new Set(activeRes.rows.map((r) => String(r.phone).trim()));
+    const seenAcrossSlots = new Set();
 
-    const createdJobs = [];
+    const validatedSlots = [];
     const templatesToSave = await this.getTemplates();
 
+    // 第一阶段：全槽位原子预校验（任一槽位报错均不落库半截任务）
     for (const rawSlot of slots) {
       const slotIndex = Math.max(1, Math.min(5, Number(rawSlot.slotIndex) || 1));
       const smsUrl = String(rawSlot.smsUrl || '').trim();
@@ -250,7 +329,6 @@ class SmsListEngine {
       const sourceTag = String(rawSlot.sourceTag || '').trim();
       const parsed = parseSmsListInput(rawSlot.rawText || '');
 
-      // 更新模板记忆
       const tIdx = templatesToSave.findIndex((t) => t.slotIndex === slotIndex);
       if (tIdx >= 0 && (smsUrl || targetNodeId || sourceTag)) {
         templatesToSave[tIdx] = { slotIndex, smsUrl, targetNodeId, sourceTag };
@@ -265,48 +343,67 @@ class SmsListEngine {
         throw new Error(`槽位 #${slotIndex} 请先选择有效的目标落地服务器`);
       }
       const isConsole = String(node.nodeId || '').toLowerCase().startsWith('desktop-')
-        || String(node.nodeName || '').toLowerCase().startsWith('desktop-');
+        || String(node.nodeName || '').toLowerCase().startsWith('desktop-')
+        || Boolean(node.hostInfo?.consoleOnly);
+      const isOnline = (now - Number(node.lastHeartbeatAt || 0)) < 60_000 && node.status !== 'offline';
+      const isDraining = node.status === 'draining';
       if (isConsole || !node.enabled) {
         throw new Error(`槽位 #${slotIndex} 的目标节点「${node.nodeName}」未启用或为纯管理控制台，请选择已启用的云服务器`);
+      }
+      if (!isOnline) {
+        throw new Error(`槽位 #${slotIndex} 的目标节点「${node.nodeName}」当前离线，无法认领接码任务`);
+      }
+      if (isDraining) {
+        throw new Error(`槽位 #${slotIndex} 的目标节点「${node.nodeName}」处于排空维护状态，请更换其他在线服务器`);
       }
 
       const todo = [];
       let skippedCount = 0;
       for (const item of parsed) {
-        if (activePhones.has(item.phone)) {
+        if (activePhones.has(item.phone) || inflightPhones.has(item.phone) || seenAcrossSlots.has(item.phone)) {
           skippedCount += 1;
         } else {
+          seenAcrossSlots.add(item.phone);
           todo.push(item);
         }
       }
       if (!todo.length) {
-        throw new Error(`槽位 #${slotIndex} 的 ${parsed.length} 个号码全部已在号池启用，无需重复导入`);
+        throw new Error(`槽位 #${slotIndex} 的 ${parsed.length} 个号码全部已在号池启用或在途执行中，无需重复提交`);
       }
       const curBound = Number(boundByNode[node.nodeId] ?? node.boundAccountCount ?? 0);
       const alreadyPlanned = plannedByNode.get(node.nodeId) || 0;
       const maxCap = Number(node.maxAccounts || 251);
       if (curBound + alreadyPlanned + todo.length > maxCap) {
         throw new Error(
-          `槽位 #${slotIndex} 目标节点「${node.nodeName}」剩余容量不足（当前已绑 ${curBound}/${maxCap}，本次拟入 ${alreadyPlanned + todo.length} 个）`,
+          `槽位 #${slotIndex} 目标节点「${node.nodeName}」剩余容量不足（当前已绑 ${curBound}/${maxCap}，在途+本次拟入 ${alreadyPlanned + todo.length} 个）`,
         );
       }
       plannedByNode.set(node.nodeId, alreadyPlanned + todo.length);
+      validatedSlots.push({ slotIndex, smsUrl, sourceTag, node, todo, skippedCount });
+    }
 
-      const jobId = `SL${Date.now()}_S${slotIndex}_${crypto.randomBytes(2).toString('hex')}`;
+    if (!validatedSlots.length) {
+      throw new Error('未识别到任何有效的 11 位手机号，请检查输入格式');
+    }
+
+    // 第二阶段：全部校验通过后再统一创建任务与明细
+    const createdJobs = [];
+    for (const v of validatedSlots) {
+      const jobId = `SL${Date.now()}_S${v.slotIndex}_${crypto.randomBytes(2).toString('hex')}`;
       await this.db.createSmsListJob({
         jobId,
-        slotIndex,
-        smsUrl,
-        sourceTag,
-        targetNodeId: node.nodeId,
-        targetNodeName: node.nodeName || node.nodeId,
+        slotIndex: v.slotIndex,
+        smsUrl: v.smsUrl,
+        sourceTag: v.sourceTag,
+        targetNodeId: v.node.nodeId,
+        targetNodeName: v.node.nodeName || v.node.nodeId,
         status: 'preparing',
         stage: 'preparing',
-        message: `正在写入号码清单（${todo.length} 个）...`,
-        totalCount: todo.length,
-        skippedCount,
+        message: `正在写入号码清单（${v.todo.length} 个）...`,
+        totalCount: v.todo.length,
+        skippedCount: v.skippedCount,
       });
-      await this.db.insertSmsListItems(jobId, slotIndex, todo.map((x) => ({
+      await this.db.insertSmsListItems(jobId, v.slotIndex, v.todo.map((x) => ({
         com: x.com,
         phone: x.phone,
         status: 'queued',
@@ -315,15 +412,12 @@ class SmsListEngine {
       const job = await this.db.updateSmsListJob(jobId, {
         status: 'queued',
         stage: 'queued',
-        message: `待目标节点「${node.nodeName || node.nodeId}」认领执行（待导入 ${todo.length}，自动跳过已启用 ${skippedCount}）`,
+        message: `待目标节点「${v.node.nodeName || v.node.nodeId}」认领执行（待导入 ${v.todo.length}，自动跳过已启用/重复 ${v.skippedCount}）`,
       });
       createdJobs.push(job);
     }
 
     await this.saveTemplates(templatesToSave);
-    if (!createdJobs.length) {
-      throw new Error('未识别到任何有效的 11 位手机号，请检查输入格式');
-    }
     this.#tick().catch(() => {});
     return { jobs: createdJobs };
   }
@@ -393,6 +487,16 @@ class SmsListEngine {
         .map((a) => String(a.phone)),
     );
     const jobMap = new Map(jobs.map((j) => [j.jobId, j]));
+    const proxyFailCountByJob = new Map();
+    for (const it of items) {
+      if (it.status === 'failed' && it.failCategory === 'proxy_error') {
+        proxyFailCountByJob.set(it.jobId, (proxyFailCountByJob.get(it.jobId) || 0) + 1);
+      }
+    }
+    const enrichedJobs = jobs.map((j) => ({
+      ...j,
+      proxyFailCount: proxyFailCountByJob.get(j.jobId) || 0,
+    }));
     const seenPhones = new Set();
     const failedSummary = {
       sms_failed: [],
@@ -419,7 +523,7 @@ class SmsListEngine {
     }
 
     return {
-      jobs,
+      jobs: enrichedJobs,
       items,
       templates,
       failedSummary,
@@ -439,17 +543,23 @@ class SmsListEngine {
     if (this._running) return;
     if (this.clusterManager && (this.clusterManager.isConsoleOnly || !this.clusterManager.isEnabled())) return;
     const myNodeId = this.clusterManager?.nodeId || '';
+    if (!myNodeId) return;
     const jobs = await this.db.listSmsListJobs(30);
-    // 只认领属于本机的 queued 任务（若本机刚重启，也恢复属于本机的 running 任务）
+    // 严格只认领明确指定给本机（targetNodeId === myNodeId）的任务，并通过 PG 原子 claim 锁定
     const mine = jobs
-      .filter((j) => (j.status === 'queued' || j.status === 'running') && (!j.targetNodeId || j.targetNodeId === myNodeId))
+      .filter((j) => (j.status === 'queued' || j.status === 'running') && Boolean(j.targetNodeId) && j.targetNodeId === myNodeId)
       .sort((a, b) => a.createdAt - b.createdAt);
     if (!mine.length) return;
 
     this._running = true;
     try {
-      await this.#runJob(mine[0]);
+      const claimed = (typeof this.db.claimSmsListJob === 'function')
+        ? await this.db.claimSmsListJob(mine[0].jobId, myNodeId)
+        : mine[0];
+      if (!claimed) return;
+      await this.#runJob(claimed);
     } finally {
+      this._activePhone = '';
       this._running = false;
     }
   }
@@ -533,9 +643,12 @@ class SmsListEngine {
         prevHadCode = calc.hadCode;
         effectivePassNum = 2; // 历史失败号重跑直接按自适应时长单轮终审，不再重复二轮死等
       }
+      this._activePhone = item.phone;
       const res = await this.#processOneItem({
         job, gw, item, passNum: effectivePassNum, pollMs: itemPollMs, delayedFound: prevHadCode,
       });
+      this._activePhone = '';
+      if (res.outcome === 'stopped' || (await this.#isStopped(jobId))) return;
 
       if (res.preMaxId != null) pass1MaxIds.set(item.id, res.preMaxId);
       if (res.sentAt) pass1SentAts.set(item.id, res.sentAt);
@@ -647,9 +760,12 @@ class SmsListEngine {
           });
         }
 
+        this._activePhone = item.phone;
         const res = await this.#processOneItem({
           job, gw, item, passNum: 2, pollMs: effectivePollMs, delayedFound, existingCode,
         });
+        this._activePhone = '';
+        if (res.outcome === 'stopped' || (await this.#isStopped(jobId))) return;
 
         if (res.outcome === 'success') {
           successCount += 1;
@@ -732,14 +848,7 @@ class SmsListEngine {
       return { outcome: 'proxy_exhausted', reason: pRes.error };
     }
 
-    // 2. 发码前记录当前收件箱 maxId
-    let preMaxId = 0;
-    try {
-      const preMsgs = await fetchGatewayMessages(gw.apiUrl);
-      preMaxId = getMaxMessageId(preMsgs);
-    } catch { /* ignore */ }
-
-    // 3. 启动独立 Chrome 会话（严格 try/finally 销毁并清理临时 Profile 缓存防 C 盘爆满）
+    // 2. 启动独立 Chrome 会话（严格 try/finally 销毁并清理临时 Profile 缓存防 C 盘爆满）
     const tempProfileDir = path.join(this.profilesRoot, `tmp_sl_${item.phone}_${Date.now()}`);
     const deviceFile = deviceFileForPhone(item.phone);
     if (this.deviceProfileStore) {
@@ -754,12 +863,13 @@ class SmsListEngine {
       transport: 'browser',
     });
 
+    let preMaxId = 0;
     try {
       await this.db.updateSmsListItem(item.id, {
         proxyUsed: pRes.maskedProxy,
         message: existingCode
           ? `代理 ${pRes.exitIp} 正在复用首轮有效验证码直接登录...`
-          : `代理 ${pRes.exitIp} (${pRes.poolName}) 正在发码...`,
+          : `代理 ${pRes.exitIp} (${pRes.poolName}) 正在初始化页面会话...`,
       });
 
       await client.initSession();
@@ -777,6 +887,13 @@ class SmsListEngine {
 
       let sentAt = 0;
       if (!outcome) {
+        // 紧贴 sendCode 前快照当前收件箱 maxId；若接码网关不可达则直接报网关异常，严禁 preMaxId=0 误取旧验证码！
+        try {
+          const preMsgs = await fetchGatewayMessages(gw.apiUrl);
+          preMaxId = getMaxMessageId(preMsgs);
+        } catch (gwErr) {
+          throw new Error(`接码网关连接失败（已拦截发码防串读旧短信）：${gwErr.message || gwErr}`);
+        }
         await client.sendCode(item.phone, '24');
         sentAt = Date.now();
         this._lastSentAtByPhone.set(item.phone, sentAt);
@@ -785,7 +902,7 @@ class SmsListEngine {
           message: `发码成功，等待短信（最长 ${Math.round(pollMs / 1000)}s）...`,
         });
 
-        // 4. 轮询短信（只认 id > preMaxId）
+        // 4. 轮询短信（只认 id > preMaxId，且按 id DESC 取最新一条）
         let code = '';
         const deadline = Date.now() + pollMs;
         while (Date.now() < deadline) {
@@ -796,13 +913,19 @@ class SmsListEngine {
           await sleep(3000);
           try {
             const msgs = await fetchGatewayMessages(gw.apiUrl);
+            const candidates = [];
             for (const m of msgs) {
-              if (Number(m?.id || 0) <= preMaxId) continue;
+              const mid = Number(m?.id || 0);
+              if (mid <= preMaxId) continue;
               if (!matchSmsItem(m, item.com, item.phone)) continue;
               const c = extractDoubaoCode(m?.content);
-              if (c) { code = c; break; }
+              if (c) candidates.push({ id: mid, code: c });
             }
-            if (code) break;
+            if (candidates.length) {
+              candidates.sort((a, b) => b.id - a.id);
+              code = candidates[0].code;
+              break;
+            }
           } catch { /* ignore transient poll err */ }
         }
 
@@ -853,20 +976,7 @@ class SmsListEngine {
                   user2 = chosen2.user;
                 }
                 const cookies2 = client2.cookies.toJSON();
-                if (client2.browser) {
-                  await client2.browser.navigateAny('https://www.doubao.com/chat/', 7500).catch(() => {});
-                  for (let k = 0; k < 6; k++) {
-                    const live2 = await client2.browser.cookies().catch(() => null);
-                    if (live2) {
-                      for (const [ck, cv] of Object.entries(live2)) {
-                        if (cv) cookies2[ck] = cv;
-                      }
-                    }
-                    if (cookies2.s_v_web_id) break;
-                    await sleep(1200);
-                  }
-                  if (cookies2.s_v_web_id) cookies2.fp = String(cookies2.s_v_web_id);
-                }
+                await harvestSameIpTriplet(client2.browser, cookies2);
                 const desc2 = describeUser(user2 || {});
                 const saved2 = await this.accountStore.upsertFromLogin(
                   desc2,
@@ -911,43 +1021,7 @@ class SmsListEngine {
 
       // 6. 趁同一动态代理浏览器未关，访问 doubao.com/chat/ 同 IP 采齐真实 s_v_web_id + web_id + device_id 三元组
       const cookies = client.cookies.toJSON();
-      try {
-        if (client.browser) {
-          await client.browser.navigateAny('https://www.doubao.com/chat/', 7500).catch(() => {});
-          for (let k = 0; k < 6; k++) {
-            const live = await client.browser.cookies().catch(() => null);
-            if (live) {
-              for (const [ck, cv] of Object.entries(live)) {
-                if (cv) cookies[ck] = cv;
-              }
-            }
-            if (cookies.s_v_web_id) break;
-            await sleep(1200);
-          }
-          if (typeof client.browser.evalJs === 'function') {
-            const extracted = await client.browser.evalJs(`(() => {
-              const out = {};
-              try {
-                for (let i = 0; i < localStorage.length; i++) {
-                  const k = localStorage.key(i) || '';
-                  if (k.includes('__tea_cache_tokens')) {
-                    const obj = JSON.parse(localStorage.getItem(k) || '{}');
-                    if (obj.web_id) out.web_id = String(obj.web_id);
-                    if (obj.user_unique_id && !out.device_id) out.device_id = String(obj.user_unique_id);
-                  }
-                }
-              } catch {}
-              return out;
-            })()`).catch(() => ({}));
-            if (extracted && typeof extracted === 'object') {
-              if (extracted.web_id) cookies.web_id = String(extracted.web_id);
-              if (extracted.device_id) cookies.device_id = String(extracted.device_id);
-              else if (extracted.web_id && !cookies.device_id) cookies.device_id = String(extracted.web_id);
-            }
-          }
-          if (cookies.s_v_web_id) cookies.fp = String(cookies.s_v_web_id);
-        }
-      } catch { /* 非致命，后台 svidBackfillTimer 仍可按需补采 */ }
+      await harvestSameIpTriplet(client.browser, cookies);
 
       // 7. 落库入池（注意 upsertFromLogin 为 4 个位置参数）+ 同步设备指纹到 PG
       const desc = describeUser(user || {});

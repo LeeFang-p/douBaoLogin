@@ -403,11 +403,12 @@ class ProxyPool {
   }
 
   #scheduleRefresh() {
-    if (this._timer) clearInterval(this._timer);
-    if (this.config.enabled && this.config.mode === 'api') {
-      this._timer = setInterval(() => this.#refreshIfNeeded().catch(() => {}), this.config.refreshSec * 1000);
-      if (this._timer.unref) this._timer.unref();
+    if (this._timer) {
+      clearInterval(this._timer);
+      this._timer = null;
     }
+    // 改为完全按需懒加载提取（acquire / acquireStrict 时才请求提取链接），
+    // 彻底杜绝 6 台机器后台每 60s 空跑轮询消耗动态代理套餐额度
   }
 
   /**
@@ -612,16 +613,52 @@ class ProxyPool {
       : '';
     const found = [];
     const seen = new Set();
-    for (const m of text.matchAll(/(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})/g)) {
-      const ip = m[1];
-      const port = m[2];
-      const key = `${ip}:${port}`;
-      if (seen.has(key)) continue;
+    const minValidUntil = Date.now() + 65_000;
+    const pushItem = (ip, port, expiresAt = 0) => {
+      const cleanIp = String(ip || '').trim();
+      const cleanPort = String(port || '').trim();
+      if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(cleanIp) || !/^\d{1,5}$/.test(cleanPort)) return;
+      if (expiresAt > 0 && expiresAt < minValidUntil) return;
+      const key = `${cleanIp}:${cleanPort}`;
+      if (seen.has(key)) return;
       seen.add(key);
-      found.push({ ip, port, url: `http://${auth}${ip}:${port}` });
+      found.push({ ip: cleanIp, port: cleanPort, expiresAt, url: `http://${auth}${cleanIp}:${cleanPort}` });
+    };
+    let jsonErrMsg = '';
+    try {
+      const parsed = JSON.parse(text);
+      const list = Array.isArray(parsed)
+        ? parsed
+        : (parsed.data || parsed.list || parsed.proxy_list || parsed.result || []);
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          if (typeof item === 'string') {
+            const m = item.match(/(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})/);
+            if (m) pushItem(m[1], m[2], 0);
+          } else if (item && typeof item === 'object') {
+            const ip = item.ip || item.addr || item.host || item.server || '';
+            const port = item.port || '';
+            const exp = this.#parseExpireMs(item.expire_time || item.expireTime || item.ttl || item.timeout);
+            pushItem(ip, port, exp);
+          }
+        }
+      }
+      if (!found.length && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        jsonErrMsg = String(parsed.msg || parsed.message || parsed.info || parsed.error || '').trim();
+        if (isExhaustedProxyResponse(jsonErrMsg)) {
+          const err = new Error(jsonErrMsg.slice(0, 120) || '代理池余量已耗尽');
+          err.isExhausted = true;
+          throw err;
+        }
+      }
+    } catch (e) {
+      if (e && e.isExhausted) throw e;
+      for (const m of text.matchAll(/(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})/g)) {
+        pushItem(m[1], m[2], 0);
+      }
     }
     if (!found.length) {
-      throw new Error(`未解析出有效 IP:PORT（返回：${text.trim().slice(0, 100)}）`);
+      throw new Error(jsonErrMsg || `未解析出有效且剩余有效期 ≥65s 的 IP:PORT（返回：${text.trim().slice(0, 100)}）`);
     }
     return found;
   }
@@ -676,6 +713,22 @@ class ProxyPool {
 
         for (const c of candidates) {
           if (dedupe24h && this.usedExitIps.has(c.ip)) continue;
+          // 探测豆包前先在 PG 检查他机 24h 内是否已占用该出口 IP，避免多机拿同一短效 IP 并发戳豆包
+          if (dedupe24h && this.db?.pool) {
+            try {
+              const dup = await this.db.pool.query(
+                'SELECT 1 FROM dl_proxy_used_ips WHERE ip = $1 AND used_at >= $2 LIMIT 1',
+                [c.ip, Date.now() - EXIT_IP_DEDUPE_MS],
+              );
+              if (dup.rowCount > 0) {
+                this.usedExitIps.set(c.ip, Date.now());
+                continue;
+              }
+            } catch {
+              // PG 查询异常时严格阻断（fail-closed），绝不冒撞 IP 风险放行
+              continue;
+            }
+          }
           if (!(await this.#tcpAlive(c.url, 1500))) continue;
           if (requireDoubao) {
             try {
@@ -685,9 +738,9 @@ class ProxyPool {
               continue;
             }
           }
-          // 跨机 24h 出口 IP 原子占位（BJ-01 / BJ-02 并行接码 100% 不撞 IP）
+          // 跨机 24h 出口 IP 原子占位（fail-closed：DB 异常返回 false，100% 杜绝多机并行接码撞 IP）
           if (dedupe24h && this.db && typeof this.db.claimProxyExitIp === 'function') {
-            const claimed = await this.db.claimProxyExitIp(c.ip, EXIT_IP_DEDUPE_MS).catch(() => true);
+            const claimed = await this.db.claimProxyExitIp(c.ip, EXIT_IP_DEDUPE_MS).catch(() => false);
             if (!claimed) {
               this.usedExitIps.set(c.ip, Date.now());
               continue;

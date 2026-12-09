@@ -226,8 +226,11 @@ function normalizeMaterials(input) {
  * 幂等签名：只取影响成片的参数，忽略 extra（执行账号快照、convId 等运行时字段）。
  * 同一提示词 + 模型 + 同一签名 = 同一个任务，重复提交只累加重试次数。
  */
-function paramsSignature(params) {
+function paramsSignature(params, materials = []) {
   const p = params && typeof params === 'object' ? params : {};
+  const matSig = (Array.isArray(materials) ? materials : [])
+    .filter((m) => m && (m.url || m.name))
+    .map((m) => `${m.type || 'image'}:${String(m.url || m.name || '').trim()}`);
   return JSON.stringify({
     ratio: p.ratio || '',
     duration: Number(p.duration) || 0,
@@ -235,6 +238,13 @@ function paramsSignature(params) {
     fps: Number(p.fps) || 0,
     seed: p.seed || '',
     watermark: p.watermark == null ? null : Boolean(p.watermark),
+    refImage: p.refImage || '',
+    refImages: Array.isArray(p.refImages) ? p.refImages : [],
+    refVideo: p.refVideo || '',
+    refVideos: Array.isArray(p.refVideos) ? p.refVideos : [],
+    refAudio: p.refAudio || '',
+    refAudios: Array.isArray(p.refAudios) ? p.refAudios : [],
+    materials: matSig,
   });
 }
 
@@ -672,24 +682,35 @@ class VideoTaskStore {
     // 连点创建、失败后反复重试都不再产生新行，只累加 retryCount（用户明确要求「重试算作一个」）。
     // 确实需要同一提示词再出一条时，调用方传 allowDuplicate: true。
     if (!input.allowDuplicate) {
-      const signature = paramsSignature(params);
+      const signature = paramsSignature(params, materials);
       const candidates = await this.db.findReusableVideoTasks({ prompt, model });
-      const dup = candidates.find((t) => paramsSignature(t.params) === signature);
+      const dup = candidates.find((t) => paramsSignature(t.params, t.materials) === signature);
       if (dup) {
-        const retryable = ['failed', 'canceled'].includes(dup.status)
-          && Number(dup.retryCount) < Number(dup.maxRetries);
+        const isFailedOrCanceled = ['failed', 'canceled'].includes(dup.status);
+        const retryable = isFailedOrCanceled && Number(dup.retryCount) < Number(dup.maxRetries);
         if (retryable) {
           const retried = await this.retry(dup.id, { operator: submitter });
           this.logger(`[video-task] 幂等合并 ${dup.taskKey}：按第 ${retried.retryCount} 次重试处理（未新建）`);
           return { ...retried, merged: true, mergeReason: 'retried' };
         }
-        const why = ['failed', 'canceled'].includes(dup.status) ? 'retry-limit' : 'in-flight';
-        this.logger(`[video-task] 幂等合并 ${dup.taskKey}（${dup.status} / ${why}）：未新建`);
-        return { ...dup, merged: true, mergeReason: why };
+        // 仅对仍在途运行的同签名任务做防连点合并；若旧任务已达最大重试上限彻底失败，则允许正常新建新单！
+        if (!isFailedOrCanceled) {
+          const decoratedDup = await this.get(dup.id);
+          this.logger(`[video-task] 幂等合并在途任务 ${dup.taskKey}（${dup.status}）：未重复新建`);
+          return { ...decoratedDup, merged: true, mergeReason: 'in-flight' };
+        }
       }
     }
 
     const forceAcc = String(input.forceAccountId || input.accountId || '').trim();
+    const ignoreQuota = Boolean(input.ignoreQuota);
+    if (forceAcc || ignoreQuota) {
+      params.extra = {
+        ...(params.extra && typeof params.extra === 'object' ? params.extra : {}),
+        ...(forceAcc ? { forceAccountId: forceAcc } : {}),
+        ...(ignoreQuota ? { ignoreQuota: true } : {}),
+      };
+    }
     const assignNode = String(input.assignedNodeId || '').trim();
     const initialStage = forceAcc ? 'queued' : 'unassigned';
     const initialProgress = STAGE_MAP.get(initialStage).progress;

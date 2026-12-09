@@ -383,26 +383,7 @@ class FeishuSessionStore {
 
   async load() {
     if (this.db) {
-      // 先取列表：接口要能立刻用（以前是先逐行回填 1000 条快照再取列表，
-      // 远程 PG 上等于 2000 次往返，启动后几十秒内飞书号列表都是空的）
       this.sessions = await this.db.listFeishuAccounts(5000);
-      // 快照只补缺（老 JSON 里有、DB 里没有的行），一条批量 SQL，失败不影响启动
-      try {
-        const parsed = JSON.parse(await fs.readFile(this.file, 'utf8'));
-        const snapshot = Array.isArray(parsed.sessions) ? parsed.sessions : [];
-        if (snapshot.length) {
-          // 只传 DB 里没有的号：整份快照 2000+ 行（≈1MB）上传在远程 PG 上要 1~3s，
-          // 而绝大多数号早就入库了，纯属重复搬运。
-          const known = new Set(this.sessions.map((s) => String(s.userId || '')));
-          const missing = snapshot.filter((s) => s && s.userId && !known.has(String(s.userId)));
-          if (missing.length) {
-            const inserted = await this.db.backfillFeishuAccounts(missing);
-            if (inserted) this.sessions = await this.db.listFeishuAccounts(5000);
-          }
-        }
-      } catch {
-        /* 没有快照文件则跳过 */
-      }
       return this.sessions;
     }
     // 无 db 时退回纯 JSON 模式（脚本/单测场景）

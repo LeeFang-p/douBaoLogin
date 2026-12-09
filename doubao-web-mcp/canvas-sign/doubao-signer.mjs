@@ -38,7 +38,7 @@ export const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36';
 
-const POOL_MAX = Math.max(1, Number(process.env.DOUBAO_SIGN_POOL) || 16);
+const POOL_MAX = Math.max(1, Number(process.env.DOUBAO_SIGN_POOL) || 4);
 
 const DEFAULT_PROFILE = {
   screenWidth: 1920,
@@ -173,12 +173,16 @@ export function closeAll() {
   pool.clear();
 }
 
-// ---- CLI 兼容模式：node doubao-signer.mjs [url] ----
-// 输出单行签名，与 sign_xbogus.js 行为一致（可互为替代）。
+// ---- CLI 兼容模式：node doubao-signer.mjs [url] [profileJson] [ua] ----
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const target = process.argv[2] || '';
-    process.stdout.write(target ? sign({ url: target }) : sign());
+    let profile;
+    if (process.argv[3]) {
+      try { profile = JSON.parse(process.argv[3]); } catch { /* ignore */ }
+    }
+    const ua = process.argv[4] || undefined;
+    process.stdout.write(sign({ url: target || undefined, profile, ua }));
   } catch (e) {
     process.stderr.write(String((e && e.stack) || e));
     process.exit(1);

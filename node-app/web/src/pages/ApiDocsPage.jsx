@@ -214,8 +214,9 @@ export default function ApiDocsPage() {
             </Space>
           </Descriptions.Item>
           <Descriptions.Item label="API Key (Bearer)">
-            <Space>
+            <Space wrap>
               <Text code>{showKey ? apiKey || '—' : maskedKey}</Text>
+              <Tag color="green">全集群数据库全局统一</Tag>
               <Button
                 size="small"
                 icon={showKey ? <EyeInvisibleOutlined /> : <EyeOutlined />}

@@ -448,8 +448,13 @@ export default function ClusterSettings({ mode = 'all' }) {
         />
         <Form form={form} layout="vertical" onFinish={onSaveConfig}>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 14 }}>
-            <Form.Item name="enabled" label="启用集群统一调度" valuePropName="checked">
-              <Switch checkedChildren="开启" unCheckedChildren="暂停" />
+            <Form.Item
+              name="enabled"
+              label="启用集群统一调度（已锁常开）"
+              valuePropName="checked"
+              tooltip="安全锁定常开：全集群统一派单不可关闭，单台服务器维护请使用上方节点列表的「排空」或「停用」"
+            >
+              <Switch disabled checkedChildren="常开" unCheckedChildren="暂停" />
             </Form.Item>
             <Form.Item name="autoEnableNewNode" label="新机自动入库默认启用（已锁关闭）" valuePropName="checked" tooltip="安全锁定关闭：新机器入库后必须经人工核对再开启">
               <Switch disabled checkedChildren="自动启用" unCheckedChildren="待启用" />
@@ -483,8 +488,8 @@ export default function ClusterSettings({ mode = 'all' }) {
             <Form.Item name="dispatchIntervalSec" label="统一调度扫描间隔（秒）">
               <InputNumber min={2} max={60} style={{ width: '100%' }} />
             </Form.Item>
-            <Form.Item name="maxAssignPerRound" label="单轮最大派单数">
-              <InputNumber min={1} max={30} style={{ width: '100%' }} />
+            <Form.Item name="maxAssignPerRound" label="单轮最大派单数（1~16）">
+              <InputNumber min={1} max={16} style={{ width: '100%' }} />
             </Form.Item>
             <Form.Item name="heartbeatTimeoutSec" label="节点心跳离线阈值（秒）">
               <InputNumber min={15} max={300} style={{ width: '100%' }} />
@@ -508,11 +513,11 @@ export default function ClusterSettings({ mode = 'all' }) {
               <Switch checkedChildren="自动迁回" unCheckedChildren="不迁回" />
             </Form.Item>
 
-            <Form.Item name="inspectDelayMinSec" label="按需检测最小错峰（秒）">
-              <InputNumber min={10} max={30} style={{ width: '100%' }} />
+            <Form.Item name="inspectDelayMinSec" label="按需检测最小错峰（秒，2~30）">
+              <InputNumber min={2} max={30} style={{ width: '100%' }} />
             </Form.Item>
-            <Form.Item name="inspectDelayMaxSec" label="按需检测最大错峰（秒）">
-              <InputNumber min={12} max={60} style={{ width: '100%' }} />
+            <Form.Item name="inspectDelayMaxSec" label="按需检测最大错峰（秒，4~60）">
+              <InputNumber min={4} max={60} style={{ width: '100%' }} />
             </Form.Item>
 
             <Form.Item
@@ -524,10 +529,10 @@ export default function ClusterSettings({ mode = 'all' }) {
             </Form.Item>
             <Form.Item
               name="nodeCircuitWindowMin"
-              label="节点熔断统计窗口（分钟）"
+              label="节点熔断统计窗口（分钟，1~60）"
               tooltip="在该时间窗口内，同一机器节点触发风控的不同账号数达到阈值时自动熔断暂停派单"
             >
-              <InputNumber min={1} max={120} style={{ width: '100%' }} />
+              <InputNumber min={1} max={60} style={{ width: '100%' }} />
             </Form.Item>
             <Form.Item
               name="nodeCircuitRiskThreshold"
@@ -538,10 +543,10 @@ export default function ClusterSettings({ mode = 'all' }) {
             </Form.Item>
             <Form.Item
               name="nodeCircuitCooldownMin"
-              label="节点熔断暂停时长（分钟）"
+              label="节点熔断暂停时长（分钟，5~180）"
               tooltip="节点触发 IP 熔断后暂停向该节点派发新任务的冷却时长（也可手动解除）"
             >
-              <InputNumber min={5} max={240} style={{ width: '100%' }} />
+              <InputNumber min={5} max={180} style={{ width: '100%' }} />
             </Form.Item>
             <Form.Item
               name="rebindProtectMinutes"
@@ -604,8 +609,9 @@ export default function ClusterSettings({ mode = 'all' }) {
                   const r = await res.json();
                   if (!r.ok) throw new Error(r.error || '资源回收失败');
                   const d = r.dbClean || {};
-                  const dbN = (d.videoTasksDeleted || 0) + (d.batchTasksDeleted || 0) + (d.commandsDeleted || 0) + (d.quotaLedgerDeleted || 0) + (d.quotaBlocksDeleted || 0) + (d.sessionsDeleted || 0);
-                  message.success(`资源回收完成：本机文件 ${r.localDeleted || 0} 个，内存状态 ${r.statsPruned || 0} 条，数据库记录 ${dbN} 条`);
+                  const dbN = (d.videoTasksDeleted || 0) + (d.batchTasksDeleted || 0) + (d.commandsDeleted || 0) + (d.quotaLedgerDeleted || 0) + (d.quotaBlocksDeleted || 0) + (d.sessionsDeleted || 0) + (d.deviceStatesDeleted || 0);
+                  const totalFiles = (r.localTempDeleted || 0) + (r.localOutputDeleted || 0) + (r.localDeleted || 0);
+                  message.success(`全局资源回收完成：清理文件 ${totalFiles} 个${r.remoteNodesCleaned ? `（含 ${r.remoteNodesCleaned} 台云节点）` : ''}，孤儿状态 ${r.statsPruned || 0} 条，数据库记录 ${dbN} 条`);
                 } catch (e) {
                   message.error(e.message || '资源回收失败');
                 }

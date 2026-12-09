@@ -170,6 +170,7 @@ export default function SmsListSlotsPanel({ nodes = [] }) {
       message.warning('请先在对应槽位粘贴至少一个 11 位手机号');
       return;
     }
+    const plannedByNode = new Map();
     for (const s of filled) {
       if (!s.targetNodeId) {
         message.warning(`槽位 #${s.slotIndex} 请先选择目标落地云服务器`);
@@ -181,10 +182,12 @@ export default function SmsListSlotsPanel({ nodes = [] }) {
         return;
       }
       const cnt = countParsedPhones(s.rawText);
-      if (sel.maxCap > 0 && sel.boundCount + cnt > sel.maxCap) {
-        message.warning(`槽位 #${s.slotIndex} 预计新增 ${cnt} 号超出节点容量上限（${sel.boundCount}/${sel.maxCap}），请拆分或更换服务器`);
+      const nextPlanned = (plannedByNode.get(s.targetNodeId) || 0) + cnt;
+      if (sel.maxCap > 0 && sel.boundCount + nextPlanned > sel.maxCap) {
+        message.warning(`槽位 #${s.slotIndex} 累计预计新增 ${nextPlanned} 号超出节点「${sel.label}」容量上限（${sel.boundCount}/${sel.maxCap}），请拆分或更换服务器`);
         return;
       }
+      plannedByNode.set(s.targetNodeId, nextPlanned);
     }
     setSubmitting(true);
     try {
@@ -305,7 +308,7 @@ export default function SmsListSlotsPanel({ nodes = [] }) {
                 <Tag color="blue">预估剩余 {proxyStatus.totalRemaining} IP</Tag>
               </span>
               <Text type="secondary" style={{ fontSize: 12 }}>
-                两轮策略：首轮 40s 快扫 → 二轮自动复核慢卡并预留 90s，仍无短信直接归档不可用卡；同机自动串行，异机真并行
+                两轮自适应策略：首轮 45s 快扫 → 二轮/补跑自动按历史收码延迟+20s（无收码记录延长至 120s）终审；同机自动串行，异机真并行
               </Text>
             </Space>
           }
@@ -458,16 +461,16 @@ export default function SmsListSlotsPanel({ nodes = [] }) {
                   {(r.status === 'running' || r.status === 'queued') && (
                     <Button size="small" danger onClick={() => handleStop(r.jobId)}>停止</Button>
                   )}
-                  {r.failCount > 0 && r.status !== 'running' && r.status !== 'queued' && r.status !== 'preparing' && (
+                  {(r.proxyFailCount > 0 || (r.proxyFailCount === undefined && r.failCount > 0)) && r.status !== 'running' && r.status !== 'queued' && r.status !== 'preparing' && (
                     <Popconfirm
-                      title="确认重跑该批次中的「代理异常」号码？"
-                      description="仅针对代理网络波动未发码的号码重新分配动态代理 IP 补跑，不会改动已入池账号"
+                      title={`确认重跑该批次中的「代理异常」号码${r.proxyFailCount ? `（${r.proxyFailCount} 个）` : ''}？`}
+                      description="仅针对代理网络波动未发码/超时号码重新分配动态代理 IP 补跑，不会改动已入池账号"
                       okText="确认补跑"
                       cancelText="取消"
                       onConfirm={() => handleRetryProxy(r.jobId)}
                     >
                       <Button size="small" icon={<RedoOutlined />} loading={retryBusyId === r.jobId}>
-                        重跑代理异常
+                        重跑代理异常{r.proxyFailCount ? ` (${r.proxyFailCount})` : ''}
                       </Button>
                     </Popconfirm>
                   )}

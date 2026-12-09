@@ -27,10 +27,17 @@ function normalizeModel(raw) {
 function mapStatus(viewStatus) {
   switch (String(viewStatus || '').toLowerCase()) {
     case 'success':
+    case 'completed':
+    case 'done':
       return 'completed';
     case 'failed':
+    case 'canceled':
       return 'failed';
     case 'running':
+    case 'material':
+    case 'generating':
+    case 'archived':
+    case 'review':
       return 'in_progress';
     default:
       return 'queued';
@@ -65,7 +72,14 @@ function formatVideoTask(req, task) {
     cover_url: coverUrl || null,
     duration: Number(task.durationSeconds) || Number(task.params?.duration) || 0,
     resolution: task.resolution || null,
-    error: status === 'failed' ? { message: task.error?.message || task.waitingReason || '生成失败', code: task.error?.code || 'generation_failed' } : null,
+    error: status === 'failed'
+      ? {
+          message: (typeof task.error === 'string' && task.error.trim())
+            ? task.error.trim()
+            : (task.error?.message || task.waitingReason || (task.status === 'canceled' ? '任务已取消' : '生成失败')),
+          code: task.error?.code || (task.status === 'canceled' ? 'task_canceled' : 'generation_failed'),
+        }
+      : null,
   };
 }
 
@@ -137,6 +151,7 @@ function createNewApiRouter({ videoTasks, videoGenerator, getApiKey }) {
         params: { ratio, duration },
         materials,
         submitter: 'newapi',
+        allowDuplicate: body.allow_duplicate !== false && body.allowDuplicate !== false,
       });
       videoGenerator.maybeDrive(videoTasks, created);
       res.json(formatVideoTask(req, created));
@@ -147,13 +162,13 @@ function createNewApiRouter({ videoTasks, videoGenerator, getApiKey }) {
 
   router.get('/videos/:id', async (req, res) => {
     try {
-      const rawId = String(req.params.id || '').replace(/^task_/i, '');
+      const rawId = String(req.params.id || '').trim().replace(/^task_/i, '');
       let task = null;
-      if (/^\d+$/.test(rawId)) {
-        task = await videoTasks.get(Number(rawId));
-      } else {
-        const list = await videoTasks.list({ q: rawId, limit: 5 });
-        task = (list.tasks || list.items || []).find((t) => t.taskKey === rawId) || null;
+      try {
+        task = await videoTasks.get(/^\d+$/.test(rawId) ? Number(rawId) : rawId);
+      } catch (e) {
+        if (e && e.code === 'TASK_NOT_FOUND') task = null;
+        else throw e;
       }
       if (!task) {
         return res.status(404).json({ error: { message: 'Video task not found', type: 'invalid_request_error' } });

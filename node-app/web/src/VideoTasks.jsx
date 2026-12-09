@@ -1037,9 +1037,11 @@ export default function VideoTasksView() {
       {
         key: 'delete',
         icon: <DeleteOutlined />,
-        label: ['running', 'queued', 'generating'].includes(task.status) ? '删除任务（请先取消）' : '删除任务',
+        label: (['unassigned', 'queued', 'running', 'waiting', 'review'].includes(task.status) || ['generating', 'post', 'review'].includes(task.stage))
+          ? '删除任务（请先取消）'
+          : '删除任务',
         danger: true,
-        disabled: ['running', 'queued', 'generating'].includes(task.status),
+        disabled: ['unassigned', 'queued', 'running', 'waiting', 'review'].includes(task.status) || ['generating', 'post', 'review'].includes(task.stage),
         onClick: () => {
           Modal.confirm({
             title: `删除任务 ${task.taskKey}？`,
@@ -1649,10 +1651,8 @@ export default function VideoTasksView() {
           <Form.Item name="model" label="模型">
             <Select
               options={[
-                { label: 'Seedance 2.0 Mini', value: 'seedance_v2.0_mini' },
-                { label: 'Seedance 2.0 Fast', value: 'seedance_v2.0' },
-                { label: 'Seedance 2.0', value: 'seedance_v2.0_std' },
-                { label: 'Seedance 2.5', value: 'seedance_v2.5' },
+                { label: 'Seedance 2.0 Fast（原生号每日 2 条免费池）', value: 'seedance_v2.0' },
+                { label: 'Seedance 2.5（付费会员号专供池）', value: 'seedance_v2.5' },
               ]}
             />
           </Form.Item>
@@ -1665,8 +1665,8 @@ export default function VideoTasksView() {
                 options={['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'].map((v) => ({ label: v, value: v }))}
               />
             </Form.Item>
-            <Form.Item name="duration" label="时长（秒）" style={{ flex: 1 }}>
-              <Select options={[5, 10, 15, 30].map((v) => ({ label: `${v}s`, value: v }))} />
+            <Form.Item name="duration" label="时长（秒，4~15s）" style={{ flex: 1 }}>
+              <Select options={[5, 10, 15].map((v) => ({ label: `${v}s`, value: v }))} />
             </Form.Item>
             <Form.Item name="resolution" label="分辨率" style={{ flex: 1 }}>
               <Input placeholder="1280x720" />

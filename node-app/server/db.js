@@ -869,15 +869,16 @@ class Db {
     const userId = String(a.userId || '');
     // 定位已有行：优先 acc_id，其次 user_id（兼容旧数据行，顺带回填 acc_id）
     let target = accId
-      ? (await this.#query('SELECT id FROM dl_doubao_accounts WHERE acc_id = $1', [accId])).rows[0]
+      ? (await this.#query('SELECT id, acc_id FROM dl_doubao_accounts WHERE acc_id = $1', [accId])).rows[0]
       : null;
     if (!target && userId) {
       target = (await this.#query(
-        'SELECT id FROM dl_doubao_accounts WHERE user_id = $1 LIMIT 1', [userId],
+        'SELECT id, acc_id FROM dl_doubao_accounts WHERE user_id = $1 LIMIT 1', [userId],
       )).rows[0];
     }
+    const finalAccId = (target && target.acc_id) ? String(target.acc_id) : accId;
     const row = {
-      acc_id: accId,
+      acc_id: finalAccId,
       user_id: userId || null, // 空 userId 导入账号不会互相冲突（PG 里 NULL 不参与唯一索引）
       name: a.name || '',
       sec_uid: a.secUid || '',
@@ -910,7 +911,7 @@ class Db {
     if (target) {
       await this.#query(`
         UPDATE dl_doubao_accounts SET
-          acc_id=@acc_id, user_id=@user_id, name=@name, sec_uid=@sec_uid, avatar=@avatar,
+          acc_id=COALESCE(NULLIF(dl_doubao_accounts.acc_id, ''), @acc_id), user_id=@user_id, name=@name, sec_uid=@sec_uid, avatar=@avatar,
           mobile=@mobile, cookie_file=@cookie_file, cookies=@cookies, cookie_count=@cookie_count,
           dpop_priv=@dpop_priv, dpop_pub=@dpop_pub, lark=@lark,
           last_keepalive_at=@last_keepalive_at, next_due_at=@next_due_at,
@@ -927,7 +928,7 @@ class Db {
           updated_at=@updated_at
         WHERE id=@id
       `, { ...row, id: target.id });
-      return;
+      return finalAccId;
     }
     await this.#query(`
       INSERT INTO dl_doubao_accounts
@@ -940,6 +941,7 @@ class Db {
          @invalid, @disabled, @last_error, @profile_dir, @com, @phone, @source, @watermark_status, @watermark_at,
          @gen_confirm_status, @gen_confirm_at, @login_method, @created_at, @updated_at)
     `, row);
+    return finalAccId;
   }
 
   /** 账号对象 → json_to_recordset 行。acc_id 缺失时用 db<userId> 兜底（与原逻辑一致）。 */
@@ -1236,13 +1238,27 @@ class Db {
     if (fields.genConfirmStatus !== undefined) addCol('gen_confirm_status', String(fields.genConfirmStatus || ''));
     if (fields.name !== undefined && String(fields.name)) addCol('name', String(fields.name));
     if (fields.userId !== undefined && String(fields.userId)) addCol('user_id', String(fields.userId));
-    if (fields.lark !== undefined) addCol('lark_json', fields.lark ? JSON.stringify(fields.lark) : '');
+    if (fields.lark !== undefined) addCol('lark', fields.lark ? JSON.stringify(fields.lark) : '');
     if (!sets.length) return false;
     if (bumpUpdatedAt) addCol('updated_at', Date.now());
     params.push(key);
     const r = await this.#query(
       `UPDATE dl_doubao_accounts SET ${sets.join(', ')} WHERE acc_id = $${params.length}`,
       params,
+    );
+    return Number(r.rowCount || 0) > 0;
+  }
+
+  /** 仅标记账号会话失效，绝不覆盖并发修改的 disabled、bound_node_id 或 cookies。 */
+  async markDoubaoAccountInvalidOnly(accId, lastError = '') {
+    await this.ready;
+    const key = String(accId || '').trim();
+    if (!key) return false;
+    const r = await this.#query(
+      `UPDATE dl_doubao_accounts
+       SET invalid = 1, last_error = $1, next_due_at = 0, updated_at = $2
+       WHERE acc_id = $3`,
+      [String(lastError || '会话已过期'), Date.now(), key],
     );
     return Number(r.rowCount || 0) > 0;
   }
@@ -1910,19 +1926,31 @@ class Db {
     return Number(r.rows[0]?.n || 0);
   }
 
-  /** 获取账号表摘要（总数 + 最大更新时间），供多机检测 Cookie/失效/迁入变更，不仅依赖数量比对。 */
+  /** 获取账号表与运行态全局摘要（含停用数、绑定哈希与运行态更新时间），消除跨机器时钟偏差导致换绑/停用不同步。 */
   async getDoubaoAccountSyncDigest() {
     await this.ready;
     const r = await this.#query(
       `SELECT COUNT(*)::int AS total,
               COALESCE(MAX(updated_at), 0)::bigint AS max_updated,
-              COUNT(*) FILTER (WHERE invalid = 1)::int AS invalid_count
+              COALESCE(SUM(updated_at % 1000000000), 0)::bigint AS sum_updated,
+              COUNT(*) FILTER (WHERE invalid = 1)::int AS invalid_count,
+              COUNT(*) FILTER (WHERE disabled = 1)::int AS disabled_count,
+              COALESCE(hashtext(string_agg(
+                COALESCE(acc_id, '') || ':' || COALESCE(bound_node_id, '') || ':' || COALESCE(disabled, 0)::text || ':' || COALESCE(invalid, 0)::text || ':' || COALESCE(watermark_status, ''),
+                ',' ORDER BY acc_id
+              )), 0)::int AS state_hash,
+              (SELECT COALESCE(MAX(updated_at), 0)::bigint FROM dl_account_runtime_state) AS runtime_max_updated
        FROM dl_doubao_accounts`,
     );
+    const row = r.rows[0] || {};
     return {
-      total: Number(r.rows[0]?.total || 0),
-      maxUpdatedAt: Number(r.rows[0]?.max_updated || 0),
-      invalidCount: Number(r.rows[0]?.invalid_count || 0),
+      total: Number(row.total || 0),
+      maxUpdatedAt: Number(row.max_updated || 0),
+      sumUpdated: Number(row.sum_updated || 0),
+      invalidCount: Number(row.invalid_count || 0),
+      disabledCount: Number(row.disabled_count || 0),
+      stateHash: Number(row.state_hash || 0),
+      runtimeMaxUpdated: Number(row.runtime_max_updated || 0),
     };
   }
 
@@ -1995,13 +2023,11 @@ class Db {
     );
   }
 
-  async deleteOrphanAccountRuntimeStates(activeIds = []) {
+  async deleteOrphanAccountRuntimeStates() {
     await this.ready;
-    const ids = Array.from(activeIds || []).map(String).filter(Boolean);
-    if (!ids.length) return 0;
     const r = await this.#query(
-      `DELETE FROM dl_account_runtime_state WHERE NOT (acc_id = ANY($1::text[]))`,
-      [ids],
+      `DELETE FROM dl_account_runtime_state r
+       WHERE NOT EXISTS (SELECT 1 FROM dl_doubao_accounts a WHERE a.acc_id = r.acc_id)`,
     ).catch(() => ({ rowCount: 0 }));
     return Number(r.rowCount || 0);
   }
@@ -2908,8 +2934,22 @@ class Db {
     for (const [k, col] of Object.entries(map)) {
       if (k in patch) { sets.push(`${col} = @${col}`); vals[col] = patch[k]; }
     }
-    await this.#query(`UPDATE dl_sms_list_jobs SET ${sets.join(', ')} WHERE job_id = @job_id`, vals);
+    const protectStop = (patch.status === 'done' || patch.status === 'failed' || (!patch.status && patch.message))
+      ? ` AND status != 'stopped'`
+      : '';
+    await this.#query(`UPDATE dl_sms_list_jobs SET ${sets.join(', ')} WHERE job_id = @job_id${protectStop}`, vals);
     return this.getSmsListJob(jobId);
+  }
+
+  async claimSmsListJob(jobId, nodeId) {
+    await this.ready;
+    const r = await this.#query(
+      `UPDATE dl_sms_list_jobs
+       SET status = 'running', updated_at = $1, started_at = CASE WHEN started_at = 0 THEN $1 ELSE started_at END
+       WHERE job_id = $2 AND target_node_id = $3 AND status IN ('queued', 'running')`,
+      [Date.now(), String(jobId), String(nodeId)],
+    );
+    return Number(r.rowCount || 0) > 0 ? this.getSmsListJob(jobId) : null;
   }
 
   async insertSmsListItems(jobId, slotIndex, items = []) {

@@ -149,6 +149,7 @@ class BrowserTransport {
     this.pageEnv = null;
     this.launchMode = '';
     this._proxyBridge = null;
+    this._closing = false;
   }
 
   /** 串行化所有页面操作，避免并发请求互相干扰。 */
@@ -199,8 +200,11 @@ class BrowserTransport {
         return;
       } catch (err) {
         lastErr = err;
-        // 代理不通属于配置性失败：换启动模式也救不回来，直接结束（避免多等一轮超时）
-        if (err && err.code === 'PROXY_UNAVAILABLE') {
+        const emsg = String((err && err.message) || err || '');
+        const hasConfiguredProxy = Boolean(this.proxy);
+        const isProxyNavTimeout = hasConfiguredProxy && /页面加载超时|ERR_PROXY|ERR_TUNNEL|ERR_TIMED_OUT|ERR_CONNECTION/i.test(emsg);
+        // 代理不通或经代理打开豆包超时属于代理节点故障：换 headless 模式只会用同一条死代理再白等 45s，直接结束交由上层换新代理
+        if ((err && err.code === 'PROXY_UNAVAILABLE') || isProxyNavTimeout) {
           this.slotHeld = null;
           await this.#teardown().catch(() => {});
           this.#releaseFor(seq);
@@ -228,6 +232,7 @@ class BrowserTransport {
 
   /** 清掉当前进程与 CDP 连接（重试/关闭共用），不触碰名额计数。 */
   async #teardown() {
+    this._closing = true;
     try {
       if (this.ws) this.ws.close();
     } catch {
@@ -266,6 +271,7 @@ class BrowserTransport {
   }
 
   async #launchInner(seq, mode) {
+    this._closing = false;
     const chrome = findChrome();
     this.port = await pickFreePort();
     fs.mkdirSync(this.profileDir, { recursive: true });
@@ -340,6 +346,12 @@ class BrowserTransport {
       } catch { /* ignore */ }
       this.#releaseFor(seq);
       if (this.proc) this.proc = null;
+      if (this._closing) {
+        this.ws = null;
+        this.ready = null;
+        this.pageEnv = null;
+        return;
+      }
       // 关键：Windows 下 chrome.exe 可能以「启动器」形态立即退出（code=0），
       // 而真实浏览器进程存活并继续服务调试端口（实测 pid 分裂：launcher 46644
       // 秒退、真身 15168 长活）。若在此处立刻清空 ws/ready，下一次 ensure 会
@@ -349,7 +361,9 @@ class BrowserTransport {
       setTimeout(() => {
         (async () => {
           for (let k = 0; k < 15; k++) {
+            if (this._closing) break;
             await sleep(2000);
+            if (this._closing) break;
             try {
               const res = await fetch(`http://127.0.0.1:${this.port}/json/version`, {
                 signal: AbortSignal.timeout(2000),
@@ -1121,8 +1135,15 @@ async function resetSharedTransports() {
   await shutdownBrowsers();
 }
 
+/** 判断指定 profile 目录当前是否在共享活跃浏览器池中（防止孤儿清理误删运行中 Profile）。 */
+function isProfileActive(dir) {
+  if (!dir) return false;
+  return shared.has(path.resolve(dir));
+}
+
 module.exports.getSharedTransport = getSharedTransport;
 module.exports.closeSharedTransport = closeSharedTransport;
 module.exports.shutdownBrowsers = shutdownBrowsers;
 module.exports.setProxyProvider = setProxyProvider;
 module.exports.resetSharedTransports = resetSharedTransports;
+module.exports.isProfileActive = isProfileActive;

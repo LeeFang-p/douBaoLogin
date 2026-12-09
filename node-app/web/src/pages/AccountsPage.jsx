@@ -172,12 +172,17 @@ export default function AccountsPage({ onOpenImport }) {
     {
       title: '绑定服务器',
       key: 'boundServer',
-      width: 150,
+      width: 165,
       render: (_, r) => (
         <div style={{ fontSize: 12, lineHeight: 1.4 }}>
-          <div style={{ fontWeight: 500, color: '#0f172a' }}>
-            {r.boundNodeRemark || r.boundNodeName || '未绑定'}
-          </div>
+          <Space size={4} wrap>
+            <span style={{ fontWeight: 500, color: '#0f172a' }}>
+              {r.boundNodeRemark || r.boundNodeName || '未绑定'}
+            </span>
+            {r.boundNodeId && !r.boundNodeOnline && <Tag color="default" style={{ margin: 0, fontSize: 10 }}>离线</Tag>}
+            {r.boundNodeStatus === 'circuit_open' && <Tag color="error" style={{ margin: 0, fontSize: 10 }}>熔断</Tag>}
+            {r.boundNodeStatus === 'draining' && <Tag color="purple" style={{ margin: 0, fontSize: 10 }}>排空</Tag>}
+          </Space>
           <div className="mono" style={{ fontSize: 11, color: '#64748b' }}>
             {r.boundNodeIp || r.boundNodeName || ''}
           </div>
@@ -242,7 +247,7 @@ export default function AccountsPage({ onOpenImport }) {
             <Button type="link" size="small" style={{ padding: 0, height: 'auto', textAlign: 'left' }} onClick={() => setNurtureDrawerId(r.id)}>
               <div>
                 <Tag color="processing" style={{ margin: 0 }}>
-                  新号静默冷却 · 剩{r.warmup.remainingMin}分
+                  {r.warmup.rebindProtect ? '换绑保护' : '新号静默'} · 剩{r.warmup.remainingMin}分
                 </Tag>
               </div>
             </Button>
@@ -266,12 +271,12 @@ export default function AccountsPage({ onOpenImport }) {
         r.watermarkStatus === 'done' ? (
           <Tag color="success" style={{ margin: 0 }}>无水印</Tag>
         ) : (
-          <Tooltip title={!r.boundNodeId ? '请先绑定工作节点' : r.warmup?.warmingUp ? '新号静默期内，到期后接单自动补设' : ''}>
+          <Tooltip title={!r.boundNodeId ? '请先绑定工作节点' : !r.boundNodeOnline ? '绑定服务器当前离线' : !r.sessionValid ? '会话已失效' : r.warmup?.warmingUp ? '静默保护期内，到期前自动补设' : ''}>
             <Button
               size="small"
               type="link"
               style={{ padding: 0 }}
-              disabled={Boolean(r.disabled) || !r.boundNodeId || Boolean(r.warmup?.warmingUp)}
+              disabled={Boolean(r.disabled) || !r.boundNodeId || !r.boundNodeOnline || !r.sessionValid || Boolean(r.warmup?.warmingUp)}
               loading={busyId === `wm-${r.id}`}
               onClick={() => onFixWatermark(r.id)}
             >
@@ -313,10 +318,10 @@ export default function AccountsPage({ onOpenImport }) {
       width: 140,
       render: (_, r) => (
         <Space size={4}>
-          <Tooltip title={!r.boundNodeId ? '请先绑定工作节点' : r.warmup?.warmingUp ? '新号静默冷却期内暂不主动探测' : ''}>
+          <Tooltip title={!r.boundNodeId ? '请先绑定工作节点' : !r.boundNodeOnline ? '绑定服务器当前离线' : !r.sessionValid ? '会话已失效' : r.warmup?.warmingUp ? '静默冷却期内暂不主动探测' : ''}>
             <Button
               size="small"
-              disabled={Boolean(r.disabled) || !r.boundNodeId || Boolean(r.warmup?.warmingUp)}
+              disabled={Boolean(r.disabled) || !r.boundNodeId || !r.boundNodeOnline || !r.sessionValid || Boolean(r.warmup?.warmingUp)}
               loading={busyId === `insp-${r.id}`}
               onClick={() => onInspectOne(r.id)}
             >

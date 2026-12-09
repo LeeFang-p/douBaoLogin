@@ -57,7 +57,7 @@ from browser_persona import (
 )
 
 HERE = Path(__file__).resolve().parent
-SIGN_SCRIPT = HERE / "canvas-sign" / "sign_xbogus.js"
+SIGN_SCRIPT = HERE / "canvas-sign" / "doubao-signer.mjs"
 # 常驻签名服务（sign-server.mjs）：DOUBAO_SIGNER_URL 可指向别处，DOUBAO_SIGNER_URL=off 彻底禁用走子进程
 _SIGNER_URL_ENV = os.environ.get("DOUBAO_SIGNER_URL", "http://127.0.0.1:3009/sign").strip()
 SIGNER_URL = _SIGNER_URL_ENV if _SIGNER_URL_ENV.lower() != "off" else ""
@@ -269,14 +269,27 @@ class CanvasClient:
         if signed:
             sign_url = f"{BASE}{path}?{urlencode(params)}"
             params["X-Bogus"] = self.signature(full_url=sign_url)
-        r = self.http.post(
-            BASE + path,
-            params=params,
-            content=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers=self._headers(cws),
-            timeout=timeout,
-        )
+        try:
+            r = self.http.post(
+                BASE + path,
+                params=params,
+                content=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers=self._headers(cws),
+                timeout=timeout,
+            )
+        except Exception as net_exc:
+            raise CanvasError("server_busy", f"{path} 网络请求超时或连接异常：{net_exc}")
         body = r.text
+        if r.status_code == 401:
+            raise CanvasError("auth", f"{path} 登录态失效（HTTP 401）")
+        if r.status_code == 403:
+            raw_info = {"path": path, "http_status": 403, "body": body[:1000]}
+            self.raw_events.append(raw_info)
+            raise CanvasError("risk", f"{path} 访问受限（HTTP 403）", raw=json.dumps(raw_info, ensure_ascii=False))
+        if r.status_code in (429, 500, 502, 503, 504):
+            raw_info = {"path": path, "http_status": r.status_code, "body": body[:600]}
+            self.raw_events.append(raw_info)
+            raise CanvasError("server_busy", f"{path} 上游限流或网关繁忙（HTTP {r.status_code}）", raw=json.dumps(raw_info, ensure_ascii=False))
         if not body.strip():
             # 空响应 = 被风控拦截（源站 200 + text/plain + 0 字节）
             raw_info = {"path": path, "http_status": r.status_code, "body": ""}
@@ -288,38 +301,34 @@ class CanvasClient:
         except Exception:
             raw_info = {"path": path, "http_status": r.status_code, "body": body[:1000]}
             self.raw_events.append(raw_info)
+            low_b = body.lower()
+            if any(w in low_b for w in ("captcha", "verify", "waf", "bds", "人机", "滑块")):
+                raise CanvasError("risk", f"{path} 返回验证拦截页（HTTP {r.status_code}）", raw=json.dumps(raw_info, ensure_ascii=False))
             raise CanvasError("error", f"{path} 返回非 JSON（HTTP {r.status_code}）：{body[:300]}",
                               raw=json.dumps(raw_info, ensure_ascii=False))
 
     def signature(self, full_url: str = ""):
-        """本地用 webmssdk 算 X-Bogus：传入完整请求 URL + 账号独立硬件画像。
-
-        两级策略：
-          ① 优先调常驻签名服务 sign-server.mjs（http://127.0.0.1:3009/sign），毫秒级；
-          ② 服务未启动/超时则回退一次性子进程 sign_xbogus.js（原路径，1~2s）。
-        """
-        # ① 常驻服务
+        """本地用 webmssdk 算 X-Bogus：传入完整请求 URL + 账号独立硬件画像。"""
         if not _SIGNER_DISABLED:
-            try:
-                r = httpx.post(
-                    SIGNER_URL,
-                    json={"url": full_url, "ua": UA, "profile": self.sign_profile},
-                    timeout=3.0,
-                )
-                if r.status_code == 200:
-                    sig = str(r.json().get("X-Bogus", "")).strip()
-                    if sig:
-                        self._sign_cache = sig
-                        return sig
-            except Exception:
-                pass  # 服务不在：静默回退子进程
-        # ② 一次性子进程（兜底）：签名本地故障绝不能伪报成 "risk"，否则会误伤健康号并触发整机 IP 熔断雪崩
+            for attempt in range(2):
+                try:
+                    r = httpx.post(
+                        SIGNER_URL,
+                        json={"url": full_url, "ua": UA, "profile": self.sign_profile},
+                        timeout=10.0,
+                    )
+                    if r.status_code == 200:
+                        sig = str(r.json().get("X-Bogus", "")).strip()
+                        if sig:
+                            self._sign_cache = sig
+                            return sig
+                except Exception:
+                    if attempt == 0:
+                        time.sleep(1.5)
         if not SIGN_SCRIPT.exists():
             raise CanvasError("sign_error", f"签名脚本缺失：{SIGN_SCRIPT}")
         try:
-            cmd = ["node", str(SIGN_SCRIPT)]
-            if full_url:
-                cmd.append(full_url)
+            cmd = ["node", str(SIGN_SCRIPT), full_url or "", json.dumps(self.sign_profile or {}, ensure_ascii=False), UA]
             p = subprocess.run(
                 cmd,
                 capture_output=True, text=True, timeout=60,
@@ -720,16 +729,16 @@ class CanvasClient:
     @staticmethod
     def _map_code(code, msg):
         """画布接口错误码 → 与 video-generator/classify_error 对齐的稳定错误码。"""
-        text = f"{code} {msg}"
-        if code in (710012000, 710012001, 710012002) or "不合法" in text or "登录已过期" in text:
+        text = f"{code} {msg}".lower()
+        if code in (710012000, 710012001, 710012002) or "不合法" in text or "登录已过期" in text or "未登录" in text:
             return "auth"
         if any(k in text for k in ("额度", "配额", "quota", "次数已用完", "已达上限")):
             return "daily_quota"
         if any(k in text for k in ("付费", "会员", "订阅", "paid")):
             return "paid_wall"
-        if any(k in text for k in ("710022004", "710022002", "风控", "risk", "验证", "2156", "shark")):
+        if any(k in text for k in ("710022004", "710022002", "风控", "risk", "验证", "2156", "shark", "captcha", "verify_center", "bds", "waf", "滑块", "人机")):
             return "risk"
-        if any(k in text for k in ("繁忙", "busy", "限流", "rate limit")):
+        if any(k in text for k in ("繁忙", "busy", "限流", "rate limit", "频繁", "稍后再试", "稍后重试", "过快", "too many", "429")):
             return "server_busy"
         if any(k in text for k in ("审核", "违规", "敏感", "内容不合规")):
             return "content_rejected"
@@ -1103,7 +1112,15 @@ def main():
                     tmp_aud.write_bytes(data)
                     del data
                     data = None
-                    info = cli.upload_audio_as_video(str(tmp_aud), tmp_media_dir, cws=cws)
+                    aud_lock = _acquire_ffmpeg_lock()
+                    try:
+                        info = cli.upload_audio_as_video(str(tmp_aud), tmp_media_dir, cws=cws)
+                    finally:
+                        if aud_lock is not None:
+                            try:
+                                aud_lock.unlink(missing_ok=True)
+                            except Exception:
+                                pass
                     return idx_, {"attachment_type": 3, "video": {"vid": info["vid"]}}
                 finally:
                     if data is not None:
@@ -1216,6 +1233,47 @@ def main():
                     cover_path = str(cp)
                 except Exception as e:
                     log(f"封面下载失败（忽略）：{e}")
+            # 若流式转存因 CDN chunked 等原因失败，下载落盘后用带精确 Content-Length 的 put_file 二次补传 OSS，确保多节点统一可访问
+            if cfg_oss and fpath.exists():
+                try:
+                    import asyncio as _asyncio
+                    import datetime as _dt
+                    from oss_uploader import put_file, presigned_get
+                    region_ = cfg_oss.get("region") or "cn-nb2"
+                    vkey = f"doubao-video/{args.base}/{args.base}_{stamp}.mp4"
+                    ckey = f"doubao-video/{args.base}/{args.base}_{stamp}.jpg"
+
+                    async def _put_local():
+                        st, _et, err = await put_file(
+                            cfg_oss["endpoint"], cfg_oss["bucket"], vkey, str(fpath),
+                            cfg_oss["access_key"], cfg_oss["secret_key"], region=region_,
+                            proxy=cfg_oss.get("proxy") or "")
+                        if st >= 300:
+                            raise RuntimeError(f"本地补传 OSS HTTP {st}: {err}")
+                        vurl = presigned_get(
+                            cfg_oss["endpoint"], cfg_oss["bucket"], vkey,
+                            cfg_oss["access_key"], cfg_oss["secret_key"],
+                            region=region_, expires=604800,
+                            download_name=f"{args.base}_{stamp}.mp4")
+                        curl_ = ""
+                        if cover_path and Path(cover_path).exists():
+                            st2, _et2, _err2 = await put_file(
+                                cfg_oss["endpoint"], cfg_oss["bucket"], ckey, cover_path,
+                                cfg_oss["access_key"], cfg_oss["secret_key"], region=region_,
+                                proxy=cfg_oss.get("proxy") or "")
+                            if st2 < 300:
+                                curl_ = presigned_get(
+                                    cfg_oss["endpoint"], cfg_oss["bucket"], ckey,
+                                    cfg_oss["access_key"], cfg_oss["secret_key"],
+                                    region=region_, expires=604800)
+                        return vurl, curl_
+
+                    oss_url, oss_cover_url = _asyncio.run(_put_local())
+                    oss_key = vkey
+                    oss_expires_at = int(_dt.datetime.now(_dt.timezone.utc).timestamp() + 604800)
+                    log(f"[oss] 本地落盘后二次补传 OSS 成功 {vkey}")
+                except Exception as e2:
+                    log(f"[oss] 本地补传 OSS 仍失败（保留本地产物）：{e2}")
 
         progress.write(phase="done", vid=vid, note="完成")
         result.write({

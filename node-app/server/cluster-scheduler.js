@@ -87,18 +87,18 @@ class ClusterScheduler {
     this.ticking = true;
     try {
       const now = Date.now();
-      // 1) 租约超时回收：宕机节点的在途任务自动退回待分配
-      await this.#reclaimExpiredLeases(now);
-
-      // 1.5) 节点长离线自动迁出 & 旧节点上线自动迁回（每 30 秒巡检一次）
       let nodes = null;
       let activeTasks = null;
+      // 1) 租约超时回收 + 离线节点尚未提交渲染的排队单快速改派
+      nodes = await this.cluster.listNodesEnriched();
+      activeTasks = typeof this.db.listActiveVideoTasksForDispatch === 'function'
+        ? await this.db.listActiveVideoTasksForDispatch()
+        : ((await this.db.listVideoTasks({ limit: 100, offset: 0 })).tasks || []);
+      await this.#reclaimExpiredLeases(now, nodes, activeTasks);
+
+      // 1.5) 节点长离线自动迁出 & 旧节点上线自动迁回（每 30 秒巡检一次）
       if (now - this.lastFailoverSweepAt >= 30_000) {
         this.lastFailoverSweepAt = now;
-        nodes = await this.cluster.listNodesEnriched();
-        activeTasks = typeof this.db.listActiveVideoTasksForDispatch === 'function'
-          ? await this.db.listActiveVideoTasksForDispatch()
-          : ((await this.db.listVideoTasks({ limit: 100, offset: 0 })).tasks || []);
         await this.#syncOfflineFailoverAndRestore(now, nodes, activeTasks);
       }
 
@@ -333,14 +333,47 @@ class ClusterScheduler {
     }
   }
 
-  async #reclaimExpiredLeases(now) {
+  async #reclaimExpiredLeases(now, nodes = [], activeTasks = []) {
     const expired = await this.db.listExpiredLeaseTasks(now).catch(() => []);
+    const reclaimedIds = new Set();
     for (const row of expired) {
+      reclaimedIds.add(Number(row.id));
+      if (this.quota && typeof this.quota.releaseByTaskId === 'function') {
+        await this.quota.releaseByTaskId(row.id, 'lease_expired', now).catch(() => {});
+      }
       await this.videoTasks.returnToUnassigned(row.id, {
         reason: `节点 ${row.assigned_node_id} 执行租约超时（疑似宕机或卡死），自动回收重分配`,
         failedAccountId: row.account_id || '',
+        countAsSwitch: false,
       }).catch(() => {});
       this.log(`[统一调度] 回收超时任务 ${row.task_key}（原节点 ${row.assigned_node_id}）→ 重回待分配`);
+    }
+
+    // 针对尚未真正进入 generating 阶段（仍停留在 queued / script / prepare）且目标节点已离线 >90s 的任务，无需死等 20 分钟租约，立即无损改派
+    if (Array.isArray(nodes) && nodes.length && Array.isArray(activeTasks) && activeTasks.length) {
+      const offlineOver90s = new Set(
+        nodes
+          .filter((n) => !n.online && Number(n.lastHeartbeatAt || 0) > 0 && (now - Number(n.lastHeartbeatAt)) > 90_000)
+          .map((n) => String(n.nodeId)),
+      );
+      if (offlineOver90s.size > 0) {
+        for (const t of activeTasks) {
+          if (reclaimedIds.has(Number(t.id))) continue;
+          if (!t.assignedNodeId || !offlineOver90s.has(String(t.assignedNodeId))) continue;
+          if (t.params?.extra?.forceAccountId) continue;
+          if (['queued', 'script', 'prepare'].includes(t.stage)) {
+            if (this.quota && typeof this.quota.releaseByTaskId === 'function') {
+              await this.quota.releaseByTaskId(t.id, 'node_offline_pre_gen', now).catch(() => {});
+            }
+            await this.videoTasks.returnToUnassigned(t.id, {
+              reason: `目标节点 ${t.assignedNodeId} 离线超 90s 且任务尚未提交豆包渲染，立即改派其他在线节点`,
+              failedAccountId: t.accountId || '',
+              countAsSwitch: false,
+            }).catch(() => {});
+            this.log(`[统一调度] 快速改派离线节点未启动任务 ${t.taskKey || t.id}（原节点 ${t.assignedNodeId}）`);
+          }
+        }
+      }
     }
   }
 

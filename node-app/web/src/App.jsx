@@ -1699,29 +1699,50 @@ function MainWorkspace({ authUser, onLogout }) {
                 <DashboardOutlined />
               </button>
             </Tooltip>
+            <Tooltip title="视频任务" placement="right">
+              <button type="button" className={`rail-item ${view === 'video-tasks' ? 'active' : ''}`} onClick={() => setView('video-tasks')}>
+                <VideoCameraOutlined />
+              </button>
+            </Tooltip>
+            <span className="rail-divider" aria-hidden="true" />
+            <Tooltip title="账号台账" placement="right">
+              <button type="button" className={`rail-item ${view === 'accounts' ? 'active' : ''}`} onClick={() => setView('accounts')}>
+                <TeamOutlined />
+              </button>
+            </Tooltip>
+            <Tooltip title="会员与特惠" placement="right">
+              <button type="button" className={`rail-item ${view === 'subscriptions' ? 'active' : ''}`} onClick={() => setView('subscriptions')}>
+                <CrownOutlined />
+              </button>
+            </Tooltip>
+            <Tooltip title="冷却与风控" placement="right">
+              <button type="button" className={`rail-item ${view === 'nurture' ? 'active' : ''}`} onClick={() => setView('nurture')}>
+                <HeartOutlined />
+              </button>
+            </Tooltip>
             <Tooltip title="云端批量接码" placement="right">
               <button type="button" className={`rail-item ${view === 'batch' ? 'active' : ''}`} onClick={() => setView('batch')}>
                 <ThunderboltOutlined />
               </button>
             </Tooltip>
             <span className="rail-divider" aria-hidden="true" />
-            <Tooltip title="视频任务" placement="right">
-              <button type="button" className={`rail-item ${view === 'video-tasks' ? 'active' : ''}`} onClick={() => setView('video-tasks')}>
-                <VideoCameraOutlined />
-              </button>
-            </Tooltip>
-            <Tooltip title="账号台账" placement="right">
-              <button type="button" className={`rail-item ${view === 'accounts' ? 'active' : ''}`} onClick={() => setView('accounts')}>
-                <TeamOutlined />
+            <Tooltip title="节点管理" placement="right">
+              <button type="button" className={`rail-item ${view === 'cluster-nodes' ? 'active' : ''}`} onClick={() => setView('cluster-nodes')}>
+                <ClusterOutlined />
               </button>
             </Tooltip>
             <Tooltip title="代理设置" placement="right">
               <button type="button" className={`rail-item ${view === 'proxy' ? 'active' : ''}`} onClick={() => setView('proxy')}>
-                <ApiOutlined />
+                <LinkOutlined />
               </button>
             </Tooltip>
-            <Tooltip title="系统设置" placement="right">
-              <button type="button" className={`rail-item ${view === 'settings' ? 'active' : ''}`} onClick={() => setView('settings')}>
+            <Tooltip title="API 对接" placement="right">
+              <button type="button" className={`rail-item ${view === 'api-docs' ? 'active' : ''}`} onClick={() => setView('api-docs')}>
+                <KeyOutlined />
+              </button>
+            </Tooltip>
+            <Tooltip title="集群与调度" placement="right">
+              <button type="button" className={`rail-item ${view === 'settings-cluster' ? 'active' : ''}`} onClick={() => setView('settings-cluster')}>
                 <SettingOutlined />
               </button>
             </Tooltip>
@@ -1808,11 +1829,14 @@ function MainWorkspace({ authUser, onLogout }) {
             <button type="button" className={`top-nav-link${view === 'batch' ? ' active' : ''}`} onClick={() => setView('batch')}>
               <ThunderboltOutlined /><span>批量接码</span>
             </button>
+            <button type="button" className={`top-nav-link${view === 'cluster-nodes' ? ' active' : ''}`} onClick={() => setView('cluster-nodes')}>
+              <ClusterOutlined /><span>节点管理</span>
+            </button>
             <button type="button" className={`top-nav-link${view === 'proxy' ? ' active' : ''}`} onClick={() => setView('proxy')}>
               <ApiOutlined /><span>代理设置</span>
             </button>
-            <button type="button" className={`top-nav-link${view === 'settings' ? ' active' : ''}`} onClick={() => setView('settings')}>
-              <SettingOutlined /><span>系统设置</span>
+            <button type="button" className={`top-nav-link${view === 'api-docs' ? ' active' : ''}`} onClick={() => setView('api-docs')}>
+              <KeyOutlined /><span>API 对接</span>
             </button>
             <Dropdown
               menu={{
@@ -3409,7 +3433,7 @@ export default function App() {
       <LoginPage
         onSuccess={(user) => {
           if (window.location.hash === '#sys-login' || !window.location.hash) {
-            window.history.replaceState(null, '', '#accounts');
+            window.history.replaceState(null, '', '#dashboard');
           }
           setAuthState({ checking: false, user });
         }}

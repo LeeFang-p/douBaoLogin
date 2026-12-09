@@ -158,10 +158,41 @@ function safeMove(src, destDir, newName) {
   }
 }
 
-// 启动时清理上次异常退出遗留在 _running/ 的孤儿单（移入 _dead/，不盲目重跑）
+function writeEarlyExit(jobOrFile, fallbackTag, reason) {
+  let exitFile = '';
+  if (jobOrFile && typeof jobOrFile === 'object' && jobOrFile.exitFile) {
+    exitFile = jobOrFile.exitFile;
+  } else if (typeof jobOrFile === 'string' && fs.existsSync(jobOrFile)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(jobOrFile, 'utf8'));
+      if (parsed && parsed.exitFile) exitFile = parsed.exitFile;
+    } catch { /* ignore */ }
+  }
+  if (!exitFile && fallbackTag) {
+    exitFile = path.join(GEN_TMP, `${fallbackTag}_runner_exit.json`);
+  }
+  if (!exitFile) return;
+  try {
+    fs.writeFileSync(exitFile, JSON.stringify({
+      code: null,
+      signal: null,
+      executor_error: reason,
+      at: Date.now(),
+    }));
+  } catch { /* ignore */ }
+}
+
+function extractTaskKeyPrefix(tag) {
+  const m = String(tag || '').match(/^(VT-\d{8}-\d+)/);
+  return m ? m[1] : '';
+}
+
+// 启动时清理上次异常退出遗留在 _running/ 的孤儿单（写 exitFile 唤醒或收尾后移入 _dead/，不盲目重跑）
 try {
   for (const f of fs.readdirSync(RUNNING_DIR)) {
     const src = path.join(RUNNING_DIR, f);
+    const fallbackTag = f.replace(/_job\.json$/, '');
+    writeEarlyExit(src, fallbackTag, '执行器重启回收孤儿运行单');
     if (safeMove(src, DEAD_DIR, `${Date.now()}_recovered_${f}`)) {
       log('启动清理：遗留运行中任务单已转入 _dead', f);
     }
@@ -217,10 +248,11 @@ const tick = () => {
         log('取消标记 → 已终止进程树', base, 'pid=' + entry.child.pid);
       } catch { /* ignore */ }
     }
-    // 若尚未被领取，也直接移入 _dead/
+    // 若尚未被领取，也直接写 exitFile 并移入 _done/（取消属正常中止，不污染死信告警）
     const pendingFile = path.join(QUEUE, `${base}_job.json`);
     if (fs.existsSync(pendingFile)) {
-      safeMove(pendingFile, DEAD_DIR, `${Date.now()}_canceled_${base}_job.json`);
+      writeEarlyExit(pendingFile, base, '任务在入队等待期已被取消');
+      safeMove(pendingFile, DONE_DIR, `${Date.now()}_canceled_${base}_job.json`);
     }
     try { fs.rmSync(path.join(GEN_TMP, f), { force: true }); } catch { /* ignore */ }
   }
@@ -246,6 +278,7 @@ const tick = () => {
     try {
       const st = fs.statSync(pendingFile);
       if (Date.now() - st.mtimeMs > JOB_TTL_MS) {
+        writeEarlyExit(pendingFile, fallbackTag, '任务单入队超 30 分钟未被认领，已超时作废');
         safeMove(pendingFile, DEAD_DIR, `${Date.now()}_expired_${f}`);
         log('⛔ 任务单已超过 TTL（30m），移入 _dead', fallbackTag);
         continue;
@@ -267,19 +300,26 @@ const tick = () => {
       job = JSON.parse(fs.readFileSync(runningFile, 'utf8'));
     } catch (e) {
       log('任务单 JSON 损坏，移入 _dead', f, e.message);
+      writeEarlyExit(null, fallbackTag, `任务单 JSON 损坏: ${e.message}`);
       safeMove(runningFile, DEAD_DIR, `${Date.now()}_corrupt_${f}`);
       continue;
     }
 
     const tag = job.base || fallbackTag;
-    if (running.has(tag)) {
-      log('⚠️ 相同 tag 已在运行中，重复单移入 _dead', tag);
+    const taskPrefix = extractTaskKeyPrefix(tag);
+    const dupTaskRunning = taskPrefix
+      ? [...running.keys()].some((k) => extractTaskKeyPrefix(k) === taskPrefix)
+      : false;
+    if (running.has(tag) || dupTaskRunning) {
+      log('⚠️ 相同 tag 或同一任务已在运行中，重复单移入 _dead', tag);
+      writeEarlyExit(job, tag, '同一任务已有活跃生成子进程在运行，拦截重复启动');
       safeMove(runningFile, DEAD_DIR, `${Date.now()}_dup_${f}`);
       continue;
     }
 
     // 总熔断检查（移入 _dead 且绝不清零计数）
     if (getRunCount(tag) >= MAX_RUNS_PER_TAG) {
+      writeEarlyExit(job, tag, `同一任务单累计启动已达上限(${MAX_RUNS_PER_TAG})`);
       safeMove(runningFile, DEAD_DIR, `${Date.now()}_fuse_${f}`);
       log(`⛔ 累计启动已达上限(${MAX_RUNS_PER_TAG})，已移入 _dead（防无限重提交）`, tag);
       continue;
@@ -391,7 +431,8 @@ const tick = () => {
         return;
       }
 
-      if (code === 0 && resultExists) {
+      // 只要 Python 正常写出了结构化 result.json（含业务级 ok:false 如额度已满/审核未过，退出码为 1），均属正常执行完结进 _done，不误报死信告警
+      if (resultExists) {
         safeMove(runningFile, DONE_DIR, `${Date.now()}_${f}`);
       } else {
         safeMove(runningFile, DEAD_DIR, `${Date.now()}_exit${code ?? 'null'}_${f}`);

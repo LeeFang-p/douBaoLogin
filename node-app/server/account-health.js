@@ -126,6 +126,13 @@ class AccountHealthTracker {
     return this.stats[id];
   }
 
+  async touchVideoAt(accId, at = Date.now()) {
+    const st = this.#ensure(accId);
+    if (!st) return;
+    st.lastVideoAt = at;
+    await this.#saveAccount(accId);
+  }
+
   async recordOutcome(accId, ok) {
     const st = this.#ensure(accId);
     if (!st) return;
@@ -297,7 +304,7 @@ class AccountHealthTracker {
   }
 
   /** 清理已删除或长期无活动的僵尸账号健康记录，防止内存与 dl_settings 膨胀。 */
-  async pruneStaleStats(now = Date.now(), activeIds = null) {
+  async pruneStaleStats(now = Date.now(), activeIds = null, { allowDbDelete = false } = {}) {
     const cut = now - SEVEN_DAYS_MS;
     let pruned = 0;
     for (const [accId, st] of Object.entries(this.stats)) {
@@ -310,16 +317,18 @@ class AccountHealthTracker {
         pruned += 1;
       }
     }
-    if (pruned > 0 && this.db && activeIds && activeIds.size > 0) {
-      await this.db.deleteOrphanAccountRuntimeStates(activeIds).catch(() => {});
+    if (allowDbDelete && this.db) {
+      await this.db.deleteOrphanAccountRuntimeStates().catch(() => {});
     }
     return pruned;
   }
 
-  /** 执行一次系统资源与数据回收（本机临时/产物/大日志 + Leader 清理 PG 过期记录）。 */
-  async runCleanupOnce() {
+  /** 执行一次系统资源与数据回收（本机临时/产物/大日志 + Leader/手动触发清理 PG 过期记录）。 */
+  async runCleanupOnce({ forceDbClean = false } = {}) {
     const opts = this._cleanupOpts || {};
-    const cfg = opts.clusterManager?.config || {};
+    const cm = opts.clusterManager || null;
+    const isConsole = Boolean(cm && cm.isConsoleOnly);
+    const cfg = cm?.config || {};
     const tempDays = Math.max(1, Number(cfg.tempFileRetentionDays ?? 3));
     const outputDays = Math.max(0, Number(cfg.outputFileRetentionDays ?? 7));
     const taskDays = Math.max(0, Number(cfg.videoTaskRetentionDays ?? 14));
@@ -327,32 +336,37 @@ class AccountHealthTracker {
     const now = Date.now();
 
     let localDeleted = 0;
-    if (opts.genTmpDir) {
+    if (!isConsole && opts.genTmpDir) {
       localDeleted += await cleanOldFilesInDir(opts.genTmpDir, tempMs);
       localDeleted += await cleanOldFilesInDir(path.join(opts.genTmpDir, 'queue', '_done'), 86_400_000);
       localDeleted += await cleanOldFilesInDir(path.join(opts.genTmpDir, 'queue', '_dead'), 86_400_000);
       localDeleted += await cleanOldFilesInDir(path.join(opts.genTmpDir, 'queue', '_stale'), 86_400_000);
     }
-    if (opts.riskDebugDir) {
+    if (!isConsole && opts.riskDebugDir) {
       localDeleted += await cleanOldFilesInDir(opts.riskDebugDir, tempMs, { recursive: true });
     }
     if (opts.runtimeDir) {
       localDeleted += await cleanOldFilesInDir(path.join(opts.runtimeDir, 'snapshots'), tempMs, { recursive: true });
       await trimOversizedLog(path.join(opts.runtimeDir, 'server-out.log'));
       await trimOversizedLog(path.join(opts.runtimeDir, 'server-err.log'));
+      await trimOversizedLog(path.join(opts.runtimeDir, 'server.log'));
+      await trimOversizedLog(path.join(opts.runtimeDir, 'exec-pool.log'));
+      await trimOversizedLog(path.join(opts.runtimeDir, 'sign-server.log'));
     }
-    if (opts.outputDir && outputDays > 0) {
+    await trimOversizedLog(path.join(__dirname, 'slot-debug.log'));
+    if (!isConsole && opts.outputDir && outputDays > 0) {
       localDeleted += await cleanOldFilesInDir(opts.outputDir, outputDays * 86_400_000, {
         recursive: true,
         skipDirs: ['.gen'],
       });
     }
 
+    const shouldCleanDb = Boolean(this.db && (forceDbClean || !cm || cm.isLeader));
     const activeIds = typeof opts.getActiveAccountIds === 'function' ? opts.getActiveAccountIds() : null;
-    const statsPruned = await this.pruneStaleStats(now, activeIds).catch(() => 0);
+    const statsPruned = await this.pruneStaleStats(now, activeIds, { allowDbDelete: shouldCleanDb }).catch(() => 0);
 
     let dbClean = null;
-    if (this.db && (!opts.clusterManager || opts.clusterManager.isLeader)) {
+    if (shouldCleanDb) {
       dbClean = await this.db.cleanupExpiredData(now, { videoTaskRetentionDays: taskDays });
     }
     this._lastCleanupAt = now;

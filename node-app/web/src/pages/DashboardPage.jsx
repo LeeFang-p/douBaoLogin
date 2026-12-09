@@ -53,7 +53,7 @@ export default function DashboardPage({ onNavigate }) {
   const clearDead = async () => {
     try {
       const r = await apiPost('/api/system/clear-dead');
-      message.success(`已清理 ${r.removed || 0} 条死信任务`);
+      message.success(`已全局清理 ${r.removed || 0} 条死信任务${r.nodesCleared ? `（覆盖 ${r.nodesCleared} 台工作节点）` : ''}`);
       qc.invalidateQueries({ queryKey: ['system-alerts'] });
       qc.invalidateQueries({ queryKey: ['system-services'] });
     } catch (e) {
@@ -64,23 +64,33 @@ export default function DashboardPage({ onNavigate }) {
   const serviceRows = [
     {
       key: 'server',
-      name: '主控服务 (DoubaoServer)',
+      name: '集群工作节点主控 (DoubaoServer)',
       ok: Boolean(svc.server?.ok),
-      detail: svc.server ? `PID ${svc.server.pid} · 运行 ${Math.round((svc.server.uptimeSec || 0) / 60)} 分钟` : '检测中',
+      detail: svc.server
+        ? (svc.server.totalWorkers != null
+            ? `在线工作节点 ${svc.server.onlineWorkers}/${svc.server.totalWorkers} 台 · 当前端运行 ${Math.round((svc.server.uptimeSec || 0) / 60)} 分钟`
+            : `PID ${svc.server.pid} · 运行 ${Math.round((svc.server.uptimeSec || 0) / 60)} 分钟`)
+        : '检测中',
     },
     {
       key: 'execPool',
-      name: '视频执行池 (DoubaoPoolKeeper)',
+      name: '全集群视频执行池 (DoubaoExecPool)',
       ok: Boolean(svc.execPool?.ok),
       detail: svc.execPool
-        ? `心跳 ${svc.execPool.ageMs}ms · 运行中 ${svc.execPool.runningCount} · 死信 ${svc.execPool.deadCount || 0}`
+        ? (svc.execPool.totalWorkers != null
+            ? `正常节点 ${svc.execPool.okWorkers}/${svc.execPool.onlineWorkers} 台 · 在途运行 ${svc.execPool.runningCount || 0} · 排队 ${svc.execPool.pendingCount || 0} · 死信 ${svc.execPool.deadCount || 0}${svc.execPool.unhealthyNodes?.length ? ` · 异常: ${svc.execPool.unhealthyNodes.join(',')}` : ''}`
+            : `运行中 ${svc.execPool.runningCount || 0} · 死信 ${svc.execPool.deadCount || 0}`)
         : '检测中',
     },
     {
       key: 'signServer',
-      name: '画布签名服务 (Port 3009)',
+      name: '全集群画布签名池 (Port 3009)',
       ok: Boolean(svc.signServer?.ok),
-      detail: svc.signServer ? (svc.signServer.ok ? `延迟 ${svc.signServer.latencyMs}ms` : svc.signServer.error) : '检测中',
+      detail: svc.signServer
+        ? (svc.signServer.totalWorkers != null
+            ? `正常节点 ${svc.signServer.okWorkers}/${svc.signServer.onlineWorkers} 台 · 最高延迟 ${svc.signServer.latencyMs || 0}ms${svc.signServer.unhealthyNodes?.length ? ` · 异常: ${svc.signServer.unhealthyNodes.join(',')}` : ''}`
+            : (svc.signServer.ok ? `延迟 ${svc.signServer.latencyMs}ms` : svc.signServer.error))
+        : '检测中',
     },
   ];
 

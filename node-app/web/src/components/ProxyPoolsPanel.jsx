@@ -58,7 +58,7 @@ export default function ProxyPoolsPanel() {
       name: rec.name,
       apiUrl: rec.apiUrl,
       authUser: rec.authUser || '',
-      authPass: rec.authPass || '',
+      authPass: '',
       totalQuota: rec.totalQuota,
       usedCount: rec.usedCount,
       priority: rec.priority,
@@ -127,14 +127,18 @@ export default function ProxyPoolsPanel() {
     setTestingId(rec.id);
     try {
       const r = await apiPost(`/api/proxy-pools/${encodeURIComponent(rec.id)}/test`, {});
-      if (r.ok) {
-        message.success(`连通正常！出口 IP ${r.exitIp}，豆包预检耗时 ${r.latencyMs}ms`);
+      const passed = r.testOk !== undefined ? Boolean(r.testOk) : Boolean(r.ok);
+      if (passed) {
+        const fromTip = r.testedFromNode ? `（由 ${r.testedFromNode} 实测）` : '';
+        message.success(`连通正常${fromTip}！出口 IP ${r.exitIp}，豆包预检耗时 ${r.latencyMs}ms`);
       } else {
         message.error(r.exhausted ? `该池已耗尽并自动标红：${r.error}` : `测试失败：${r.error}`);
       }
       qc.invalidateQueries({ queryKey: ['proxy-pools'] });
+      qc.invalidateQueries({ queryKey: ['sms-list-status'] });
     } catch (e) {
       message.error(e.message);
+      qc.invalidateQueries({ queryKey: ['proxy-pools'] });
     } finally {
       setTestingId('');
     }
@@ -254,8 +258,8 @@ export default function ProxyPoolsPanel() {
             <Form.Item name="authUser" label="代理认证账号（留空继承全局）">
               <Input style={{ width: 210 }} />
             </Form.Item>
-            <Form.Item name="authPass" label="代理认证密码（留空继承全局）">
-              <Input.Password style={{ width: 210 }} />
+            <Form.Item name="authPass" label={editing ? '代理认证密码（留空保持原密码不变）' : '代理认证密码（留空继承全局）'}>
+              <Input.Password placeholder={editing ? '留空不修改原密码' : ''} style={{ width: 210 }} />
             </Form.Item>
           </Space>
         </Form>

@@ -44,8 +44,17 @@ function envInt(name, def, { min = 0 } = {}) {
   return Number.isFinite(n) && n >= min ? Math.floor(n) : def;
 }
 
-/** 各种 seedance 2.0 Fast 写法归一化；2.5 单独识别。 */
-const FAST_MODELS = new Set(['seedancev20', 'seedancev20fast']);
+/** 各种 seedance 2.0 写法归一化（含 2.0 / 2.0 Fast / 2.0 Mini / 2.0 Std）；2.5 单独识别。 */
+const FAST_MODELS = new Set([
+  'seedancev20',
+  'seedancev20fast',
+  'seedance20',
+  'seedance20fast',
+  'seedancev20mini',
+  'seedancev20std',
+  'seedance20mini',
+  'seedance20std',
+]);
 const VIP25_MODELS = new Set(['seedancev25', 'seedance25']);
 function isFastModel(model) {
   return FAST_MODELS.has(String(model || '').trim().toLowerCase().replace(/[\s_.-]/g, ''));
@@ -473,6 +482,19 @@ class VideoQuotaService {
     });
   }
 
+  /** 按任务 ID 释放所有在途 reserved 预留（用于任务取消、强制判败、节点宕机租约回收）。 */
+  async releaseByTaskId(taskId, reason = 'task_aborted', now = Date.now()) {
+    const tid = Number(taskId);
+    if (!tid || !this.db?.pool) return 0;
+    const r = await this.db.pool.query(
+      `UPDATE dl_video_quota_ledger
+          SET status = 'released', released_at = $2, updated_at = $2, reason = $3
+        WHERE task_id = $1 AND status = 'reserved'`,
+      [tid, now, String(reason || 'task_aborted').slice(0, 200)],
+    ).catch(() => ({ rowCount: 0 }));
+    return Number(r.rowCount || 0);
+  }
+
   /** 服务启动时清掉上次崩溃遗留的预留。 */
   async releaseExpired(now = Date.now()) {
     const n = await this.db.releaseExpiredVideoQuota(now - this.reservationTtl(), now);
@@ -481,7 +503,8 @@ class VideoQuotaService {
   }
 
   reservationTtl() {
-    return envInt('VIDEO_QUOTA_RESERVE_TTL_MS', 30 * 60 * 1000, { min: 60000 });
+    // 须大于 video-generator.js 单次 CLI 45 分钟硬轮询上限，避免渲染末期预留提前过期引发并发撞额
+    return envInt('VIDEO_QUOTA_RESERVE_TTL_MS', 50 * 60 * 1000, { min: 60000 });
   }
 
   /** 台账/状态查询，供接口与前端展示。 */

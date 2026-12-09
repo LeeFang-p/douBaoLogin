@@ -27,7 +27,10 @@ export default function SubscriptionsPage() {
     try {
       const r = await apiPost('/api/accounts/inspect-all', { ids: selectedRowKeys });
       const s = r.summary || {};
-      message.success(`扫描完成（${s.total || 0}）：会员 ${s.vipCount || 0} 个 · 特惠 ${s.discountCount || 0} 个${r.skippedWarmup ? ` · 跳过静默期新号 ${r.skippedWarmup} 个` : ''}`);
+      const skipped = r.skippedWarmup ?? s.skippedWarmup ?? 0;
+      const failPart = s.failedCount ? ` · 失败 ${s.failedCount} 个` : '';
+      const skipPart = skipped ? ` · 跳过静默期 ${skipped} 个` : '';
+      message.success(`扫描完成（成功 ${Math.max(0, (s.total || 0) - (s.failedCount || 0))}/${s.total || 0}）：会员 ${s.vipCount || 0} 个 · 特惠 ${s.discountCount || 0} 个${failPart}${skipPart}`);
       setSelectedRowKeys([]);
       qc.invalidateQueries({ queryKey: ['accounts-subscriptions'] });
     } catch (e) {
@@ -37,22 +40,27 @@ export default function SubscriptionsPage() {
     }
   };
 
-  const onExportDiscounts = () => {
-    const list = items.filter((x) => x.hasDiscount);
-    if (!list.length) return message.info('当前筛选下没有特惠降价账号');
-    const header = '账号ID,昵称,手机号,绑定节点,特惠价,原价,标签';
-    const lines = list.map((d) =>
-      [d.id, d.name, d.phone, d.boundNodeName, d.lowestPriceYuan, d.stdMonthlyYuan, d.discountLabel]
-        .map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`)
-        .join(','),
-    );
-    const blob = new Blob(['\uFEFF' + [header, ...lines].join('\n')], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `doubao_discounts_${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+  const onExportDiscounts = async () => {
+    try {
+      const res = filter === 'discount' ? { items } : await apiGet('/api/accounts/subscriptions?filter=discount');
+      const list = (res?.items || []).filter((x) => x.hasDiscount);
+      if (!list.length) return message.info('当前号池中没有特惠降价账号');
+      const header = '账号ID,昵称,手机号,绑定节点,特惠价,原价,标签';
+      const lines = list.map((d) =>
+        [d.id, d.name, d.phone || d.doubaoMobile, d.boundNodeName, d.lowestPriceYuan, d.stdMonthlyYuan, d.discountLabel]
+          .map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`)
+          .join(','),
+      );
+      const blob = new Blob(['\uFEFF' + [header, ...lines].join('\n')], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `doubao_discounts_${new Date().toISOString().slice(0, 10)}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      message.error(e.message || '导出失败');
+    }
   };
 
   return (
