@@ -769,10 +769,11 @@ class VideoGenerator {
             this.protocolMonitor?.recordRiskEvent({ accountId: acc.id, code: result.code, detail: result.error || '' });
           }
         }
-        // 网关级 710022004（risk）直接计入节点出口 IP 熔断；单机若短时高频触发画布未满额 code=3（如 5 分钟内多个不同号连撞），
-        // 也必须计入节点 IP 熔断，防止某台机器出口 IP 被豆包限流时一口气把整机 80 个号全烧进冷却！
+        // 网关级 710022004（risk）走硬风控熔断（10 分钟 3 号 → 20 分钟）；
+        // 画布未满额 code=3（canvas_code3_risk）走独立软拒单短休（5 分钟 8 号 → 5 分钟），既防烧干整机，也不误杀正常并发批次。
         if ((result.code === 'risk' || result.code === 'canvas_code3_risk') && this.clusterManager && acc.boundNodeId && !isPromptSuspectedRisk) {
-          await this.clusterManager.recordNodeRisk(acc.boundNodeId, acc.id).catch(() => {});
+          const severity = result.code === 'canvas_code3_risk' ? 'soft' : 'hard';
+          await this.clusterManager.recordNodeRisk(acc.boundNodeId, acc.id, Date.now(), { severity }).catch(() => {});
         }
         if (isPromptSuspectedRisk) {
           this.log(`[video-gen] ⚠️ ${task.taskKey} 已连续 ${priorRiskCount + 1} 个不同号真实触发风控，高度疑似提示词/素材问题，不记节点 IP 熔断`);

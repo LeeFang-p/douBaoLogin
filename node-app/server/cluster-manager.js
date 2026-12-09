@@ -200,44 +200,69 @@ class ClusterManager {
     }
   }
 
-  async recordNodeRisk(nodeId, accId, now = Date.now()) {
+  async recordNodeRisk(nodeId, accId, now = Date.now(), opts = {}) {
     const run = async () => {
       const nid = String(nodeId || this.nodeId);
-      const threshold = Number(this.config.nodeCircuitRiskThreshold) || 0;
-      if (!nid || threshold <= 0) return { tripped: false, circuitUntil: 0 };
+      const severity = opts && opts.severity === 'soft' ? 'soft' : 'hard';
+      const hardThreshold = Number(this.config.nodeCircuitRiskThreshold) || 0;
+      if (!nid || hardThreshold <= 0) return { tripped: false, circuitUntil: 0 };
       const cur = this.db && typeof this.db.getNodeCircuit === 'function'
-        ? await this.db.getNodeCircuit(nid).catch(() => ({ events: [], circuitUntil: 0, lastClearedAt: 0 }))
-        : ((this.circuits && this.circuits[nid]) || { events: [], circuitUntil: 0, lastClearedAt: 0 });
-      const winMs = Math.max(1, Number(this.config.nodeCircuitWindowMin) || 10) * 60_000;
-      const coolMs = Math.max(1, Number(this.config.nodeCircuitCooldownMin) || 20) * 60_000;
+        ? await this.db.getNodeCircuit(nid).catch(() => ({ events: [], softEvents: [], circuitUntil: 0, lastClearedAt: 0 }))
+        : ((this.circuits && this.circuits[nid]) || { events: [], softEvents: [], circuitUntil: 0, lastClearedAt: 0 });
+      const hardWinMs = Math.max(1, Number(this.config.nodeCircuitWindowMin) || 10) * 60_000;
+      const hardCoolMs = Math.max(1, Number(this.config.nodeCircuitCooldownMin) || 20) * 60_000;
+      const softWinMs = 5 * 60_000;
+      const softThreshold = 8;
+      const softCoolMs = 5 * 60_000;
+
       const prevUntil = Number(cur.circuitUntil || 0);
       const lastClearedAt = prevUntil > 0 && prevUntil <= now
         ? Math.max(Number(cur.lastClearedAt || 0), prevUntil)
         : Number(cur.lastClearedAt || 0);
-      const cutoff = Math.max(now - winMs, lastClearedAt);
-      const byAcc = new Map();
+
+      // 硬风控（710022004）事件滑窗
+      const hardCutoff = Math.max(now - hardWinMs, lastClearedAt);
+      const hardByAcc = new Map();
       for (const e of (cur.events || [])) {
         const eat = Number(e?.at || 0);
         const eid = String(e?.accId || '');
-        if (eid && eat > cutoff) byAcc.set(eid, eat);
+        if (eid && eat > hardCutoff) hardByAcc.set(eid, eat);
       }
-      if (accId) byAcc.set(String(accId), now);
-      const events = [...byAcc.entries()]
+      if (severity === 'hard' && accId) hardByAcc.set(String(accId), now);
+      const events = [...hardByAcc.entries()]
         .map(([id, at]) => ({ accId: id, at }))
         .sort((a, b) => a.at - b.at)
         .slice(-20);
-      const distinctAccs = events.length;
+
+      // 画布软拒单（code=3）独立滑窗：5 分钟内 8 个不同号连撞才短休 5 分钟，避免正常并发批次误杀全集群
+      const softCutoff = Math.max(now - softWinMs, lastClearedAt);
+      const softByAcc = new Map();
+      for (const e of (cur.softEvents || [])) {
+        const eat = Number(e?.at || 0);
+        const eid = String(e?.accId || '');
+        if (eid && eat > softCutoff) softByAcc.set(eid, eat);
+      }
+      if (severity === 'soft' && accId) softByAcc.set(String(accId), now);
+      const softEvents = [...softByAcc.entries()]
+        .map(([id, at]) => ({ accId: id, at }))
+        .sort((a, b) => a.at - b.at)
+        .slice(-30);
+
       let circuitUntil = prevUntil > now ? prevUntil : 0;
       let tripped = false;
-      if (distinctAccs >= threshold && circuitUntil <= now) {
-        circuitUntil = now + coolMs;
+      if (severity === 'hard' && events.length >= hardThreshold && circuitUntil <= now) {
+        circuitUntil = now + hardCoolMs;
         tripped = true;
-        this.log(`[节点熔断] 节点 ${nid} 在 ${this.config.nodeCircuitWindowMin} 分钟内有 ${distinctAccs} 个不同账号触发风控，暂停派单 ${this.config.nodeCircuitCooldownMin} 分钟`);
+        this.log(`[节点熔断] 节点 ${nid} 在 ${this.config.nodeCircuitWindowMin} 分钟内有 ${events.length} 个不同账号触发硬风控，暂停派单 ${this.config.nodeCircuitCooldownMin} 分钟`);
+      } else if (severity === 'soft' && softEvents.length >= softThreshold && circuitUntil <= now) {
+        circuitUntil = now + softCoolMs;
+        tripped = true;
+        this.log(`[节点短休] 节点 ${nid} 在 5 分钟内有 ${softEvents.length} 个不同账号触发画布软拒单(code=3)，暂停派单 5 分钟`);
       }
-      const nextObj = { events, circuitUntil, lastClearedAt };
+      const nextObj = { events, softEvents, circuitUntil, lastClearedAt };
       this.circuits = { ...(this.circuits || {}), [nid]: nextObj };
       await this.#saveNodeCircuit(nid, nextObj);
-      return { tripped, circuitUntil, distinctAccs };
+      return { tripped, circuitUntil, distinctAccs: severity === 'soft' ? softEvents.length : events.length, severity };
     };
     const next = (this._circuitLock || Promise.resolve()).then(run, run);
     this._circuitLock = next.catch(() => {});
@@ -247,7 +272,7 @@ class ClusterManager {
   async clearNodeCircuit(nodeId) {
     const nid = String(nodeId || '');
     if (!nid) return;
-    const nextObj = { events: [], circuitUntil: 0, lastClearedAt: Date.now() };
+    const nextObj = { events: [], softEvents: [], circuitUntil: 0, lastClearedAt: Date.now() };
     this.circuits = { ...(this.circuits || {}), [nid]: nextObj };
     await this.#saveNodeCircuit(nid, nextObj);
     this.log(`[节点熔断] 已手动解除节点 ${nid} 的 IP 熔断`);
