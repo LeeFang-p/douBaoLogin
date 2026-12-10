@@ -14,6 +14,7 @@ import {
 import {
   CheckCircleOutlined,
   ClockCircleOutlined,
+  CloseCircleOutlined,
   DisconnectOutlined,
   HistoryOutlined,
   LinkOutlined,
@@ -230,6 +231,8 @@ export default function DouyinBindModal({
                 message.success('已完成抖音绑定，最新 Cookie 已落库');
               } else if (res.state.phase === 'already_bound') {
                 message.info(res.state.message || '该账号当前已绑定抖音');
+              } else if (!res.state.ok && (res.state.error || res.state.message)) {
+                message.error(res.state.error || res.state.message);
               }
             }
             return true;
@@ -584,8 +587,16 @@ export default function DouyinBindModal({
             </Space>
           ) : (
             <Space direction="vertical" align="center" size={8}>
-              {isRunning ? <Spin size="large" /> : <CheckCircleOutlined style={{ fontSize: 36, color: '#52c41a' }} />}
-              <span style={{ fontSize: 13, opacity: 0.85 }}>{meta.label}</span>
+              {isRunning ? (
+                <Spin size="large" />
+              ) : state?.ok ? (
+                <CheckCircleOutlined style={{ fontSize: 36, color: '#52c41a' }} />
+              ) : (
+                <CloseCircleOutlined style={{ fontSize: 36, color: '#ff4d4f' }} />
+              )}
+              <span style={{ fontSize: 13, opacity: 0.9, textAlign: 'center' }}>
+                {!isRunning && !state?.ok && state?.error ? state.error : meta.label}
+              </span>
             </Space>
           )}
         </div>

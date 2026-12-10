@@ -83,18 +83,44 @@ def _load_cookies_dict(cookie_file: Path) -> dict:
     return {}
 
 
+INTERNAL_OR_STALE_KEYBOUND_COOKIES = {
+    # 本地元数据键（非真实浏览器 Cookie）
+    "device_id",
+    "web_id",
+    "fp",
+    "ua",
+    "chromeMajor",
+    "chrome_major",
+    # 旧浏览器 localStorage 私钥强绑定的票据：新开 Playwright 上下文拥有全新 bd-ticket-guard / DPoP 密钥对，
+    # 若注入旧 d_ticket 会触发 accounts.doubao.com bd-ticket-guard 验签不匹配并报错「会话过期，请重新登录」。
+    # 剔除后页面凭 sessionid/sessionid_ss/sid_tt/sid_ucp_v1 自动签发匹配当前上下文的新票据。
+    "d_ticket",
+    "passport_mfa_token",
+    "LARK_SUITE_DPOP",
+    "feishu_dpop_keypair",
+    "LARK_SUITE_ACCESS_TOKEN",
+}
+
+
 def _to_playwright_cookies(ck_dict: dict) -> list[dict]:
     items = []
+    exp = int(time.time()) + 7 * 86400
     for name, value in ck_dict.items():
-        if not name or name.startswith("_"):
+        if not name or name.startswith("_") or name in INTERNAL_OR_STALE_KEYBOUND_COOKIES:
             continue
-        items.append({
-            "name": str(name),
-            "value": str(value),
-            "domain": ".doubao.com",
-            "path": "/",
-            "secure": True,
-        })
+        val = str(value)
+        if not val:
+            continue
+        for dom in (".doubao.com", "accounts.doubao.com"):
+            items.append({
+                "name": str(name),
+                "value": val,
+                "domain": dom,
+                "path": "/",
+                "secure": True,
+                "sameSite": "None",
+                "expires": exp,
+            })
     return items
 
 
@@ -112,11 +138,18 @@ def _export_merged_cookies(ctx, base_cookies: dict) -> dict:
 
 
 def _fetch_account_snapshot(target_frame_or_page) -> dict:
-    """在官方同源上下文内拉取最新账号与抖音绑定信息。"""
-    snap = {"user": {}, "connects": [], "douyinBound": False, "douyinScreenName": ""}
+    """在官方同源上下文内拉取最新账号与抖音绑定信息，同时预热 accounts.doubao.com (aid=582478) 跨域会话。"""
+    snap = {
+        "user": {},
+        "connects": [],
+        "douyinBound": False,
+        "douyinScreenName": "",
+        "accountsPassportOk": False,
+        "accountsPassportError": "",
+    }
     try:
         res = target_frame_or_page.evaluate("""async () => {
-            const out = { accountInfo: null, passportInfo: null };
+            const out = { accountInfo: null, passportInfo: null, accountsPassport: null };
             try {
                 const r1 = await fetch('https://www.doubao.com/alice/user/get_account_info', {
                     method: 'POST',
@@ -133,8 +166,21 @@ def _fetch_account_snapshot(target_frame_or_page) -> dict:
                 });
                 out.passportInfo = await r2.json();
             } catch {}
+            try {
+                const r3 = await fetch('https://accounts.doubao.com/passport/account/info/v2/?aid=497858&account_sdk_source=web&language=zh&is_from_ttaccountsdk=1', {
+                    method: 'GET',
+                    credentials: 'include'
+                });
+                out.accountsPassport = await r3.json();
+            } catch {}
             return out;
         }""")
+        ap = (res or {}).get("accountsPassport") or {}
+        apd = ap.get("data") or {}
+        if str(ap.get("message") or "").lower() == "success" and (apd.get("user_id") or apd.get("user_id_str")):
+            snap["accountsPassportOk"] = True
+        else:
+            snap["accountsPassportError"] = str(apd.get("description") or ap.get("message") or "")
         ai = (res or {}).get("accountInfo") or {}
         aid = ai.get("data") or {}
         connects = aid.get("connect_account_info") or []
@@ -143,7 +189,7 @@ def _fetch_account_snapshot(target_frame_or_page) -> dict:
             if isinstance(item, dict) and str(item.get("platform") or "").lower() in ("aweme_v2", "aweme", "douyin"):
                 snap["douyinBound"] = True
                 snap["douyinScreenName"] = str(item.get("platform_screen_name") or "")
-        pi = ((res or {}).get("passportInfo") or {}).get("data") or {}
+        pi = ((res or {}).get("passportInfo") or {}).get("data") or apd or {}
         if pi:
             for item in (pi.get("connects") or []):
                 if isinstance(item, dict) and str(item.get("platform") or "").lower() in ("aweme_v2", "aweme", "douyin"):
@@ -660,9 +706,21 @@ def main():
                 raise RuntimeError("未能从官方设置页获取抖音 OAuth 授权链接（可能账号会话已过期，请重登后再试）")
 
             if not qr_page:
-                target_oauth_url = _rewrite_oauth_navigate_path(oauth_url)
                 qr_page = ctx.new_page()
-                qr_page.goto(target_oauth_url, wait_until="domcontentloaded", timeout=25000)
+                # 拦截 open.douyin.com 扫码确认后的跨站回调跳转，避免在空 sessionStorage 的 qr_page 上重复消费单次有效 code，
+                # 统一交由下方 host_page 内的同源 setting_frame 单次完成 authBind 提交！
+                def _intercept_qr_callback(route):
+                    u = route.request.url
+                    if "code=" in u and not events["callback_url"]:
+                        events["callback_url"] = u
+                        events["callback_at"] = time.time()
+                    try:
+                        route.abort()
+                    except Exception:
+                        pass
+
+                qr_page.route("https://www.doubao.com/**", _intercept_qr_callback)
+                qr_page.goto(oauth_url, wait_until="domcontentloaded", timeout=25000)
 
             # 严格限制 15 秒内必须拿到二维码图片，超时立即失败并回收进程，绝不死等
             qr_img_deadline = time.time() + 15.0
@@ -675,9 +733,9 @@ def main():
             if not events["qr_image"]:
                 raise RuntimeError("加载抖音开放平台二维码超时（15s），已自动终止并回收浏览器资源")
 
-            # 等待用户手机抖音扫码确认并完成 auth/bind
+            # 等待用户手机抖音扫码确认并由同源 setting_frame 单次提交 auth/bind
             scan_deadline = time.time() + max(45, min(240, int(args.timeout)))
-            fallback_triggered = False
+            callback_dispatched = False
             while time.time() < scan_deadline and not aborted["sig"]:
                 ctrl = _read_control(control_path)
                 if ctrl == "cancel":
@@ -689,15 +747,39 @@ def main():
                     break
                 if events["qr_status"] == "expired":
                     raise RuntimeError("二维码已过期，请点击重新获取二维码")
-                # 若手机已确认且拿到 callback code 超过 2.5 秒仍未触发 /passport/web/auth/bind/，直接在同源 setting_frame 内驱动完成官方绑定提交并提前关闭 qr_page
-                if (
-                    events["callback_url"]
-                    and not fallback_triggered
-                    and (time.time() - events["callback_at"]) > 2.5
-                ):
+                # 若抖音扫码登录后在 open.douyin.com 网页端弹出了二次「授权/同意」按钮，自动点击推进回调
+                if qr_page and not events["callback_url"]:
+                    try:
+                        qr_page.evaluate("""() => {
+                            const norm = (s) => (s || '').replace(/\\s+/g, '').trim();
+                            const targets = ['授权', '同意', '确认授权', '同意并授权', '允许', '确认'];
+                            const btns = Array.from(document.querySelectorAll('button, [role="button"], .auth-btn, .confirm-btn, div, span'));
+                            for (const b of btns) {
+                                if (b.children.length > 1) continue;
+                                const t = norm(b.textContent);
+                                if (targets.includes(t)) {
+                                    const r = b.getBoundingClientRect();
+                                    if (r.width > 20 && r.height > 16) {
+                                        b.click();
+                                        return true;
+                                    }
+                                }
+                            }
+                            return false;
+                        }""")
+                    except Exception:
+                        pass
+                # 一旦捕获到抖音授权确认返回的 code/callback_url，立刻关闭 qr_page 并驱动同源 setting_frame 执行官方绑定
+                if events["callback_url"] and not callback_dispatched:
                     fb_url = _build_fallback_oauth2_state_url(events["callback_url"])
                     if fb_url:
-                        fallback_triggered = True
+                        callback_dispatched = True
+                        save_state(
+                            phase="confirmed",
+                            qrStatus="confirmed",
+                            qrImage="",
+                            message="抖音已确认授权，正在提交豆包绑定并提取最新 CK…",
+                        )
                         _safe_close_page(qr_page)
                         qr_page = None
                         try:
@@ -707,7 +789,7 @@ def main():
                             )
                         except Exception:
                             pass
-                host_page.wait_for_timeout(400)
+                host_page.wait_for_timeout(350)
 
             if aborted["sig"]:
                 save_state(phase="canceled", done=True, ok=False, message="任务被系统终止，已回收浏览器资源")
