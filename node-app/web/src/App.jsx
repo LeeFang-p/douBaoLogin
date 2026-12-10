@@ -10,6 +10,7 @@ import ApiDocsPage from './pages/ApiDocsPage.jsx';
 import BatchSmsPage from './pages/BatchSmsPage.jsx';
 import ClusterCommandsPage from './pages/ClusterCommandsPage.jsx';
 import ProxyPoolsPanel from './components/ProxyPoolsPanel.jsx';
+import DouyinBindModal from './components/DouyinBindModal.jsx';
 import { StatsRow, SectionHeader, MetricGrid, EmptyHint } from './ui.jsx';
 import {
   Alert,
@@ -46,6 +47,7 @@ import {
   CrownOutlined,
   DashboardOutlined,
   DeleteOutlined,
+  DisconnectOutlined,
   DownloadOutlined,
   HeartOutlined,
   KeyOutlined,
@@ -336,6 +338,8 @@ function MainWorkspace({ authUser, onLogout }) {
   const [busy, setBusy] = useState('');
   const [logs, setLogs] = useState([]);
   const [result, setResult] = useState(null);
+  const [douyinBindAccount, setDouyinBindAccount] = useState(null);
+  const [douyinUnbindBusy, setDouyinUnbindBusy] = useState(false);
   const [error, setError] = useState(null);
   const [accounts, setAccounts] = useState(null);
   const [sessionId, setSessionId] = useState('');
@@ -2377,7 +2381,64 @@ function MainWorkspace({ authUser, onLogout }) {
               />
 
               <div className="result-actions">
-                <Button type="primary" icon={<DownloadOutlined />} onClick={downloadCookies}>
+                <Button
+                  type="primary"
+                  icon={<LinkOutlined />}
+                  onClick={() => {
+                    const accId = result.account?.id || result.user?.userId || '';
+                    if (!accId) {
+                      msg.error('未找到入库账号 ID，请到账号管理页操作');
+                      return;
+                    }
+                    setDouyinBindAccount({
+                      id: accId,
+                      userId: result.user?.userId || result.account?.userId || '',
+                      name: (result.user && result.user.name) || result.account?.name || '当前账号',
+                      phone: (result.user && result.user.mobile) || result.account?.phone || '',
+                      cookieCount: result.cookieCount ?? result.account?.cookieCount ?? 0,
+                      douyinBound: Boolean(result.douyinBound),
+                      douyinScreenName: result.douyinScreenName || '',
+                    });
+                  }}
+                >
+                  绑定抖音（扫码+自动解绑）
+                </Button>
+                <Popconfirm
+                  title="确认立即解绑当前账号的抖音并刷新最新 Cookie？"
+                  okText="确认解绑"
+                  cancelText="取消"
+                  onConfirm={async () => {
+                    const accId = result.account?.id || result.user?.userId || '';
+                    if (!accId) return msg.error('未找到入库账号 ID');
+                    setDouyinUnbindBusy(true);
+                    try {
+                      const resp = await fetch(`/api/accounts/${encodeURIComponent(accId)}/douyin-unbind`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: '{}',
+                      });
+                      const data = await resp.json();
+                      if (!resp.ok || !data?.ok) throw new Error(data?.error || '解绑失败');
+                      msg.success(data?.state?.message || '已解绑抖音并刷新最新 Cookie');
+                      setResult((prev) => (prev ? {
+                        ...prev,
+                        cookieCount: data?.state?.cookieCount ?? prev.cookieCount,
+                        douyinBound: false,
+                        douyinScreenName: '',
+                      } : prev));
+                      loadAccounts();
+                    } catch (e) {
+                      msg.error(e.message || '解绑抖音失败');
+                    } finally {
+                      setDouyinUnbindBusy(false);
+                    }
+                  }}
+                >
+                  <Button danger icon={<DisconnectOutlined />} loading={douyinUnbindBusy}>
+                    解绑抖音
+                  </Button>
+                </Popconfirm>
+                <Button type="primary" ghost icon={<DownloadOutlined />} onClick={downloadCookies}>
                   下载 Cookie JSON
                 </Button>
                 <Button icon={<CopyOutlined />} onClick={copyCookies}>
@@ -2389,6 +2450,22 @@ function MainWorkspace({ authUser, onLogout }) {
               </div>
             </section>
           ) : null}
+          <DouyinBindModal
+            open={Boolean(douyinBindAccount)}
+            account={douyinBindAccount}
+            onClose={() => setDouyinBindAccount(null)}
+            onUpdated={(st) => {
+              if (st) {
+                setResult((prev) => (prev ? {
+                  ...prev,
+                  cookieCount: st.cookieCount ?? prev.cookieCount,
+                  douyinBound: Boolean(st.douyinBound),
+                  douyinScreenName: st.douyinScreenName || '',
+                } : prev));
+              }
+              loadAccounts();
+            }}
+          />
               </div>
             </div>
           ) : view === 'batch' ? (

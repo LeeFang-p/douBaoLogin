@@ -16,6 +16,8 @@ import {
 import {
   CheckCircleOutlined,
   ClusterOutlined,
+  DisconnectOutlined,
+  LinkOutlined,
   PauseCircleOutlined,
   ReloadOutlined,
   SearchOutlined,
@@ -23,6 +25,7 @@ import {
 } from '@ant-design/icons';
 import { apiGet, apiPost, fmtAgoShort } from '../api.js';
 import { SectionHeader, StatsRow } from '../ui.jsx';
+import DouyinBindModal from '../components/DouyinBindModal.jsx';
 
 export default function AccountsPage({ onOpenImport }) {
   const { message } = AntApp.useApp();
@@ -41,6 +44,7 @@ export default function AccountsPage({ onOpenImport }) {
   const [rebindOpen, setRebindOpen] = useState(false);
   const [targetNodeId, setTargetNodeId] = useState('');
   const [rebindBusy, setRebindBusy] = useState(false);
+  const [douyinAccount, setDouyinAccount] = useState(null);
 
   const nodesQ = useQuery({
     queryKey: ['cluster-nodes'],
@@ -144,6 +148,19 @@ export default function AccountsPage({ onOpenImport }) {
     }
   };
 
+  const onUnbindDouyinOne = async (r) => {
+    setBusyId(`dyu-${r.id}`);
+    try {
+      const res = await apiPost(`/api/accounts/${encodeURIComponent(r.id)}/douyin-unbind`, {});
+      message.success(res?.state?.message || '已解绑抖音并刷新最新 Cookie');
+      qc.invalidateQueries({ queryKey: ['accounts-list'] });
+    } catch (e) {
+      message.error(e.message || '解绑抖音失败');
+    } finally {
+      setBusyId('');
+    }
+  };
+
   const columns = [
     {
       title: '账号 / 官方 UID',
@@ -151,8 +168,13 @@ export default function AccountsPage({ onOpenImport }) {
       width: 215,
       render: (_, r) => (
         <div>
-          <Space size={4}>
+          <Space size={4} wrap>
             <strong style={{ fontSize: 13, opacity: r.disabled ? 0.55 : 1 }}>{r.name}</strong>
+            {r.douyinBound && (
+              <Tag color="cyan" style={{ margin: 0, fontSize: 11 }}>
+                抖音{r.douyinScreenName ? `:${r.douyinScreenName}` : '已绑'}
+              </Tag>
+            )}
             <Tag color={r.accountKind === 'lark' ? 'purple' : 'blue'} style={{ margin: 0, fontSize: 11 }}>
               {r.accountKind === 'lark' ? '飞书' : '原生'}
             </Tag>
@@ -315,9 +337,37 @@ export default function AccountsPage({ onOpenImport }) {
     {
       title: '操作',
       key: 'act',
-      width: 140,
+      width: 245,
       render: (_, r) => (
-        <Space size={4}>
+        <Space size={4} wrap>
+          <Tooltip title={!r.sessionValid ? '会话已失效' : (r.boundNodeId && !r.boundNodeOnline ? '绑定服务器当前离线' : '扫码绑定抖音并可配置秒数自动解绑刷新 CK')}>
+            <Button
+              size="small"
+              type="primary"
+              ghost
+              icon={<LinkOutlined />}
+              disabled={!r.sessionValid || (Boolean(r.boundNodeId) && !r.boundNodeOnline)}
+              onClick={() => setDouyinAccount(r)}
+            >
+              绑定抖音
+            </Button>
+          </Tooltip>
+          <Popconfirm
+            title={`确认解绑「${r.name || r.id}」的抖音并刷新最新 Cookie？`}
+            okText="确认解绑"
+            cancelText="取消"
+            disabled={!r.sessionValid || (Boolean(r.boundNodeId) && !r.boundNodeOnline)}
+            onConfirm={() => onUnbindDouyinOne(r)}
+          >
+            <Button
+              size="small"
+              icon={<DisconnectOutlined />}
+              disabled={!r.sessionValid || (Boolean(r.boundNodeId) && !r.boundNodeOnline)}
+              loading={busyId === `dyu-${r.id}`}
+            >
+              解绑抖音
+            </Button>
+          </Popconfirm>
           <Tooltip title={!r.boundNodeId ? '请先绑定工作节点' : !r.boundNodeOnline ? '绑定服务器当前离线' : !r.sessionValid ? '会话已失效' : r.warmup?.warmingUp ? '静默冷却期内暂不主动探测' : ''}>
             <Button
               size="small"
@@ -540,6 +590,13 @@ export default function AccountsPage({ onOpenImport }) {
             })}
         />
       </Modal>
+
+      <DouyinBindModal
+        open={Boolean(douyinAccount)}
+        account={douyinAccount}
+        onClose={() => setDouyinAccount(null)}
+        onUpdated={() => qc.invalidateQueries({ queryKey: ['accounts-list'] })}
+      />
     </div>
   );
 }

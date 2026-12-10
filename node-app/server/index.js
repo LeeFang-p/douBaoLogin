@@ -56,6 +56,7 @@ const { VideoSettings, DEFAULTS: VideoSettingsDefaults } = require('./video-sett
 const videoDewatermark = require('./video-dewatermark');
 const dirImport = require('./dir-import');
 const { createNewApiRouter } = require('./newapi-compat');
+const { DouyinBindManager } = require('./douyin-bind');
 
 const app = express();
 const PORT = Number(process.env.PORT || 3001);
@@ -888,6 +889,14 @@ app.get('/api/newapi/info', asyncRoute(async (_req, res) => {
   });
 }));
 
+const douyinBindManager = new DouyinBindManager({
+  projectRoot: PROJECT_ROOT,
+  runtimeDir: RUNTIME_DIR,
+  accountStore,
+  accountInspector,
+  log: (...args) => console.log('[抖音绑定]', ...args),
+});
+
 // 跨机定向指令处理器：收到来自其他节点控制台的操作指令时，在本机用本机 IP 安全执行
 clusterManager.setCommandHandler(async (cmd) => {
   if (cmd.action === 'cancel_video_task') {
@@ -923,6 +932,23 @@ clusterManager.setCommandHandler(async (cmd) => {
   }
   if (cmd.action === 'harvest_device') {
     return accountStore.harvestDeviceVerify(acc.id);
+  }
+  if (cmd.action === 'douyin_bind_start') {
+    return douyinBindManager.startBind(acc, {
+      autoUnbindSec: cmd.payload?.autoUnbindSec,
+      timeoutSec: cmd.payload?.timeoutSec,
+    });
+  }
+  if (cmd.action === 'douyin_bind_status') {
+    return douyinBindManager.getStatus(cmd.payload?.jobId);
+  }
+  if (cmd.action === 'douyin_bind_control') {
+    return douyinBindManager.control(cmd.payload?.jobId, cmd.payload?.action);
+  }
+  if (cmd.action === 'douyin_unbind') {
+    return douyinBindManager.unbindAccount(acc, {
+      timeoutSec: cmd.payload?.timeoutSec,
+    });
   }
   throw new Error(`不支持的跨机指令：${cmd.action}`);
 });
@@ -2880,6 +2906,94 @@ app.post('/api/accounts/:id/inspect', asyncRoute(async (req, res) => {
   res.json({ ok: true, profile, account });
 }));
 
+// ---------------- 豆包绑定/解绑抖音（扫码授权 + 可配置秒数自动解绑 + 刷新 CK/账号信息） ----------------
+async function executeDouyinAction(acc, action, payload, localFn) {
+  if (!acc) throw new Error('账号不存在');
+  if (acc.boundNodeId && String(acc.boundNodeId) !== String(clusterManager.nodeId)) {
+    return clusterManager.dispatchRemoteCommand({
+      targetNodeId: acc.boundNodeId,
+      accountId: acc.id,
+      action,
+      payload,
+    });
+  }
+  return localFn(acc);
+}
+
+app.post('/api/accounts/:id/douyin-bind/start', asyncRoute(async (req, res) => {
+  const id = String(req.params.id || '').trim();
+  const acc = accountStore.get(id);
+  if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
+  const autoUnbindSec = Math.max(0, Math.min(300, Math.round(Number(req.body?.autoUnbindSec ?? 10) || 0)));
+  const timeoutSec = Math.max(60, Math.min(300, Math.round(Number(req.body?.timeoutSec ?? 180) || 180)));
+  const out = await executeDouyinAction(
+    acc,
+    'douyin_bind_start',
+    { autoUnbindSec, timeoutSec },
+    () => douyinBindManager.startBind(acc, { autoUnbindSec, timeoutSec }),
+  );
+  res.json(out);
+}));
+
+app.get('/api/accounts/:id/douyin-bind/status', asyncRoute(async (req, res) => {
+  const id = String(req.params.id || '').trim();
+  const jobId = String(req.query.jobId || '').trim();
+  const acc = accountStore.get(id);
+  if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
+  if (!jobId) return res.status(400).json({ ok: false, error: '缺少 jobId' });
+  const out = await executeDouyinAction(
+    acc,
+    'douyin_bind_status',
+    { jobId },
+    () => douyinBindManager.getStatus(jobId),
+  );
+  // 若远端节点已完成落库，同步回本机内存，保证列表立即显示最新 CK 与绑定状态
+  const isRemote = Boolean(acc.boundNodeId && String(acc.boundNodeId) !== String(clusterManager.nodeId));
+  if (isRemote && out?.ok && out?.state && (out.state.done || out.state.phase === 'bound_countdown')) {
+    await accountStore.load().catch(() => {});
+    if (typeof accountInspector.init === 'function') {
+      await accountInspector.init().catch(() => {});
+    }
+  }
+  res.json(out);
+}));
+
+app.post('/api/accounts/:id/douyin-bind/control', asyncRoute(async (req, res) => {
+  const id = String(req.params.id || '').trim();
+  const jobId = String(req.body?.jobId || '').trim();
+  const action = String(req.body?.action || '').trim();
+  const acc = accountStore.get(id);
+  if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
+  if (!jobId) return res.status(400).json({ ok: false, error: '缺少 jobId' });
+  const out = await executeDouyinAction(
+    acc,
+    'douyin_bind_control',
+    { jobId, action },
+    () => douyinBindManager.control(jobId, action),
+  );
+  res.json(out);
+}));
+
+app.post('/api/accounts/:id/douyin-unbind', asyncRoute(async (req, res) => {
+  const id = String(req.params.id || '').trim();
+  const acc = accountStore.get(id);
+  if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
+  const out = await executeDouyinAction(
+    acc,
+    'douyin_unbind',
+    { timeoutSec: 60 },
+    () => douyinBindManager.unbindAccount(acc, { timeoutSec: 60 }),
+  );
+  const isRemote = Boolean(acc.boundNodeId && String(acc.boundNodeId) !== String(clusterManager.nodeId));
+  if (isRemote) {
+    await accountStore.load().catch(() => {});
+    if (typeof accountInspector.init === 'function') {
+      await accountInspector.init().catch(() => {});
+    }
+  }
+  res.json(out);
+}));
+
 // ---------------- 集群节点管理与动态调度配置 API ----------------
 app.get('/api/cluster/nodes', asyncRoute(async (_req, res) => {
   const nodes = await clusterManager.listNodesEnriched();
@@ -3276,6 +3390,10 @@ app.get('/api/accounts/list', asyncRoute(async (req, res) => {
       createdAt: Number(acc.createdAt || 0),
       doubaoRegisteredAt: Number(prof?.doubaoRegisteredAt || 0),
       loginMethod: acc.loginMethod || '',
+      cookieCount: acc.cookies ? Object.keys(acc.cookies).length : Number(acc.cookieCount || 0),
+      douyinBound: Boolean(prof?.douyinBound),
+      douyinScreenName: String(prof?.douyinScreenName || ''),
+      douyinUpdatedAt: Number(prof?.douyinUpdatedAt || 0),
     };
   });
 
