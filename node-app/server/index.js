@@ -950,6 +950,10 @@ clusterManager.setCommandHandler(async (cmd) => {
       timeoutSec: cmd.payload?.timeoutSec,
     });
   }
+  if (cmd.action === 'douyin_check_status') {
+    const profile = await accountInspector.checkDouyinStatus(acc);
+    return { profile };
+  }
   throw new Error(`不支持的跨机指令：${cmd.action}`);
 });
 
@@ -2994,6 +2998,38 @@ app.post('/api/accounts/:id/douyin-unbind', asyncRoute(async (req, res) => {
   res.json(out);
 }));
 
+app.post('/api/accounts/:id/douyin-status', asyncRoute(async (req, res) => {
+  const id = String(req.params.id || '').trim();
+  const acc = accountStore.get(id);
+  if (!acc) return res.status(404).json({ ok: false, error: '账号不存在' });
+  const out = await executeDouyinAction(
+    acc,
+    'douyin_check_status',
+    {},
+    async () => ({ profile: await accountInspector.checkDouyinStatus(acc) }),
+  );
+  const isRemote = Boolean(acc.boundNodeId && String(acc.boundNodeId) !== String(clusterManager.nodeId));
+  if (isRemote && typeof accountInspector.init === 'function') {
+    await accountInspector.init().catch(() => {});
+  }
+  const prof = out?.profile || accountInspector.getProfile(acc.id) || {};
+  res.json({
+    ok: true,
+    accountId: acc.id,
+    douyinBound: Boolean(prof.douyinBound),
+    douyinEverBound: Boolean(prof.douyinEverBound || prof.douyinBound),
+    douyinScreenName: String(prof.douyinScreenName || ''),
+    douyinLastScreenName: String(prof.douyinLastScreenName || prof.douyinScreenName || ''),
+    douyinBindCount: Number(prof.douyinBindCount || 0),
+    douyinFirstBoundAt: Number(prof.douyinFirstBoundAt || 0),
+    douyinLastBoundAt: Number(prof.douyinLastBoundAt || 0),
+    douyinLastUnboundAt: Number(prof.douyinLastUnboundAt || 0),
+    douyinCheckedAt: Number(prof.douyinCheckedAt || Date.now()),
+    cookieCount: acc.cookies ? Object.keys(acc.cookies).length : Number(acc.cookieCount || 0),
+    profile: prof,
+  });
+}));
+
 // ---------------- 集群节点管理与动态调度配置 API ----------------
 app.get('/api/cluster/nodes', asyncRoute(async (_req, res) => {
   const nodes = await clusterManager.listNodesEnriched();
@@ -3293,6 +3329,7 @@ app.get('/api/accounts/list', asyncRoute(async (req, res) => {
   const kind = String(req.query.kind || '').trim(); // doubao | lark | vip | discount
   const session = String(req.query.session || '').trim(); // valid | invalid
   const nodeId = String(req.query.nodeId || '').trim();
+  const douyin = String(req.query.douyin || '').trim(); // bound | ever | unbound_ever | never | unchecked
 
   const all = accountStore.accounts || [];
   // 5 秒短缓存：避免翻页/筛选/轮询重复打远程 PG 6 次配额聚合查询
@@ -3392,7 +3429,14 @@ app.get('/api/accounts/list', asyncRoute(async (req, res) => {
       loginMethod: acc.loginMethod || '',
       cookieCount: acc.cookies ? Object.keys(acc.cookies).length : Number(acc.cookieCount || 0),
       douyinBound: Boolean(prof?.douyinBound),
+      douyinEverBound: Boolean(prof?.douyinEverBound || prof?.douyinBound),
       douyinScreenName: String(prof?.douyinScreenName || ''),
+      douyinLastScreenName: String(prof?.douyinLastScreenName || prof?.douyinScreenName || ''),
+      douyinBindCount: Number(prof?.douyinBindCount || ((prof?.douyinEverBound || prof?.douyinBound) ? 1 : 0)),
+      douyinFirstBoundAt: Number(prof?.douyinFirstBoundAt || 0),
+      douyinLastBoundAt: Number(prof?.douyinLastBoundAt || 0),
+      douyinLastUnboundAt: Number(prof?.douyinLastUnboundAt || 0),
+      douyinCheckedAt: Number(prof?.douyinCheckedAt || prof?.douyinUpdatedAt || 0),
       douyinUpdatedAt: Number(prof?.douyinUpdatedAt || 0),
     };
   });
@@ -3423,6 +3467,11 @@ app.get('/api/accounts/list', asyncRoute(async (req, res) => {
   else if (session === 'enabled') items = items.filter((x) => !x.disabled);
   if (nodeId === '__unbound__') items = items.filter((x) => !x.boundNodeId);
   else if (nodeId) items = items.filter((x) => x.boundNodeId === nodeId);
+  if (douyin === 'bound') items = items.filter((x) => x.douyinBound);
+  else if (douyin === 'ever') items = items.filter((x) => x.douyinEverBound);
+  else if (douyin === 'unbound_ever') items = items.filter((x) => x.douyinEverBound && !x.douyinBound);
+  else if (douyin === 'never') items = items.filter((x) => !x.douyinEverBound && x.douyinCheckedAt > 0);
+  else if (douyin === 'unchecked') items = items.filter((x) => !x.douyinEverBound && !x.douyinCheckedAt);
 
   const total = items.length;
   const start = (page - 1) * pageSize;
@@ -3442,6 +3491,8 @@ app.get('/api/accounts/list', asyncRoute(async (req, res) => {
       discount: enabledValidRows.filter((x) => x.hasDiscount).length,
       warmingUp: warmingUpTotal,
       cooling: coolingTotal,
+      douyinBound: allEnriched.filter((x) => x.douyinBound).length,
+      douyinEverBound: allEnriched.filter((x) => x.douyinEverBound).length,
     },
     items: items.slice(start, start + pageSize),
   });

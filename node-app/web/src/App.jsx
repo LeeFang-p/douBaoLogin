@@ -338,8 +338,37 @@ function MainWorkspace({ authUser, onLogout }) {
   const [busy, setBusy] = useState('');
   const [logs, setLogs] = useState([]);
   const [result, setResult] = useState(null);
-  const [douyinBindAccount, setDouyinBindAccount] = useState(null);
+  const [douyinModal, setDouyinModal] = useState({ account: null, mode: 'auto', autoStart: false });
   const [douyinUnbindBusy, setDouyinUnbindBusy] = useState(false);
+  const [douyinCheckBusy, setDouyinCheckBusy] = useState(false);
+
+  // 登录成功拿到 result 后，自动判断一次当前账号的抖音绑定状态与历史记录
+  useEffect(() => {
+    const accId = result?.account?.id || result?.user?.userId || '';
+    if (!accId || result?.douyinCheckedAt) return undefined;
+    let alive = true;
+    fetch(`/api/accounts/${encodeURIComponent(accId)}/douyin-status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    })
+      .then((r) => r.json())
+      .then((d) => {
+        if (!alive || !d?.ok) return;
+        setResult((prev) => (prev ? {
+          ...prev,
+          douyinBound: Boolean(d.douyinBound),
+          douyinEverBound: Boolean(d.douyinEverBound),
+          douyinScreenName: d.douyinScreenName || '',
+          douyinLastScreenName: d.douyinLastScreenName || '',
+          douyinBindCount: Number(d.douyinBindCount || 0),
+          douyinCheckedAt: Number(d.douyinCheckedAt || Date.now()),
+          cookieCount: d.cookieCount ?? prev.cookieCount,
+        } : prev));
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [result?.account?.id, result?.user?.userId]);
   const [error, setError] = useState(null);
   const [accounts, setAccounts] = useState(null);
   const [sessionId, setSessionId] = useState('');
@@ -2365,9 +2394,21 @@ function MainWorkspace({ authUser, onLogout }) {
                 title={(result.user && result.user.name) || result.account?.name || '已登录'}
                 desc={`豆包账号${result.user && result.user.userId ? ` · 抖音号 ${result.user.userId}` : ''}${result.status === 'success' && result.sessionKey ? ' · 会话密钥已保存' : ' · Cookie 已保存到本机'}`}
                 action={
-                  <Tag color="success" className="count-tag">
-                    {result.cookieCount ?? result.account?.cookieCount ?? '—'} 个 Cookie
-                  </Tag>
+                  <Space size={6} wrap>
+                    {result.douyinBound ? (
+                      <Tag color="success">抖音已绑{result.douyinScreenName ? `：${result.douyinScreenName}` : ''}</Tag>
+                    ) : result.douyinCheckedAt ? (
+                      <Tag color="default">抖音未绑定</Tag>
+                    ) : null}
+                    {result.douyinEverBound ? (
+                      <Tag color="purple">曾绑过抖音{result.douyinBindCount > 1 ? `(${result.douyinBindCount}次)` : ''}</Tag>
+                    ) : result.douyinCheckedAt ? (
+                      <Tag color="default">从未绑过抖音</Tag>
+                    ) : null}
+                    <Tag color="success" className="count-tag">
+                      {result.cookieCount ?? result.account?.cookieCount ?? '—'} 个 Cookie
+                    </Tag>
+                  </Space>
                 }
               />
 
@@ -2383,6 +2424,35 @@ function MainWorkspace({ authUser, onLogout }) {
               <div className="result-actions">
                 <Button
                   type="primary"
+                  icon={<QrcodeOutlined />}
+                  onClick={() => {
+                    const accId = result.account?.id || result.user?.userId || '';
+                    if (!accId) {
+                      msg.error('未找到入库账号 ID，请到账号管理页操作');
+                      return;
+                    }
+                    setDouyinModal({
+                      mode: 'auto',
+                      autoStart: false,
+                      account: {
+                        id: accId,
+                        userId: result.user?.userId || result.account?.userId || '',
+                        name: (result.user && result.user.name) || result.account?.name || '当前账号',
+                        phone: (result.user && result.user.mobile) || result.account?.phone || '',
+                        cookieCount: result.cookieCount ?? result.account?.cookieCount ?? 0,
+                        douyinBound: Boolean(result.douyinBound),
+                        douyinEverBound: Boolean(result.douyinEverBound),
+                        douyinScreenName: result.douyinScreenName || '',
+                        douyinLastScreenName: result.douyinLastScreenName || '',
+                        douyinBindCount: Number(result.douyinBindCount || 0),
+                        douyinCheckedAt: Number(result.douyinCheckedAt || 0),
+                      },
+                    });
+                  }}
+                >
+                  扫码绑定+自动解绑
+                </Button>
+                <Button
                   icon={<LinkOutlined />}
                   onClick={() => {
                     const accId = result.account?.id || result.user?.userId || '';
@@ -2390,21 +2460,29 @@ function MainWorkspace({ authUser, onLogout }) {
                       msg.error('未找到入库账号 ID，请到账号管理页操作');
                       return;
                     }
-                    setDouyinBindAccount({
-                      id: accId,
-                      userId: result.user?.userId || result.account?.userId || '',
-                      name: (result.user && result.user.name) || result.account?.name || '当前账号',
-                      phone: (result.user && result.user.mobile) || result.account?.phone || '',
-                      cookieCount: result.cookieCount ?? result.account?.cookieCount ?? 0,
-                      douyinBound: Boolean(result.douyinBound),
-                      douyinScreenName: result.douyinScreenName || '',
+                    setDouyinModal({
+                      mode: 'manual',
+                      autoStart: true,
+                      account: {
+                        id: accId,
+                        userId: result.user?.userId || result.account?.userId || '',
+                        name: (result.user && result.user.name) || result.account?.name || '当前账号',
+                        phone: (result.user && result.user.mobile) || result.account?.phone || '',
+                        cookieCount: result.cookieCount ?? result.account?.cookieCount ?? 0,
+                        douyinBound: Boolean(result.douyinBound),
+                        douyinEverBound: Boolean(result.douyinEverBound),
+                        douyinScreenName: result.douyinScreenName || '',
+                        douyinLastScreenName: result.douyinLastScreenName || '',
+                        douyinBindCount: Number(result.douyinBindCount || 0),
+                        douyinCheckedAt: Number(result.douyinCheckedAt || 0),
+                      },
                     });
                   }}
                 >
-                  绑定抖音（扫码+自动解绑）
+                  手动绑定抖音
                 </Button>
                 <Popconfirm
-                  title="确认立即解绑当前账号的抖音并刷新最新 Cookie？"
+                  title="确认手动解绑当前账号的抖音并刷新最新 Cookie？（曾绑定记录会保留）"
                   okText="确认解绑"
                   cancelText="取消"
                   onConfirm={async () => {
@@ -2419,12 +2497,15 @@ function MainWorkspace({ authUser, onLogout }) {
                       });
                       const data = await resp.json();
                       if (!resp.ok || !data?.ok) throw new Error(data?.error || '解绑失败');
-                      msg.success(data?.state?.message || '已解绑抖音并刷新最新 Cookie');
+                      msg.success(data?.state?.message || '已手动解绑抖音并刷新最新 Cookie');
                       setResult((prev) => (prev ? {
                         ...prev,
                         cookieCount: data?.state?.cookieCount ?? prev.cookieCount,
                         douyinBound: false,
+                        douyinEverBound: Boolean(data?.state?.douyinEverBound || prev.douyinEverBound),
                         douyinScreenName: '',
+                        douyinLastScreenName: data?.state?.douyinLastScreenName || prev.douyinLastScreenName || '',
+                        douyinCheckedAt: Date.now(),
                       } : prev));
                       loadAccounts();
                     } catch (e) {
@@ -2435,9 +2516,47 @@ function MainWorkspace({ authUser, onLogout }) {
                   }}
                 >
                   <Button danger icon={<DisconnectOutlined />} loading={douyinUnbindBusy}>
-                    解绑抖音
+                    手动解绑抖音
                   </Button>
                 </Popconfirm>
+                <Button
+                  icon={<SyncOutlined spin={douyinCheckBusy} />}
+                  onClick={async () => {
+                    const accId = result.account?.id || result.user?.userId || '';
+                    if (!accId) return msg.error('未找到入库账号 ID');
+                    setDouyinCheckBusy(true);
+                    try {
+                      const resp = await fetch(`/api/accounts/${encodeURIComponent(accId)}/douyin-status`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: '{}',
+                      });
+                      const d = await resp.json();
+                      if (!resp.ok || !d?.ok) throw new Error(d?.error || '检测失败');
+                      setResult((prev) => (prev ? {
+                        ...prev,
+                        douyinBound: Boolean(d.douyinBound),
+                        douyinEverBound: Boolean(d.douyinEverBound),
+                        douyinScreenName: d.douyinScreenName || '',
+                        douyinLastScreenName: d.douyinLastScreenName || '',
+                        douyinBindCount: Number(d.douyinBindCount || 0),
+                        douyinCheckedAt: Number(d.douyinCheckedAt || Date.now()),
+                        cookieCount: d.cookieCount ?? prev.cookieCount,
+                      } : prev));
+                      msg.success(
+                        d.douyinBound
+                          ? `当前已绑定抖音${d.douyinScreenName ? `：${d.douyinScreenName}` : ''}`
+                          : (d.douyinEverBound ? '当前未绑定（曾绑定过抖音）' : '当前未绑定（从未绑定过）'),
+                      );
+                    } catch (e) {
+                      msg.error(e.message || '检测绑定状态失败');
+                    } finally {
+                      setDouyinCheckBusy(false);
+                    }
+                  }}
+                >
+                  查绑定状态
+                </Button>
                 <Button type="primary" ghost icon={<DownloadOutlined />} onClick={downloadCookies}>
                   下载 Cookie JSON
                 </Button>
@@ -2451,16 +2570,22 @@ function MainWorkspace({ authUser, onLogout }) {
             </section>
           ) : null}
           <DouyinBindModal
-            open={Boolean(douyinBindAccount)}
-            account={douyinBindAccount}
-            onClose={() => setDouyinBindAccount(null)}
+            open={Boolean(douyinModal.account)}
+            account={douyinModal.account}
+            initialMode={douyinModal.mode}
+            autoStart={douyinModal.autoStart}
+            onClose={() => setDouyinModal({ account: null, mode: 'auto', autoStart: false })}
             onUpdated={(st) => {
               if (st) {
                 setResult((prev) => (prev ? {
                   ...prev,
                   cookieCount: st.cookieCount ?? prev.cookieCount,
                   douyinBound: Boolean(st.douyinBound),
+                  douyinEverBound: Boolean(st.douyinEverBound || st.douyinBound || prev.douyinEverBound),
                   douyinScreenName: st.douyinScreenName || '',
+                  douyinLastScreenName: st.douyinLastScreenName || prev.douyinLastScreenName || '',
+                  douyinBindCount: st.douyinBindCount ?? prev.douyinBindCount ?? 0,
+                  douyinCheckedAt: Date.now(),
                 } : prev));
               }
               loadAccounts();

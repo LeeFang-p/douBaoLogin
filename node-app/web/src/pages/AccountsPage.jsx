@@ -17,10 +17,13 @@ import {
   CheckCircleOutlined,
   ClusterOutlined,
   DisconnectOutlined,
+  HistoryOutlined,
   LinkOutlined,
   PauseCircleOutlined,
+  QrcodeOutlined,
   ReloadOutlined,
   SearchOutlined,
+  SyncOutlined,
   TeamOutlined,
 } from '@ant-design/icons';
 import { apiGet, apiPost, fmtAgoShort } from '../api.js';
@@ -37,6 +40,7 @@ export default function AccountsPage({ onOpenImport }) {
   const [kind, setKind] = useState('');
   const [session, setSession] = useState('');
   const [nodeId, setNodeId] = useState('');
+  const [douyinFilter, setDouyinFilter] = useState('');
   const [busyId, setBusyId] = useState('');
   const [nurtureDrawerId, setNurtureDrawerId] = useState('');
   const [disableBatchBusy, setDisableBatchBusy] = useState(false);
@@ -44,7 +48,7 @@ export default function AccountsPage({ onOpenImport }) {
   const [rebindOpen, setRebindOpen] = useState(false);
   const [targetNodeId, setTargetNodeId] = useState('');
   const [rebindBusy, setRebindBusy] = useState(false);
-  const [douyinAccount, setDouyinAccount] = useState(null);
+  const [douyinModal, setDouyinModal] = useState({ account: null, mode: 'auto', autoStart: false });
 
   const nodesQ = useQuery({
     queryKey: ['cluster-nodes'],
@@ -72,13 +76,14 @@ export default function AccountsPage({ onOpenImport }) {
   };
 
   const listQ = useQuery({
-    queryKey: ['accounts-list', page, pageSize, q, kind, session, nodeId],
+    queryKey: ['accounts-list', page, pageSize, q, kind, session, nodeId, douyinFilter],
     queryFn: () => {
       const p = new URLSearchParams({ page: String(page), pageSize: String(pageSize) });
       if (q.trim()) p.set('q', q.trim());
       if (kind) p.set('kind', kind);
       if (session) p.set('session', session);
       if (nodeId) p.set('nodeId', nodeId);
+      if (douyinFilter) p.set('douyin', douyinFilter);
       return apiGet(`/api/accounts/list?${p.toString()}`);
     },
   });
@@ -152,10 +157,27 @@ export default function AccountsPage({ onOpenImport }) {
     setBusyId(`dyu-${r.id}`);
     try {
       const res = await apiPost(`/api/accounts/${encodeURIComponent(r.id)}/douyin-unbind`, {});
-      message.success(res?.state?.message || '已解绑抖音并刷新最新 Cookie');
+      message.success(res?.state?.message || '已手动解绑抖音并刷新最新 Cookie');
       qc.invalidateQueries({ queryKey: ['accounts-list'] });
     } catch (e) {
       message.error(e.message || '解绑抖音失败');
+    } finally {
+      setBusyId('');
+    }
+  };
+
+  const onCheckDouyinStatusOne = async (r) => {
+    setBusyId(`dyc-${r.id}`);
+    try {
+      const res = await apiPost(`/api/accounts/${encodeURIComponent(r.id)}/douyin-status`, {});
+      message.success(
+        res?.douyinBound
+          ? `已绑定抖音${res.douyinScreenName ? `：${res.douyinScreenName}` : ''}`
+          : (res?.douyinEverBound ? '当前未绑定（历史曾绑定过抖音）' : '当前未绑定（从未绑定过）'),
+      );
+      qc.invalidateQueries({ queryKey: ['accounts-list'] });
+    } catch (e) {
+      message.error(e.message || '检测绑定状态失败');
     } finally {
       setBusyId('');
     }
@@ -170,11 +192,6 @@ export default function AccountsPage({ onOpenImport }) {
         <div>
           <Space size={4} wrap>
             <strong style={{ fontSize: 13, opacity: r.disabled ? 0.55 : 1 }}>{r.name}</strong>
-            {r.douyinBound && (
-              <Tag color="cyan" style={{ margin: 0, fontSize: 11 }}>
-                抖音{r.douyinScreenName ? `:${r.douyinScreenName}` : '已绑'}
-              </Tag>
-            )}
             <Tag color={r.accountKind === 'lark' ? 'purple' : 'blue'} style={{ margin: 0, fontSize: 11 }}>
               {r.accountKind === 'lark' ? '飞书' : '原生'}
             </Tag>
@@ -335,62 +352,124 @@ export default function AccountsPage({ onOpenImport }) {
       },
     },
     {
+      title: '抖音绑定 / 历史',
+      key: 'douyin',
+      width: 170,
+      render: (_, r) => {
+        const canAct = r.sessionValid && (!r.boundNodeId || r.boundNodeOnline);
+        const histTip = r.douyinEverBound
+          ? `历史曾绑定过抖音${r.douyinBindCount ? `（累计 ${r.douyinBindCount} 次）` : ''}${r.douyinLastScreenName ? ` · 最近抖音号：${r.douyinLastScreenName}` : ''}`
+          : (r.douyinCheckedAt > 0 ? '已检测：从未绑定过抖音' : '尚未检测当前绑定状态');
+        return (
+          <div style={{ lineHeight: 1.55 }}>
+            <Space size={4} wrap>
+              {r.douyinBound ? (
+                <Tag color="success" style={{ margin: 0, fontSize: 11 }}>
+                  已绑{r.douyinScreenName ? `:${r.douyinScreenName}` : ''}
+                </Tag>
+              ) : r.douyinCheckedAt > 0 ? (
+                <Tag color="default" style={{ margin: 0, fontSize: 11 }}>未绑定</Tag>
+              ) : (
+                <Tag style={{ margin: 0, fontSize: 11, opacity: 0.7 }}>未检测</Tag>
+              )}
+              <Tooltip title={canAct ? '实时判断当前抖音绑定状态' : '会话失效或绑定节点离线'}>
+                <Button
+                  type="text"
+                  size="small"
+                  style={{ padding: '0 4px', height: 20 }}
+                  icon={<SyncOutlined spin={busyId === `dyc-${r.id}`} style={{ fontSize: 12 }} />}
+                  disabled={!canAct}
+                  onClick={() => onCheckDouyinStatusOne(r)}
+                />
+              </Tooltip>
+            </Space>
+            <div style={{ marginTop: 2 }}>
+              <Tooltip title={histTip}>
+                {r.douyinEverBound ? (
+                  <Tag color="purple" icon={<HistoryOutlined />} style={{ margin: 0, fontSize: 11 }}>
+                    曾绑过{r.douyinBindCount > 1 ? `(${r.douyinBindCount}次)` : ''}{!r.douyinBound ? '·已解' : ''}
+                  </Tag>
+                ) : r.douyinCheckedAt > 0 ? (
+                  <span style={{ fontSize: 11, color: '#94a3b8' }}>从未绑过</span>
+                ) : (
+                  <span style={{ fontSize: 11, color: '#cbd5e1' }}>点↻查状态</span>
+                )}
+              </Tooltip>
+            </div>
+          </div>
+        );
+      },
+    },
+    {
       title: '操作',
       key: 'act',
-      width: 245,
-      render: (_, r) => (
-        <Space size={4} wrap>
-          <Tooltip title={!r.sessionValid ? '会话已失效' : (r.boundNodeId && !r.boundNodeOnline ? '绑定服务器当前离线' : '扫码绑定抖音并可配置秒数自动解绑刷新 CK')}>
+      width: 300,
+      render: (_, r) => {
+        const canDouyin = r.sessionValid && (!r.boundNodeId || r.boundNodeOnline);
+        return (
+          <Space size={4} wrap>
+            <Tooltip title={!canDouyin ? '会话已失效或绑定节点离线' : '扫码绑定抖音后按可配置秒数自动解绑并刷新 CK'}>
+              <Button
+                size="small"
+                type="primary"
+                ghost
+                icon={<QrcodeOutlined />}
+                disabled={!canDouyin}
+                onClick={() => setDouyinModal({ account: r, mode: 'auto', autoStart: false })}
+              >
+                闪绑
+              </Button>
+            </Tooltip>
+            <Tooltip title={!canDouyin ? '会话已失效或绑定节点离线' : '手动扫码绑定抖音（保持绑定不自动解绑）并刷新 CK'}>
+              <Button
+                size="small"
+                icon={<LinkOutlined />}
+                disabled={!canDouyin}
+                onClick={() => setDouyinModal({ account: r, mode: 'manual', autoStart: true })}
+              >
+                手动绑定
+              </Button>
+            </Tooltip>
+            <Popconfirm
+              title={`确认手动解绑「${r.name || r.id}」的抖音并刷新最新 Cookie？（曾绑记录会保留）`}
+              okText="确认解绑"
+              cancelText="取消"
+              disabled={!canDouyin}
+              onConfirm={() => onUnbindDouyinOne(r)}
+            >
+              <Button
+                size="small"
+                icon={<DisconnectOutlined />}
+                disabled={!canDouyin}
+                loading={busyId === `dyu-${r.id}`}
+              >
+                手动解绑
+              </Button>
+            </Popconfirm>
+            <Tooltip title={!r.boundNodeId ? '请先绑定工作节点' : !r.boundNodeOnline ? '绑定服务器当前离线' : !r.sessionValid ? '会话已失效' : r.warmup?.warmingUp ? '静默冷却期内暂不主动探测' : ''}>
+              <Button
+                size="small"
+                disabled={Boolean(r.disabled) || !r.boundNodeId || !r.boundNodeOnline || !r.sessionValid || Boolean(r.warmup?.warmingUp)}
+                loading={busyId === `insp-${r.id}`}
+                onClick={() => onInspectOne(r.id)}
+              >
+                重测
+              </Button>
+            </Tooltip>
             <Button
               size="small"
-              type="primary"
-              ghost
-              icon={<LinkOutlined />}
-              disabled={!r.sessionValid || (Boolean(r.boundNodeId) && !r.boundNodeOnline)}
-              onClick={() => setDouyinAccount(r)}
+              type={r.disabled ? 'primary' : 'default'}
+              ghost={Boolean(r.disabled)}
+              danger={!r.disabled}
+              icon={r.disabled ? <CheckCircleOutlined /> : <PauseCircleOutlined />}
+              loading={busyId === `dis-${r.id}`}
+              onClick={() => onToggleDisableOne(r)}
             >
-              绑定抖音
+              {r.disabled ? '启用' : '停用'}
             </Button>
-          </Tooltip>
-          <Popconfirm
-            title={`确认解绑「${r.name || r.id}」的抖音并刷新最新 Cookie？`}
-            okText="确认解绑"
-            cancelText="取消"
-            disabled={!r.sessionValid || (Boolean(r.boundNodeId) && !r.boundNodeOnline)}
-            onConfirm={() => onUnbindDouyinOne(r)}
-          >
-            <Button
-              size="small"
-              icon={<DisconnectOutlined />}
-              disabled={!r.sessionValid || (Boolean(r.boundNodeId) && !r.boundNodeOnline)}
-              loading={busyId === `dyu-${r.id}`}
-            >
-              解绑抖音
-            </Button>
-          </Popconfirm>
-          <Tooltip title={!r.boundNodeId ? '请先绑定工作节点' : !r.boundNodeOnline ? '绑定服务器当前离线' : !r.sessionValid ? '会话已失效' : r.warmup?.warmingUp ? '静默冷却期内暂不主动探测' : ''}>
-            <Button
-              size="small"
-              disabled={Boolean(r.disabled) || !r.boundNodeId || !r.boundNodeOnline || !r.sessionValid || Boolean(r.warmup?.warmingUp)}
-              loading={busyId === `insp-${r.id}`}
-              onClick={() => onInspectOne(r.id)}
-            >
-              重测
-            </Button>
-          </Tooltip>
-          <Button
-            size="small"
-            type={r.disabled ? 'primary' : 'default'}
-            ghost={Boolean(r.disabled)}
-            danger={!r.disabled}
-            icon={r.disabled ? <CheckCircleOutlined /> : <PauseCircleOutlined />}
-            loading={busyId === `dis-${r.id}`}
-            onClick={() => onToggleDisableOne(r)}
-          >
-            {r.disabled ? '启用' : '停用'}
-          </Button>
-        </Space>
-      ),
+          </Space>
+        );
+      },
     },
   ];
 
@@ -400,7 +479,8 @@ export default function AccountsPage({ onOpenImport }) {
         items={[
           { value: summary.total || 0, label: '账号总数', tone: 'accent' },
           { value: summary.valid || 0, label: '启用有效', tone: 'ok' },
-          { value: summary.disabled || 0, label: '已停用', warn: (summary.disabled || 0) > 0 },
+          { value: summary.douyinEverBound || 0, label: '曾绑抖音(含已解)', tone: 'info' },
+          { value: summary.douyinBound || 0, label: '当前已绑抖音', tone: 'ok' },
           { value: summary.vip || 0, label: '2.5 付费会员', tone: 'info' },
           { value: summary.discount || 0, label: '特惠降价号', warn: (summary.discount || 0) > 0 },
         ]}
@@ -476,6 +556,19 @@ export default function AccountsPage({ onOpenImport }) {
               { value: 'disabled', label: '仅已停用' },
               { value: 'valid', label: '仅有效(启用)' },
               { value: 'invalid', label: '仅失效' },
+            ]}
+          />
+          <Select
+            value={douyinFilter}
+            onChange={(v) => { setDouyinFilter(v); setPage(1); }}
+            style={{ width: 165 }}
+            options={[
+              { value: '', label: '全部抖音绑定' },
+              { value: 'bound', label: '🟢 当前已绑抖音' },
+              { value: 'ever', label: '🟣 曾绑过抖音(含解绑)' },
+              { value: 'unbound_ever', label: '🔄 已解绑(曾绑过)' },
+              { value: 'never', label: '⚪ 从未绑过(已测)' },
+              { value: 'unchecked', label: '❔ 未检测绑定' },
             ]}
           />
           <Select
@@ -592,9 +685,11 @@ export default function AccountsPage({ onOpenImport }) {
       </Modal>
 
       <DouyinBindModal
-        open={Boolean(douyinAccount)}
-        account={douyinAccount}
-        onClose={() => setDouyinAccount(null)}
+        open={Boolean(douyinModal.account)}
+        account={douyinModal.account}
+        initialMode={douyinModal.mode}
+        autoStart={douyinModal.autoStart}
+        onClose={() => setDouyinModal({ account: null, mode: 'auto', autoStart: false })}
         onUpdated={() => qc.invalidateQueries({ queryKey: ['accounts-list'] })}
       />
     </div>

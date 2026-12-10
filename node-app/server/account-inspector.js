@@ -209,6 +209,86 @@ function formatCnDateTime(ts) {
   }
 }
 
+function extractDouyinConnect(passportData = null, accountInfoData = null) {
+  let detected = false;
+  let douyinBound = false;
+  let douyinScreenName = '';
+
+  const checkList = (arr) => {
+    if (!Array.isArray(arr)) return;
+    detected = true;
+    for (const item of arr) {
+      if (!item || typeof item !== 'object') continue;
+      const pf = String(item.platform || item.platform_name || '').toLowerCase();
+      if (pf === 'aweme_v2' || pf === 'aweme' || pf === 'douyin') {
+        douyinBound = true;
+        douyinScreenName = String(item.platform_screen_name || item.screen_name || douyinScreenName || '').trim();
+      }
+    }
+  };
+
+  if (accountInfoData && typeof accountInfoData === 'object') {
+    checkList(accountInfoData.connect_account_info);
+  }
+  if (passportData && typeof passportData === 'object') {
+    checkList(passportData.connects);
+  }
+  return { detected, douyinBound, douyinScreenName };
+}
+
+function mergeDouyinHistory(prev = {}, update = {}) {
+  const p = prev && typeof prev === 'object' ? prev : {};
+  const now = Number(update.now || Date.now());
+  const hasBoundField = typeof update.douyinBound === 'boolean';
+  const douyinBound = hasBoundField ? Boolean(update.douyinBound) : Boolean(p.douyinBound);
+  const incomingName = String(update.douyinScreenName || '').trim();
+  const prevHistoryName = String(
+    update.prevDouyinScreenName || p.douyinLastScreenName || p.douyinScreenName || '',
+  ).trim();
+
+  // 是否曾经绑定过（解绑也算，一旦为 true 永久保持 true）
+  const douyinEverBound = Boolean(
+    p.douyinEverBound
+    || p.douyinBound
+    || douyinBound
+    || update.everBound
+    || update.wasBoundBefore,
+  );
+  const douyinScreenName = douyinBound ? (incomingName || String(p.douyinScreenName || '')) : '';
+  const douyinLastScreenName = incomingName || prevHistoryName || '';
+
+  let douyinBindCount = Number(p.douyinBindCount || 0);
+  if (update.incrementBindCount) {
+    douyinBindCount += 1;
+  } else if (douyinEverBound && douyinBindCount === 0) {
+    douyinBindCount = 1;
+  }
+
+  const douyinFirstBoundAt = Number(p.douyinFirstBoundAt || 0) || (douyinEverBound ? now : 0);
+  const douyinLastBoundAt = (douyinBound && (!p.douyinBound || update.incrementBindCount))
+    ? now
+    : (Number(p.douyinLastBoundAt || 0) || (douyinBound ? now : 0));
+  const douyinLastUnboundAt = (!douyinBound && (p.douyinBound || update.justUnbound))
+    ? now
+    : Number(p.douyinLastUnboundAt || 0);
+  const douyinCheckedAt = hasBoundField
+    ? now
+    : Number(p.douyinCheckedAt || p.douyinUpdatedAt || 0);
+
+  return {
+    douyinBound,
+    douyinEverBound,
+    douyinScreenName,
+    douyinLastScreenName,
+    douyinBindCount,
+    douyinFirstBoundAt,
+    douyinLastBoundAt,
+    douyinLastUnboundAt,
+    douyinCheckedAt,
+    douyinUpdatedAt: now,
+  };
+}
+
 function enrichProfile(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const now = Date.now();
@@ -315,6 +395,99 @@ class AccountInspector {
     return profile;
   }
 
+  /** 原子更新单个账号的抖音绑定状态与历史记录（解绑也永久保留 douyinEverBound=true）。 */
+  async updateDouyinStatus(accountId, update = {}, extraPatch = {}) {
+    const id = String(accountId || '');
+    if (!id) return null;
+    const prev = this.profiles[id] || {};
+    const dy = mergeDouyinHistory(prev, update);
+    const next = {
+      ...prev,
+      ...extraPatch,
+      ...dy,
+    };
+    await this.setProfile(id, next);
+    return enrichProfile(next);
+  }
+
+  /**
+   * 轻量纯 HTTP 检测当前账号的抖音绑定状态（无需启动浏览器，<0.5s）：
+   * 同时探测 /alice/user/get_account_info 与 /passport/account/info/v2/，
+   * 若检测到已绑定则自动标记 douyinBound=true 且 douyinEverBound=true。
+   */
+  async checkDouyinStatus(acc) {
+    if (!acc || !acc.cookies || !acc.cookies.sessionid) {
+      throw new Error('账号缺少有效 sessionid Cookie，无法检测绑定状态');
+    }
+    const ck = cookieHeader(acc.cookies);
+    const cookiesSnap = JSON.stringify(acc.cookies || {});
+    const baseHeaders = buildDoubaoHeaders({ cookie: ck });
+    const commerceQs = buildCommerceQs(acc.cookies);
+    const passportCsrf = String(acc.cookies?.passport_csrf_token || acc.cookies?.passport_csrf_token_default || '').trim();
+    const passportHeaders = passportCsrf
+      ? { ...baseHeaders, 'x-tt-passport-csrf-token': passportCsrf }
+      : baseHeaders;
+
+    let dPassport = null;
+    let dAccountInfo = null;
+    const [r1, r2] = await Promise.allSettled([
+      fetchJsonWithRetry(
+        `https://www.doubao.com/alice/user/get_account_info?${commerceQs}`,
+        {
+          method: 'POST',
+          headers: { ...baseHeaders, 'Content-Type': 'application/json' },
+          body: '{}',
+        },
+        1,
+        acc.cookies,
+      ),
+      fetchJsonWithRetry(
+        `https://www.doubao.com/passport/account/info/v2/?${buildPassportWebInfoQs(acc.cookies)}`,
+        { headers: passportHeaders },
+        1,
+        acc.cookies,
+      ),
+    ]);
+
+    if (r1.status === 'fulfilled' && r1.value?.json?.code === 0 && r1.value?.json?.data) {
+      dAccountInfo = r1.value.json.data;
+    }
+    if (r2.status === 'fulfilled' && r2.value?.json?.message === 'success' && r2.value?.json?.data) {
+      dPassport = r2.value.json.data;
+    }
+
+    if (!dAccountInfo && !dPassport) {
+      const errMsg = (r2.status === 'fulfilled' && (r2.value?.json?.data?.description || r2.value?.json?.message))
+        || (r1.status === 'fulfilled' && r1.value?.json?.msg)
+        || (r2.status === 'rejected' && r2.reason?.message)
+        || '无法读取账号绑定信息（登录态可能已失效）';
+      throw new Error(errMsg);
+    }
+
+    const parsed = extractDouyinConnect(dPassport, dAccountInfo);
+    const extraPatch = {};
+    const mobile = String(dPassport?.mobile || dAccountInfo?.base_account_info?.mobile || '').trim();
+    if (mobile && !this.profiles[String(acc.id)]?.doubaoMobile) {
+      extraPatch.doubaoMobile = mobile;
+    }
+
+    const profile = await this.updateDouyinStatus(
+      acc.id,
+      {
+        douyinBound: parsed.douyinBound,
+        douyinScreenName: parsed.douyinScreenName,
+      },
+      extraPatch,
+    );
+
+    if (this.accountStore && JSON.stringify(acc.cookies || {}) !== cookiesSnap) {
+      if (typeof this.accountStore.patchCookiesOnly === 'function') {
+        await this.accountStore.patchCookiesOnly(acc, acc.cookies, { persistDisk: true }).catch(() => {});
+      }
+    }
+    return profile;
+  }
+
   setClusterManager(clusterManager) {
     this.clusterManager = clusterManager || null;
   }
@@ -359,6 +532,7 @@ class AccountInspector {
     let infoError = '';
     let doubaoRegisteredAt = 0;
     let fatalHttpStatus = 0;
+    let passportDataForDouyin = null;
     try {
       const { status, json: j1 } = await fetchJsonWithRetry(
         `https://www.doubao.com/passport/account/info/v2/?${buildPassportWebInfoQs(acc.cookies)}`,
@@ -371,6 +545,7 @@ class AccountInspector {
       const uid = String(d1.user_id_str || d1.user_id || '');
       if (j1.message === 'success' && uid) {
         sessionOk = true;
+        passportDataForDouyin = d1;
         doubaoMobile = String(d1.mobile || '').trim();
         accountKind = doubaoMobile ? 'doubao' : 'lark';
         const ct = Number(d1.user_create_time || 0);
@@ -442,7 +617,36 @@ class AccountInspector {
       }
     } catch { /* 保持默认 */ }
 
+    // 4) 抖音第三方绑定关系探测（/alice/user/get_account_info）并合并历史曾绑记录
+    let accountInfoForDouyin = null;
+    try {
+      await jitter(250, 600);
+      const { json: j4 } = await fetchJsonWithRetry(
+        `https://www.doubao.com/alice/user/get_account_info?${commerceQs}`,
+        {
+          method: 'POST',
+          headers: { ...baseHeaders, 'Content-Type': 'application/json' },
+          body: '{}',
+        },
+        1,
+        acc.cookies,
+      );
+      if (j4?.code === 0 && j4?.data) {
+        accountInfoForDouyin = j4.data;
+      }
+    } catch { /* 保持已有 */ }
+
+    const prevRaw = this.profiles[String(acc.id)] || {};
+    const parsedDy = extractDouyinConnect(passportDataForDouyin, accountInfoForDouyin);
+    const dyHistory = mergeDouyinHistory(
+      prevRaw,
+      parsedDy.detected
+        ? { douyinBound: parsedDy.douyinBound, douyinScreenName: parsedDy.douyinScreenName }
+        : {},
+    );
+
     const profile = {
+      ...dyHistory,
       sessionOk,
       infoError,
       doubaoMobile,

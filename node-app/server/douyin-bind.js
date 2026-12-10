@@ -83,49 +83,83 @@ class DouyinBindManager {
     const acc = this.accountStore?.get(job.accountId);
     if (!acc) return;
 
-    const persistKey = `${state.phase || ''}:${state.cookieCount || 0}:${state.douyinBound ? 1 : 0}:${state.douyinScreenName || ''}`;
+    const phase = String(state.phase || '');
+    const persistKey = `${phase}:${state.cookieCount || 0}:${state.douyinBound ? 1 : 0}:${state.douyinScreenName || ''}:${state.wasBoundBefore ? 1 : 0}`;
     if (job.lastPersistKey === persistKey) return;
 
     const shouldPersistCookies = state.cookies
       && typeof state.cookies === 'object'
       && Object.keys(state.cookies).length > 0
-      && ['bound_countdown', 'done_bound', 'done_unbound'].includes(String(state.phase || ''));
+      && ['bound_countdown', 'done_bound', 'done_unbound', 'already_bound', 'done_checked'].includes(phase);
 
     let cookieSaved = false;
     if (shouldPersistCookies) {
       try {
         await this.accountStore.patchCookiesOnly(acc, state.cookies, {
           persistDisk: true,
-          forceBump: true,
+          forceBump: ['bound_countdown', 'done_bound', 'done_unbound'].includes(phase),
         });
         cookieSaved = true;
         job.cookieSavedCount = (job.cookieSavedCount || 0) + 1;
-        this.log(`账号 ${acc.name || acc.id} (${state.phase}) 已落库最新 Cookie (${Object.keys(state.cookies).length} 项)`);
+        this.log(`账号 ${acc.name || acc.id} (${phase}) 已落库最新 Cookie (${Object.keys(state.cookies).length} 项)`);
       } catch (err) {
         this.log(`账号 ${acc.name || acc.id} Cookie 落库失败: ${err?.message || err}`);
       }
     }
 
-    const shouldUpdateProfile = ['bound_countdown', 'done_bound', 'done_unbound', 'already_bound'].includes(String(state.phase || ''));
-    if (shouldUpdateProfile && this.accountInspector && typeof this.accountInspector.setProfile === 'function') {
+    const shouldUpdateProfile = ['bound_countdown', 'done_bound', 'done_unbound', 'already_bound', 'done_checked'].includes(phase);
+    if (shouldUpdateProfile && this.accountInspector) {
       try {
         const prev = this.accountInspector.getProfile(acc.id) || {};
-        const nextProfile = {
-          ...prev,
-          douyinBound: Boolean(state.douyinBound),
-          douyinScreenName: String(state.douyinScreenName || ''),
-          douyinUpdatedAt: Date.now(),
-        };
+        const extraPatch = {};
         if (state.user && typeof state.user === 'object') {
-          if (state.user.mobile && !nextProfile.doubaoMobile) {
-            nextProfile.doubaoMobile = String(state.user.mobile);
+          if (state.user.mobile && !prev.doubaoMobile) {
+            extraPatch.doubaoMobile = String(state.user.mobile);
           }
           if (state.user.name && (!acc.name || acc.name === '未命名' || acc.name === acc.phone)) {
             acc.name = String(state.user.name);
             await this.accountStore.saveOne(acc).catch(() => {});
           }
         }
-        await this.accountInspector.setProfile(acc.id, nextProfile);
+        const incrementBindCount = Boolean(
+          !job.bindCountIncremented
+          && job.mode === 'bind'
+          && ['bound_countdown', 'done_bound'].includes(phase),
+        );
+        if (incrementBindCount) job.bindCountIncremented = true;
+        const everBound = Boolean(
+          state.douyinBound
+          || state.wasBoundBefore
+          || (job.mode === 'bind' && ['bound_countdown', 'done_bound', 'done_unbound', 'already_bound'].includes(phase)),
+        );
+        const justUnbound = Boolean(phase === 'done_unbound' && (state.wasBoundBefore || job.mode === 'bind'));
+
+        if (typeof this.accountInspector.updateDouyinStatus === 'function') {
+          await this.accountInspector.updateDouyinStatus(
+            acc.id,
+            {
+              douyinBound: Boolean(state.douyinBound),
+              douyinScreenName: String(state.douyinScreenName || ''),
+              wasBoundBefore: Boolean(state.wasBoundBefore),
+              prevDouyinScreenName: String(state.prevDouyinScreenName || ''),
+              everBound,
+              incrementBindCount,
+              justUnbound,
+            },
+            extraPatch,
+          );
+        } else if (typeof this.accountInspector.setProfile === 'function') {
+          await this.accountInspector.setProfile(acc.id, {
+            ...prev,
+            ...extraPatch,
+            douyinBound: Boolean(state.douyinBound),
+            douyinEverBound: Boolean(prev.douyinEverBound || everBound),
+            douyinScreenName: String(state.douyinScreenName || ''),
+            douyinLastScreenName: String(state.douyinScreenName || state.prevDouyinScreenName || prev.douyinLastScreenName || ''),
+            douyinUpdatedAt: Date.now(),
+            douyinCheckedAt: Date.now(),
+          });
+        }
       } catch (err) {
         this.log(`账号 ${acc.name || acc.id} 画像同步失败: ${err?.message || err}`);
       }
@@ -140,8 +174,11 @@ class DouyinBindManager {
     const raw = safeReadJsonSync(job.stateFile) || job.lastState || {};
     job.lastState = raw;
     const phase = String(raw.phase || (job.running ? 'starting' : 'error'));
-    const done = Boolean(raw.done) || (!job.running && !['starting', 'waiting_scan', 'scanned', 'confirmed', 'bound_countdown', 'unbinding'].includes(phase));
+    const done = Boolean(raw.done) || (!job.running && !['starting', 'opening_qr', 'waiting_scan', 'scanned', 'confirmed', 'bound_countdown', 'unbinding'].includes(phase));
     const acc = this.accountStore?.get(job.accountId);
+    const prof = this.accountInspector?.getProfile?.(job.accountId) || {};
+    const douyinBound = raw.douyinBound !== undefined ? Boolean(raw.douyinBound) : Boolean(prof.douyinBound);
+    const douyinEverBound = Boolean(prof.douyinEverBound || douyinBound || raw.wasBoundBefore);
     return {
       jobId: job.jobId,
       accountId: job.accountId,
@@ -149,14 +186,21 @@ class DouyinBindManager {
       mode: job.mode,
       running: Boolean(job.running),
       done,
-      ok: raw.ok !== undefined ? Boolean(raw.ok) : (!done || ['done_bound', 'done_unbound', 'already_bound'].includes(phase)),
+      ok: raw.ok !== undefined ? Boolean(raw.ok) : (!done || ['done_bound', 'done_unbound', 'already_bound', 'done_checked'].includes(phase)),
       phase,
       qrImage: raw.qrImage || '',
       qrStatus: raw.qrStatus || '',
       autoUnbindSec: Number(raw.autoUnbindSec ?? job.autoUnbindSec ?? 0),
       countdownSec: Number(raw.countdownSec ?? 0),
-      douyinBound: Boolean(raw.douyinBound),
-      douyinScreenName: String(raw.douyinScreenName || ''),
+      douyinBound,
+      douyinEverBound,
+      douyinScreenName: String(raw.douyinScreenName || (douyinBound ? prof.douyinScreenName : '') || ''),
+      douyinLastScreenName: String(raw.douyinScreenName || raw.prevDouyinScreenName || prof.douyinLastScreenName || ''),
+      douyinBindCount: Number(prof.douyinBindCount || (douyinEverBound ? 1 : 0)),
+      douyinFirstBoundAt: Number(prof.douyinFirstBoundAt || 0),
+      douyinLastBoundAt: Number(prof.douyinLastBoundAt || 0),
+      douyinLastUnboundAt: Number(prof.douyinLastUnboundAt || 0),
+      douyinCheckedAt: Number(prof.douyinCheckedAt || 0),
       cookieCount: Number(raw.cookieCount || (acc?.cookies ? Object.keys(acc.cookies).length : 0)),
       cookieSavedCount: Number(job.cookieSavedCount || 0),
       user: raw.user || null,

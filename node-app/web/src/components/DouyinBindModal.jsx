@@ -6,6 +6,7 @@ import {
   Descriptions,
   InputNumber,
   Modal,
+  Popconfirm,
   Space,
   Spin,
   Tag,
@@ -14,44 +15,69 @@ import {
   CheckCircleOutlined,
   ClockCircleOutlined,
   DisconnectOutlined,
+  HistoryOutlined,
   LinkOutlined,
   QrcodeOutlined,
   ReloadOutlined,
   StopOutlined,
+  SyncOutlined,
 } from '@ant-design/icons';
 import { apiGet, apiPost } from '../api.js';
 
 const PHASE_META = {
-  idle: { color: 'default', label: '待启动' },
-  starting: { color: 'processing', label: '正在获取二维码' },
-  waiting_scan: { color: 'processing', label: '等待抖音扫码' },
-  scanned: { color: 'warning', label: '已扫码，请在手机确认' },
+  idle: { color: 'default', label: '待操作' },
+  starting: { color: 'processing', label: '正在启动并加载设置页' },
+  opening_qr: { color: 'processing', label: '正在申请抖音授权二维码' },
+  waiting_scan: { color: 'processing', label: '等待手机抖音扫码' },
+  scanned: { color: 'warning', label: '已扫码，请在抖音确认授权' },
   confirmed: { color: 'processing', label: '正在完成绑定并提取新 CK' },
   bound_countdown: { color: 'success', label: '绑定成功 · 自动解绑倒计时中' },
-  unbinding: { color: 'warning', label: '正在自动解绑抖音' },
-  done_unbound: { color: 'success', label: '已完成绑定并自动解绑（CK 已刷新）' },
-  done_bound: { color: 'success', label: '已绑定抖音（CK 已刷新）' },
-  already_bound: { color: 'cyan', label: '该账号已绑定抖音' },
+  unbinding: { color: 'warning', label: '正在解绑抖音并提取最新 CK' },
+  done_unbound: { color: 'success', label: '已解绑抖音（最新 CK 已落库 · 已记录曾绑历史）' },
+  done_bound: { color: 'success', label: '已绑定抖音（最新 CK 已落库 · 已记录曾绑历史）' },
+  already_bound: { color: 'cyan', label: '当前已绑定抖音' },
+  done_checked: { color: 'blue', label: '绑定状态已更新' },
   canceled: { color: 'default', label: '已取消' },
   timeout: { color: 'error', label: '扫码超时' },
   error: { color: 'error', label: '执行失败' },
 };
 
+function fmtTime(ts) {
+  if (!ts || Number(ts) <= 0) return '—';
+  try {
+    return new Date(Number(ts)).toLocaleString('zh-CN', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+  } catch {
+    return '—';
+  }
+}
+
 export default function DouyinBindModal({
   open,
   account,
+  initialMode = 'auto', // 'auto' (扫码+N秒自动解绑) | 'manual' (仅手动绑定不自动解绑)
+  autoStart = false,
   onClose,
   onUpdated,
 }) {
   const { message } = AntApp.useApp();
   const [autoUnbindSec, setAutoUnbindSec] = useState(10);
-  const [starting, setStarting] = useState(false);
+  const [probing, setProbing] = useState(false);
+  const [liveStatus, setLiveStatus] = useState(null);
+  const [startingMode, setStartingMode] = useState(''); // '' | 'manual' | 'auto'
   const [unbinding, setUnbinding] = useState(false);
   const [ctrlBusy, setCtrlBusy] = useState('');
   const [jobId, setJobId] = useState('');
   const [state, setState] = useState(null);
   const timerRef = useRef(null);
   const notifiedDoneRef = useRef('');
+  const autoStartedRef = useRef(false);
 
   const accountId = account?.id || account?.userId || '';
   const accountLabel = account?.name || account?.phone || accountId || '当前账号';
@@ -63,16 +89,92 @@ export default function DouyinBindModal({
     }
   };
 
+  const handleStartWithSec = async (secValue, modeTag = 'auto') => {
+    if (!accountId) return message.error('缺少账号 ID，无法发起绑定');
+    stopPolling();
+    setStartingMode(modeTag);
+    setState(null);
+    setJobId('');
+    notifiedDoneRef.current = '';
+    try {
+      const sec = Math.max(0, Math.min(300, Math.round(Number(secValue) || 0)));
+      const res = await apiPost(
+        `/api/accounts/${encodeURIComponent(accountId)}/douyin-bind/start`,
+        { autoUnbindSec: sec },
+      );
+      if (!res?.ok || !res?.jobId) {
+        throw new Error(res?.error || '启动抖音绑定失败');
+      }
+      setJobId(res.jobId);
+      setState(res.state || {
+        phase: 'starting',
+        autoUnbindSec: sec,
+        message: sec > 0
+          ? `正在获取抖音二维码（绑定后 ${sec} 秒自动解绑）…`
+          : '正在获取抖音二维码（手动绑定模式，绑定后保持绑定）…',
+      });
+    } catch (err) {
+      message.error(err?.message || '启动抖音绑定失败');
+    } finally {
+      setStartingMode('');
+    }
+  };
+
+  const probeStatus = async ({ silent = false } = {}) => {
+    if (!accountId) return null;
+    setProbing(true);
+    try {
+      const res = await apiPost(`/api/accounts/${encodeURIComponent(accountId)}/douyin-status`, {});
+      if (res?.ok) {
+        setLiveStatus(res);
+        onUpdated?.(res);
+        if (!silent) {
+          message.success(
+            res.douyinBound
+              ? `当前已绑定抖音${res.douyinScreenName ? `：${res.douyinScreenName}` : ''}`
+              : (res.douyinEverBound ? '当前未绑定（历史曾绑定过抖音）' : '当前未绑定（从未绑定过抖音）'),
+          );
+        }
+        return res;
+      }
+    } catch (err) {
+      if (!silent) message.error(err?.message || '检测绑定状态失败');
+    } finally {
+      setProbing(false);
+    }
+    return null;
+  };
+
   useEffect(() => {
     if (!open) {
       stopPolling();
       setJobId('');
       setState(null);
-      setStarting(false);
+      setLiveStatus(null);
+      setStartingMode('');
       setCtrlBusy('');
       notifiedDoneRef.current = '';
+      autoStartedRef.current = false;
+      return;
     }
-  }, [open]);
+    setAutoUnbindSec(initialMode === 'manual' ? 0 : 10);
+    // 打开弹窗时自动判断一次最新绑定状态，若指定了 autoStart 且当前未绑定则自动拉起二维码
+    let cancelled = false;
+    (async () => {
+      const st = await probeStatus({ silent: true });
+      if (cancelled) return;
+      if (autoStart && !autoStartedRef.current) {
+        autoStartedRef.current = true;
+        if (!st?.douyinBound) {
+          const sec = initialMode === 'manual' ? 0 : 10;
+          handleStartWithSec(sec, initialMode === 'manual' ? 'manual' : 'auto');
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, accountId, initialMode, autoStart]);
 
   useEffect(() => {
     if (!open || !jobId || !accountId) return undefined;
@@ -92,18 +194,32 @@ export default function DouyinBindModal({
             stopPolling();
             if (notifiedDoneRef.current !== jobId) {
               notifiedDoneRef.current = jobId;
+              setLiveStatus((prev) => ({
+                ...(prev || {}),
+                douyinBound: Boolean(res.state.douyinBound),
+                douyinEverBound: Boolean(res.state.douyinEverBound || res.state.douyinBound || prev?.douyinEverBound),
+                douyinScreenName: res.state.douyinScreenName || '',
+                douyinLastScreenName: res.state.douyinLastScreenName || prev?.douyinLastScreenName || '',
+                douyinBindCount: res.state.douyinBindCount || prev?.douyinBindCount || 0,
+                douyinFirstBoundAt: res.state.douyinFirstBoundAt || prev?.douyinFirstBoundAt || 0,
+                douyinLastBoundAt: res.state.douyinLastBoundAt || prev?.douyinLastBoundAt || 0,
+                douyinLastUnboundAt: res.state.douyinLastUnboundAt || prev?.douyinLastUnboundAt || 0,
+                douyinCheckedAt: Date.now(),
+                cookieCount: res.state.cookieCount,
+              }));
               onUpdated?.(res.state);
               if (res.state.phase === 'done_unbound') {
-                message.success('已完成抖音绑定与自动解绑，最新 Cookie 已落库');
+                message.success('已完成绑定与自动解绑，最新 Cookie 已落库（已记录曾绑定历史）');
               } else if (res.state.phase === 'done_bound') {
                 message.success('已完成抖音绑定，最新 Cookie 已落库');
+              } else if (res.state.phase === 'already_bound') {
+                message.info(res.state.message || '该账号当前已绑定抖音');
               }
             }
           }
         }
       } catch (err) {
         if (!alive) return;
-        // 瞬时轮询报错不立刻中断，等下次重试
         console.warn('[DouyinBindModal] poll error:', err?.message || err);
       }
     };
@@ -114,31 +230,6 @@ export default function DouyinBindModal({
       stopPolling();
     };
   }, [open, jobId, accountId]);
-
-  const handleStart = async () => {
-    if (!accountId) return message.error('缺少账号 ID，无法发起绑定');
-    stopPolling();
-    setStarting(true);
-    setState(null);
-    setJobId('');
-    notifiedDoneRef.current = '';
-    try {
-      const sec = Math.max(0, Math.min(300, Math.round(Number(autoUnbindSec) || 0)));
-      const res = await apiPost(
-        `/api/accounts/${encodeURIComponent(accountId)}/douyin-bind/start`,
-        { autoUnbindSec: sec },
-      );
-      if (!res?.ok || !res?.jobId) {
-        throw new Error(res?.error || '启动抖音绑定失败');
-      }
-      setJobId(res.jobId);
-      setState(res.state || { phase: 'starting', autoUnbindSec: sec, message: '正在获取抖音授权二维码…' });
-    } catch (err) {
-      message.error(err?.message || '启动抖音绑定失败');
-    } finally {
-      setStarting(false);
-    }
-  };
 
   const handleControl = async (action) => {
     if (!jobId || !accountId) return;
@@ -169,7 +260,20 @@ export default function DouyinBindModal({
       const res = await apiPost(`/api/accounts/${encodeURIComponent(accountId)}/douyin-unbind`, {});
       if (!res?.ok) throw new Error(res?.error || '解绑抖音失败');
       setState(res.state || null);
-      message.success(res.state?.message || '已解绑抖音并刷新最新 Cookie');
+      if (res.state) {
+        setLiveStatus((prev) => ({
+          ...(prev || {}),
+          douyinBound: Boolean(res.state.douyinBound),
+          douyinEverBound: Boolean(res.state.douyinEverBound || prev?.douyinEverBound),
+          douyinScreenName: res.state.douyinScreenName || '',
+          douyinLastScreenName: res.state.douyinLastScreenName || prev?.douyinLastScreenName || '',
+          douyinBindCount: res.state.douyinBindCount || prev?.douyinBindCount || 0,
+          douyinLastUnboundAt: res.state.douyinLastUnboundAt || Date.now(),
+          douyinCheckedAt: Date.now(),
+          cookieCount: res.state.cookieCount,
+        }));
+      }
+      message.success(res.state?.message || '已手动解绑抖音并刷新最新 Cookie');
       onUpdated?.(res.state);
     } catch (err) {
       message.error(err?.message || '解绑抖音失败');
@@ -179,9 +283,7 @@ export default function DouyinBindModal({
   };
 
   const handleClose = () => {
-    // 若还在等待扫码阶段关闭弹窗，顺手取消子进程避免残留浏览器；
-    // 若已进入 bound_countdown，则保留后台倒计时继续执行自动解绑与最终 CK 落库。
-    if (jobId && state && ['starting', 'waiting_scan', 'scanned'].includes(state.phase) && !state.done) {
+    if (jobId && state && ['starting', 'opening_qr', 'waiting_scan', 'scanned'].includes(state.phase) && !state.done) {
       apiPost(`/api/accounts/${encodeURIComponent(accountId)}/douyin-bind/control`, {
         jobId,
         action: 'cancel',
@@ -194,21 +296,84 @@ export default function DouyinBindModal({
   const phase = state?.phase || 'idle';
   const meta = PHASE_META[phase] || PHASE_META.idle;
   const isRunning = Boolean(jobId && state && !state.done);
+  const starting = Boolean(startingMode);
+
+  // 合并展示用的当前绑定状态与曾绑历史
+  const curBound = state
+    ? Boolean(state.douyinBound)
+    : (liveStatus ? Boolean(liveStatus.douyinBound) : Boolean(account?.douyinBound));
+  const curScreenName = (state?.douyinScreenName ?? liveStatus?.douyinScreenName ?? account?.douyinScreenName) || '';
+  const everBound = Boolean(
+    state?.douyinEverBound
+    || liveStatus?.douyinEverBound
+    || account?.douyinEverBound
+    || curBound,
+  );
+  const lastScreenName = state?.douyinLastScreenName
+    || liveStatus?.douyinLastScreenName
+    || account?.douyinLastScreenName
+    || curScreenName
+    || '';
+  const bindCount = Number(
+    state?.douyinBindCount
+    ?? liveStatus?.douyinBindCount
+    ?? account?.douyinBindCount
+    ?? (everBound ? 1 : 0),
+  );
+  const checkedAt = Number(
+    state?.douyinCheckedAt
+    || liveStatus?.douyinCheckedAt
+    || account?.douyinCheckedAt
+    || 0,
+  );
+  const lastBoundAt = Number(
+    state?.douyinLastBoundAt
+    || liveStatus?.douyinLastBoundAt
+    || account?.douyinLastBoundAt
+    || 0,
+  );
+  const lastUnboundAt = Number(
+    state?.douyinLastUnboundAt
+    || liveStatus?.douyinLastUnboundAt
+    || account?.douyinLastUnboundAt
+    || 0,
+  );
 
   return (
     <Modal
       open={open}
       onCancel={handleClose}
       title={
-        <Space size={8}>
+        <Space size={8} wrap>
           <LinkOutlined />
-          <span>绑定 / 解绑抖音 — {accountLabel}</span>
+          <span>抖音绑定管理 — {accountLabel}</span>
+          {curBound ? (
+            <Tag color="success">当前已绑定{curScreenName ? `：${curScreenName}` : ''}</Tag>
+          ) : checkedAt > 0 ? (
+            <Tag color="default">当前未绑定</Tag>
+          ) : (
+            <Tag>检测中…</Tag>
+          )}
+          {everBound ? (
+            <Tag color="purple" icon={<HistoryOutlined />}>
+              曾绑定过{bindCount > 1 ? ` (${bindCount}次)` : ''}
+            </Tag>
+          ) : checkedAt > 0 ? (
+            <Tag color="default">从未绑定过</Tag>
+          ) : null}
         </Space>
       }
-      width={560}
+      width={600}
       footer={
-        <Space>
-          {isRunning && ['starting', 'waiting_scan', 'scanned'].includes(phase) && (
+        <Space wrap>
+          <Button
+            icon={<SyncOutlined spin={probing} />}
+            disabled={isRunning || starting || unbinding}
+            onClick={() => probeStatus({ silent: false })}
+          >
+            检测绑定状态
+          </Button>
+          {isRunning && ['starting', 'opening_qr', 'waiting_scan', 'scanned'].includes(phase) && (
             <Button
               danger
               icon={<StopOutlined />}
@@ -219,14 +384,21 @@ export default function DouyinBindModal({
             </Button>
           )}
           {!isRunning && (
-            <Button
-              danger
-              icon={<DisconnectOutlined />}
-              loading={unbinding}
-              onClick={handleManualUnbind}
+            <Popconfirm
+              title="确认手动解绑当前账号的抖音并刷新最新 Cookie？（历史「曾绑定过」记录会永久保留）"
+              okText="确认解绑"
+              cancelText="取消"
+              onConfirm={handleManualUnbind}
             >
-              手动解绑抖音
-            </Button>
+              <Button
+                danger
+                icon={<DisconnectOutlined />}
+                loading={unbinding}
+                disabled={starting}
+              >
+                手动解绑抖音
+              </Button>
+            </Popconfirm>
           )}
           <Button onClick={handleClose}>关闭</Button>
         </Space>
@@ -234,48 +406,76 @@ export default function DouyinBindModal({
       destroyOnClose
     >
       <Space direction="vertical" size={14} style={{ width: '100%' }}>
+        {/* 操作模式栏：同时提供「手动绑定（保持绑定）」与「扫码绑定 + N秒自动解绑」 */}
         <div
           style={{
             display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
+            flexDirection: 'column',
             gap: 10,
-            padding: '10px 12px',
+            padding: '12px 14px',
             borderRadius: 8,
-            background: 'rgba(255,255,255,0.04)',
-            border: '1px solid rgba(255,255,255,0.08)',
+            background: 'rgba(15,23,42,0.04)',
+            border: '1px solid rgba(15,23,42,0.09)',
           }}
         >
-          <Space size={8} wrap>
-            <ClockCircleOutlined />
-            <span>绑定后自动解绑秒数：</span>
-            <InputNumber
-              min={0}
-              max={300}
-              step={1}
-              value={autoUnbindSec}
-              disabled={isRunning || starting}
-              onChange={(v) => setAutoUnbindSec(Number(v ?? 0))}
-              style={{ width: 88 }}
-              addonAfter="秒"
-            />
-            <span style={{ fontSize: 12, opacity: 0.65 }}>（0 = 仅绑定不自动解绑）</span>
-          </Space>
-          <Button
-            type="primary"
-            icon={jobId ? <ReloadOutlined /> : <QrcodeOutlined />}
-            loading={starting}
-            disabled={isRunning || unbinding}
-            onClick={handleStart}
-          >
-            {jobId ? '重新获取二维码' : '生成抖音授权二维码'}
-          </Button>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <Space size={8} wrap>
+              <Button
+                type={initialMode === 'manual' ? 'primary' : 'default'}
+                icon={<LinkOutlined />}
+                loading={startingMode === 'manual'}
+                disabled={isRunning || starting || unbinding}
+                onClick={() => handleStartWithSec(0, 'manual')}
+              >
+                手动绑定（不自动解绑）
+              </Button>
+              <Popconfirm
+                title="确认手动解绑抖音并刷新最新 Cookie？"
+                okText="确认解绑"
+                cancelText="取消"
+                disabled={isRunning || starting || unbinding}
+                onConfirm={handleManualUnbind}
+              >
+                <Button
+                  danger
+                  icon={<DisconnectOutlined />}
+                  loading={unbinding}
+                  disabled={isRunning || starting}
+                >
+                  手动解绑
+                </Button>
+              </Popconfirm>
+            </Space>
+
+            <Space size={6} wrap>
+              <ClockCircleOutlined />
+              <span style={{ fontSize: 13 }}>自动解绑：</span>
+              <InputNumber
+                min={1}
+                max={300}
+                step={1}
+                value={autoUnbindSec > 0 ? autoUnbindSec : 10}
+                disabled={isRunning || starting}
+                onChange={(v) => setAutoUnbindSec(Math.max(1, Number(v ?? 10)))}
+                style={{ width: 84 }}
+                addonAfter="秒"
+              />
+              <Button
+                type="primary"
+                icon={jobId ? <ReloadOutlined /> : <QrcodeOutlined />}
+                loading={startingMode === 'auto'}
+                disabled={isRunning || starting || unbinding}
+                onClick={() => handleStartWithSec(autoUnbindSec > 0 ? autoUnbindSec : 10, 'auto')}
+              >
+                扫码绑定+{autoUnbindSec > 0 ? autoUnbindSec : 10}秒自动解绑
+              </Button>
+            </Space>
+          </div>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <Space size={8}>
-            <span style={{ opacity: 0.7 }}>当前状态：</span>
+            <span style={{ opacity: 0.7 }}>执行进度：</span>
             <Tag color={meta.color}>{meta.label}</Tag>
           </Space>
           {state?.countdownSec > 0 && phase === 'bound_countdown' && (
@@ -320,41 +520,47 @@ export default function DouyinBindModal({
 
         <div
           style={{
-            minHeight: 220,
+            minHeight: 210,
             display: 'flex',
             flexDirection: 'column',
             alignItems: 'center',
             justifyContent: 'center',
             padding: 16,
             borderRadius: 10,
-            background: 'rgba(0,0,0,0.18)',
-            border: '1px dashed rgba(255,255,255,0.12)',
+            background: 'rgba(15,23,42,0.03)',
+            border: '1px dashed rgba(15,23,42,0.16)',
           }}
         >
-          {starting || (isRunning && !state?.qrImage && ['starting', 'waiting_scan'].includes(phase)) ? (
+          {starting || (isRunning && !state?.qrImage && ['starting', 'opening_qr', 'waiting_scan'].includes(phase)) ? (
             <Space direction="vertical" align="center" size={10}>
               <Spin size="large" />
-              <span style={{ fontSize: 13, opacity: 0.75 }}>正在打开豆包官方设置页加载抖音二维码…</span>
+              <span style={{ fontSize: 13, opacity: 0.8 }}>正在打开豆包官方设置页加载抖音二维码…</span>
             </Space>
           ) : state?.qrImage && ['waiting_scan', 'scanned'].includes(phase) ? (
             <Space direction="vertical" align="center" size={10}>
-              <div style={{ padding: 10, background: '#fff', borderRadius: 10 }}>
+              <div style={{ padding: 10, background: '#fff', borderRadius: 10, boxShadow: '0 2px 8px rgba(0,0,0,0.08)' }}>
                 <img
                   src={state.qrImage}
                   alt="抖音授权二维码"
                   style={{ width: 200, height: 200, display: 'block' }}
                 />
               </div>
-              <span style={{ fontSize: 13, opacity: 0.85 }}>
+              <span style={{ fontSize: 13, fontWeight: 500 }}>
                 {phase === 'scanned'
-                  ? '手机已扫码，请在抖音 App 点击「确认授权」'
-                  : '请使用手机抖音 App 扫描上方二维码授权绑定'}
+                  ? '手机已扫码，请在抖音 App 点击「同意 / 确认授权」'
+                  : '请使用手机抖音 App 扫描上方二维码完成绑定'}
               </span>
             </Space>
           ) : phase === 'idle' ? (
-            <span style={{ fontSize: 13, opacity: 0.65 }}>
-              设置好自动解绑秒数（默认 10 秒）后，点击右上角「生成抖音授权二维码」即可开始扫码。
-            </span>
+            <Space direction="vertical" align="center" size={6}>
+              <span style={{ fontSize: 13, opacity: 0.75 }}>
+                {probing
+                  ? '正在自动判断当前账号的抖音绑定状态…'
+                  : curBound
+                    ? `当前已绑定抖音${curScreenName ? `（${curScreenName}）` : ''}，可点击「手动解绑」解绑并刷新 CK。`
+                    : '点击上方「手动绑定」或「扫码绑定+N秒自动解绑」即可弹出抖音二维码。'}
+              </span>
+            </Space>
           ) : (
             <Space direction="vertical" align="center" size={8}>
               {isRunning ? <Spin size="large" /> : <CheckCircleOutlined style={{ fontSize: 36, color: '#52c41a' }} />}
@@ -364,25 +570,41 @@ export default function DouyinBindModal({
         </div>
 
         <Descriptions size="small" column={2} bordered>
-          <Descriptions.Item label="账号">{accountLabel}</Descriptions.Item>
-          <Descriptions.Item label="抖音绑定状态">
-            {state ? (
-              state.douyinBound
-                ? <Tag color="green">已绑定{state.douyinScreenName ? `：${state.douyinScreenName}` : ''}</Tag>
-                : <Tag color="default">未绑定</Tag>
-            ) : account?.douyinBound ? (
-              <Tag color="green">已绑定{account?.douyinScreenName ? `：${account.douyinScreenName}` : ''}</Tag>
-            ) : (
+          <Descriptions.Item label="当前绑定状态">
+            {probing ? (
+              <Spin size="small" />
+            ) : curBound ? (
+              <Tag color="green">已绑定{curScreenName ? `：${curScreenName}` : ''}</Tag>
+            ) : checkedAt > 0 ? (
               <Tag color="default">未绑定</Tag>
+            ) : (
+              <Tag>待检测</Tag>
             )}
           </Descriptions.Item>
-          <Descriptions.Item label="最新 Cookie 数">
-            {state?.cookieCount ?? account?.cookieCount ?? '—'} 项
+          <Descriptions.Item label="是否绑定过(含已解绑)">
+            {everBound ? (
+              <Space size={4} wrap>
+                <Tag color="purple">是 · 曾绑定过{bindCount > 0 ? ` (${bindCount}次)` : ''}</Tag>
+                {lastScreenName && <span style={{ fontSize: 12, opacity: 0.8 }}>最近：{lastScreenName}</span>}
+              </Space>
+            ) : checkedAt > 0 ? (
+              <Tag color="default">否 · 从未绑定</Tag>
+            ) : (
+              <span style={{ opacity: 0.6 }}>待检测</span>
+            )}
           </Descriptions.Item>
-          <Descriptions.Item label="CK 落库刷新">
-            {state?.cookieSavedCount > 0
-              ? <Tag color="success">已自动刷新 {state.cookieSavedCount} 次</Tag>
-              : <span style={{ opacity: 0.65 }}>绑定/解绑后自动落库</span>}
+          <Descriptions.Item label="最近绑定 / 解绑">
+            <span style={{ fontSize: 12 }}>
+              绑 {fmtTime(lastBoundAt)} / 解 {fmtTime(lastUnboundAt)}
+            </span>
+          </Descriptions.Item>
+          <Descriptions.Item label="最新 Cookie 数">
+            <Space size={6}>
+              <span>{state?.cookieCount ?? liveStatus?.cookieCount ?? account?.cookieCount ?? '—'} 项</span>
+              {state?.cookieSavedCount > 0 && (
+                <Tag color="success" style={{ margin: 0 }}>已落库 {state.cookieSavedCount} 次</Tag>
+              )}
+            </Space>
           </Descriptions.Item>
         </Descriptions>
       </Space>

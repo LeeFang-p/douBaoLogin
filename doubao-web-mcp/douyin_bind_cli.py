@@ -205,8 +205,8 @@ def _find_chrome_exe() -> str | None:
 
 def main():
     ap = argparse.ArgumentParser(description="豆包绑定/解绑抖音官方流程执行器")
-    ap.add_argument("--mode", choices=["bind", "unbind"], required=True)
-    ap.add_argument("--cookies", required=True)
+    ap.add_argument("--mode", choices=["bind", "unbind", "check"], required=True)
+    ap.add_argument("--cookies", "--cookie-file", dest="cookies", required=True)
     ap.add_argument("--state-file", required=True)
     ap.add_argument("--control-file", default="")
     ap.add_argument("--auto-unbind-sec", type=int, default=10)
@@ -221,6 +221,7 @@ def main():
     if not base_cookies.get("sessionid"):
         _atomic_write_json(state_path, {
             "phase": "error",
+            "done": True,
             "ok": False,
             "error": "账号 Cookie 中缺少 sessionid，无法执行绑定/解绑",
             "updatedAt": int(time.time() * 1000),
@@ -230,6 +231,7 @@ def main():
     state = {
         "phase": "starting",
         "mode": args.mode,
+        "done": False,
         "ok": False,
         "message": "正在启动浏览器并加载豆包账号设置页…",
         "qrImage": "",
@@ -238,6 +240,8 @@ def main():
         "countdownSec": 0,
         "douyinBound": False,
         "douyinScreenName": "",
+        "wasBoundBefore": False,
+        "prevDouyinScreenName": "",
         "user": {},
         "cookies": None,
         "cookieCount": 0,
@@ -337,14 +341,36 @@ def main():
             page.wait_for_timeout(2500)
             init_snap = _fetch_account_snapshot(page)
 
+            if args.mode == "check":
+                fresh_ck = _export_merged_cookies(ctx, base_cookies)
+                is_bound = bool(init_snap.get("douyinBound"))
+                sname = str(init_snap.get("douyinScreenName") or "")
+                save_state(
+                    phase="done_checked",
+                    done=True,
+                    ok=True,
+                    douyinBound=is_bound,
+                    douyinScreenName=sname,
+                    wasBoundBefore=is_bound,
+                    prevDouyinScreenName=sname,
+                    user=init_snap.get("user") or {},
+                    cookies=fresh_ck,
+                    cookieCount=len(fresh_ck),
+                    message=f"当前状态：{'已绑定抖音（' + (sname or '已绑') + '）' if is_bound else '未绑定抖音'}",
+                )
+                return
+
             if args.mode == "unbind":
                 if not init_snap.get("douyinBound"):
                     fresh_ck = _export_merged_cookies(ctx, base_cookies)
                     save_state(
                         phase="done_unbound",
+                        done=True,
                         ok=True,
                         douyinBound=False,
                         douyinScreenName="",
+                        wasBoundBefore=False,
+                        prevDouyinScreenName="",
                         user=init_snap.get("user") or {},
                         cookies=fresh_ck,
                         cookieCount=len(fresh_ck),
@@ -352,7 +378,8 @@ def main():
                     )
                     return
 
-                save_state(phase="unbinding", message="正在执行解绑抖音…")
+                prev_sname = str(init_snap.get("douyinScreenName") or "")
+                save_state(phase="unbinding", wasBoundBefore=True, prevDouyinScreenName=prev_sname, message="正在执行解绑抖音…")
                 clicked = _click_douyin_button(page, "unbind")
                 if not clicked:
                     raise RuntimeError("未在官方设置页找到「解绑」按钮（可能登录态失效或页面未加载完成）")
@@ -368,24 +395,35 @@ def main():
                 fresh_ck = _export_merged_cookies(ctx, base_cookies)
                 save_state(
                     phase="done_unbound",
+                    done=True,
                     ok=True,
                     douyinBound=bool(after_snap.get("douyinBound")),
                     douyinScreenName=str(after_snap.get("douyinScreenName") or ""),
+                    wasBoundBefore=True,
+                    prevDouyinScreenName=prev_sname,
                     user=after_snap.get("user") or init_snap.get("user") or {},
                     cookies=fresh_ck,
                     cookieCount=len(fresh_ck),
-                    message="解绑抖音成功，已更新最新 CK 与账号信息",
+                    message="解绑抖音成功，已更新最新 CK 与账号信息（已记录曾绑定历史）",
                 )
                 return
 
             # ---------- bind 模式 ----------
             if init_snap.get("douyinBound"):
+                fresh_ck = _export_merged_cookies(ctx, base_cookies)
+                sname = str(init_snap.get("douyinScreenName") or "")
                 save_state(
-                    phase="error",
-                    ok=False,
+                    phase="already_bound",
+                    done=True,
+                    ok=True,
                     douyinBound=True,
-                    douyinScreenName=str(init_snap.get("douyinScreenName") or ""),
-                    error=f"该账号当前已绑定抖音（{init_snap.get('douyinScreenName') or '已绑定'}），请先点击「解绑抖音」再重新绑定",
+                    douyinScreenName=sname,
+                    wasBoundBefore=True,
+                    prevDouyinScreenName=sname,
+                    user=init_snap.get("user") or {},
+                    cookies=fresh_ck,
+                    cookieCount=len(fresh_ck),
+                    message=f"该账号当前已绑定抖音（{sname or '已绑定'}），如需换绑请先点击「手动解绑」",
                 )
                 return
 
@@ -403,7 +441,7 @@ def main():
             while time.time() < deadline:
                 ctrl = _read_control(control_path)
                 if ctrl == "cancel":
-                    save_state(phase="canceled", ok=False, message="已手动取消绑定")
+                    save_state(phase="canceled", done=True, ok=False, message="已手动取消绑定")
                     return
                 if events["bind_error"]:
                     raise RuntimeError(events["bind_error"])
@@ -422,19 +460,23 @@ def main():
             bound_ck = _export_merged_cookies(ctx, base_cookies)
             auto_sec = max(0, int(args.auto_unbind_sec))
 
+            bound_sname = str(bound_snap.get("douyinScreenName") or "")
             save_state(
                 phase="bound_countdown" if auto_sec > 0 else "done_bound",
+                done=(auto_sec <= 0),
                 ok=True,
                 douyinBound=True,
-                douyinScreenName=str(bound_snap.get("douyinScreenName") or ""),
+                douyinScreenName=bound_sname,
+                wasBoundBefore=True,
+                prevDouyinScreenName=bound_sname,
                 user=bound_snap.get("user") or init_snap.get("user") or {},
                 cookies=bound_ck,
                 cookieCount=len(bound_ck),
                 countdownSec=auto_sec,
                 message=(
-                    f"绑定成功（{bound_snap.get('douyinScreenName') or '抖音已绑定'}），已保存新 CK；{auto_sec} 秒后自动解绑…"
+                    f"绑定成功（{bound_sname or '抖音已绑定'}），已保存新 CK；{auto_sec} 秒后自动解绑…"
                     if auto_sec > 0
-                    else f"绑定成功（{bound_snap.get('douyinScreenName') or '抖音已绑定'}），最新 CK 与账号信息已保存"
+                    else f"手动绑定成功（{bound_sname or '抖音已绑定'}），最新 CK 与账号信息已保存"
                 ),
             )
 
@@ -449,9 +491,10 @@ def main():
                 if ctrl == "cancel_auto_unbind":
                     save_state(
                         phase="done_bound",
+                        done=True,
                         ok=True,
                         countdownSec=0,
-                        message=f"已取消自动解绑，保持抖音绑定状态（{bound_snap.get('douyinScreenName') or '已绑定'}），新 CK 已保存",
+                        message=f"已取消自动解绑，保持抖音绑定状态（{bound_sname or '已绑定'}），新 CK 已保存",
                     )
                     return
                 if ctrl == "unbind_now":
@@ -484,17 +527,21 @@ def main():
             final_ck = _export_merged_cookies(ctx, bound_ck)
             save_state(
                 phase="done_unbound",
+                done=True,
                 ok=True,
                 douyinBound=bool(final_snap.get("douyinBound")),
                 douyinScreenName=str(final_snap.get("douyinScreenName") or ""),
+                wasBoundBefore=True,
+                prevDouyinScreenName=bound_sname,
                 user=final_snap.get("user") or bound_snap.get("user") or {},
                 cookies=final_ck,
                 cookieCount=len(final_ck),
-                message="绑定并自动解绑全部完成！最新 CK 与账号信息已保存入库",
+                message="绑定并自动解绑全部完成！最新 CK 与账号信息已保存（已标记曾绑定过）",
             )
         except Exception as exc:
             save_state(
                 phase="error",
+                done=True,
                 ok=False,
                 error=str(exc),
                 message=f"操作失败：{exc}",
