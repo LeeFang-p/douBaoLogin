@@ -29,14 +29,17 @@ const PHASE_META = {
   starting: { color: 'processing', label: '正在启动并加载设置页' },
   opening_qr: { color: 'processing', label: '正在申请抖音授权二维码' },
   waiting_scan: { color: 'processing', label: '等待手机抖音扫码' },
+  qr_ready: { color: 'processing', label: '等待手机抖音扫码' },
   scanned: { color: 'warning', label: '已扫码，请在抖音确认授权' },
   confirmed: { color: 'processing', label: '正在完成绑定并提取新 CK' },
+  binding: { color: 'processing', label: '正在完成绑定并提取新 CK' },
   bound_countdown: { color: 'success', label: '绑定成功 · 自动解绑倒计时中' },
   unbinding: { color: 'warning', label: '正在解绑抖音并提取最新 CK' },
   done_unbound: { color: 'success', label: '已解绑抖音（最新 CK 已落库 · 已记录曾绑历史）' },
   done_bound: { color: 'success', label: '已绑定抖音（最新 CK 已落库 · 已记录曾绑历史）' },
   already_bound: { color: 'cyan', label: '当前已绑定抖音' },
   done_checked: { color: 'blue', label: '绑定状态已更新' },
+  qr_expired: { color: 'error', label: '二维码已过期' },
   canceled: { color: 'default', label: '已取消' },
   timeout: { color: 'error', label: '扫码超时' },
   error: { color: 'error', label: '执行失败' },
@@ -84,7 +87,7 @@ export default function DouyinBindModal({
 
   const stopPolling = () => {
     if (timerRef.current) {
-      clearInterval(timerRef.current);
+      clearTimeout(timerRef.current);
       timerRef.current = null;
     }
   };
@@ -179,12 +182,25 @@ export default function DouyinBindModal({
   useEffect(() => {
     if (!open || !jobId || !accountId) return undefined;
     let alive = true;
+    // 串行轮询（上一次返回后再延迟 1.8s 发下一次），彻底杜绝跨节点 PG 指令堆积
+    const scheduleNext = (delayMs = 1800) => {
+      if (!alive) return;
+      stopPolling();
+      timerRef.current = setTimeout(async () => {
+        if (!alive) return;
+        const finished = await pollOnce();
+        if (alive && !finished) {
+          scheduleNext(1800);
+        }
+      }, delayMs);
+    };
+
     const pollOnce = async () => {
       try {
         const res = await apiGet(
           `/api/accounts/${encodeURIComponent(accountId)}/douyin-bind/status?jobId=${encodeURIComponent(jobId)}`,
         );
-        if (!alive) return;
+        if (!alive) return true;
         if (res?.ok && res?.state) {
           setState(res.state);
           if (res.state.phase === 'bound_countdown' && res.state.cookieSavedCount > 0) {
@@ -216,15 +232,20 @@ export default function DouyinBindModal({
                 message.info(res.state.message || '该账号当前已绑定抖音');
               }
             }
+            return true;
           }
+        } else if (res && res.ok === false) {
+          stopPolling();
+          return true;
         }
       } catch (err) {
-        if (!alive) return;
+        if (!alive) return true;
         console.warn('[DouyinBindModal] poll error:', err?.message || err);
       }
+      return false;
     };
-    pollOnce();
-    timerRef.current = setInterval(pollOnce, 1200);
+
+    scheduleNext(300);
     return () => {
       alive = false;
       stopPolling();
@@ -283,7 +304,7 @@ export default function DouyinBindModal({
   };
 
   const handleClose = () => {
-    if (jobId && state && ['starting', 'opening_qr', 'waiting_scan', 'scanned'].includes(state.phase) && !state.done) {
+    if (jobId && state && ['starting', 'opening_qr', 'waiting_scan', 'qr_ready', 'scanned'].includes(state.phase) && !state.done) {
       apiPost(`/api/accounts/${encodeURIComponent(accountId)}/douyin-bind/control`, {
         jobId,
         action: 'cancel',
@@ -373,7 +394,7 @@ export default function DouyinBindModal({
           >
             检测绑定状态
           </Button>
-          {isRunning && ['starting', 'opening_qr', 'waiting_scan', 'scanned'].includes(phase) && (
+          {isRunning && ['starting', 'opening_qr', 'waiting_scan', 'qr_ready', 'scanned'].includes(phase) && (
             <Button
               danger
               icon={<StopOutlined />}
@@ -531,12 +552,12 @@ export default function DouyinBindModal({
             border: '1px dashed rgba(15,23,42,0.16)',
           }}
         >
-          {starting || (isRunning && !state?.qrImage && ['starting', 'opening_qr', 'waiting_scan'].includes(phase)) ? (
+          {starting || (isRunning && !state?.qrImage && ['starting', 'opening_qr', 'waiting_scan', 'qr_ready'].includes(phase)) ? (
             <Space direction="vertical" align="center" size={10}>
               <Spin size="large" />
               <span style={{ fontSize: 13, opacity: 0.8 }}>正在打开豆包官方设置页加载抖音二维码…</span>
             </Space>
-          ) : state?.qrImage && ['waiting_scan', 'scanned'].includes(phase) ? (
+          ) : state?.qrImage && ['waiting_scan', 'qr_ready', 'scanned', 'opening_qr'].includes(phase) ? (
             <Space direction="vertical" align="center" size={10}>
               <div style={{ padding: 10, background: '#fff', borderRadius: 10, boxShadow: '0 2px 8px rgba(0,0,0,0.08)' }}>
                 <img

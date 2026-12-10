@@ -152,17 +152,30 @@ async function uploadToRainYunOss(cfg, ossKey, localFilePath) {
   const signature = crypto.createHmac('sha256', kSigning).update(stringToSign, 'utf8').digest('hex');
 
   const putUrl = `${endpoint}${canonicalUri}`;
-  const res = await fetch(putUrl, {
-    method: 'PUT',
-    headers: {
-      'Content-Type': 'application/zip',
-      'Content-Length': String(body.length),
-      'x-amz-date': amzDate,
-      'x-amz-content-sha256': payloadHash,
-      Authorization: `AWS4-HMAC-SHA256 Credential=${ak}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
-    },
-    body,
-  });
+  let res = null;
+  let lastUploadErr = null;
+  for (let attempt = 1; attempt <= 4; attempt += 1) {
+    try {
+      res = await fetch(putUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/zip',
+          'Content-Length': String(body.length),
+          'x-amz-date': amzDate,
+          'x-amz-content-sha256': payloadHash,
+          Authorization: `AWS4-HMAC-SHA256 Credential=${ak}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
+        },
+        body,
+      });
+      lastUploadErr = null;
+      break;
+    } catch (e) {
+      lastUploadErr = e;
+      console.warn(`    [OSS 上传第 ${attempt}/4 次异常: ${e?.cause?.message || e?.message || e}] 正在重试...`);
+      await new Promise((r) => setTimeout(r, 1500 * attempt));
+    }
+  }
+  if (lastUploadErr) throw lastUploadErr;
   if (!res.ok) {
     const txt = await res.text().catch(() => '');
     throw new Error(`上传雨云 OSS 失败 HTTP ${res.status}: ${txt.slice(0, 200)}`);
