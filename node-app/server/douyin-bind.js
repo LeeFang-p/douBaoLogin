@@ -217,6 +217,18 @@ class DouyinBindManager {
     if (!acc) return;
 
     const phase = String(state.phase || '');
+    if (phase === 'error' && state.sessionExpired && this.accountInspector && !job.expiredSynced) {
+      job.expiredSynced = true;
+      try {
+        const prev = this.accountInspector.getProfile(acc.id) || {};
+        await this.accountInspector.setProfile(acc.id, {
+          ...prev,
+          sessionOk: false,
+          infoError: String(state.error || '会话过期，请重新登录'),
+          checkedAt: Date.now(),
+        });
+      } catch { /* ignore */ }
+    }
     const persistKey = `${phase}:${state.cookieCount || 0}:${state.douyinBound ? 1 : 0}:${state.douyinScreenName || ''}:${state.wasBoundBefore ? 1 : 0}`;
     if (job.lastPersistKey === persistKey) return;
 
@@ -389,7 +401,7 @@ class DouyinBindManager {
       lastState: {
         phase: 'starting',
         autoUnbindSec: sec,
-        message: '正在打开豆包账号设置页并获取抖音二维码…',
+        message: '正在校验豆包会话并获取抖音官方授权二维码…',
         updatedAt: now,
       },
       lastPersistKey: '',

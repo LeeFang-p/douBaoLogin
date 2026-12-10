@@ -73,6 +73,7 @@ export default function DouyinBindModal({
   const { message } = AntApp.useApp();
   const [autoUnbindSec, setAutoUnbindSec] = useState(10);
   const [probing, setProbing] = useState(false);
+  const [probeError, setProbeError] = useState('');
   const [liveStatus, setLiveStatus] = useState(null);
   const [startingMode, setStartingMode] = useState(''); // '' | 'manual' | 'auto'
   const [unbinding, setUnbinding] = useState(false);
@@ -97,6 +98,7 @@ export default function DouyinBindModal({
     if (!accountId) return message.error('缺少账号 ID，无法发起绑定');
     stopPolling();
     setStartingMode(modeTag);
+    setProbeError('');
     setState(null);
     setJobId('');
     notifiedDoneRef.current = '';
@@ -127,6 +129,7 @@ export default function DouyinBindModal({
   const probeStatus = async ({ silent = false } = {}) => {
     if (!accountId) return null;
     setProbing(true);
+    setProbeError('');
     try {
       const res = await apiPost(`/api/accounts/${encodeURIComponent(accountId)}/douyin-status`, {});
       if (res?.ok) {
@@ -142,7 +145,9 @@ export default function DouyinBindModal({
         return res;
       }
     } catch (err) {
-      if (!silent) message.error(err?.message || '检测绑定状态失败');
+      const errMsg = err?.message || '检测绑定状态失败';
+      setProbeError(errMsg);
+      if (!silent) message.error(errMsg);
     } finally {
       setProbing(false);
     }
@@ -155,6 +160,7 @@ export default function DouyinBindModal({
       setJobId('');
       setState(null);
       setLiveStatus(null);
+      setProbeError('');
       setStartingMode('');
       setCtrlBusy('');
       notifiedDoneRef.current = '';
@@ -169,7 +175,7 @@ export default function DouyinBindModal({
       if (cancelled) return;
       if (autoStart && !autoStartedRef.current) {
         autoStartedRef.current = true;
-        if (!st?.douyinBound) {
+        if (st && !st.douyinBound) {
           const sec = initialMode === 'manual' ? 0 : 10;
           handleStartWithSec(sec, initialMode === 'manual' ? 'manual' : 'auto');
         }
@@ -509,8 +515,8 @@ export default function DouyinBindModal({
           )}
         </div>
 
-        {state?.error && (
-          <Alert type="error" showIcon message={state.error} />
+        {(state?.error || probeError) && (
+          <Alert type="error" showIcon message={state?.error || probeError} />
         )}
 
         {state?.message && !state?.error && (
@@ -558,7 +564,7 @@ export default function DouyinBindModal({
           {starting || (isRunning && !state?.qrImage && ['starting', 'opening_qr', 'waiting_scan', 'qr_ready'].includes(phase)) ? (
             <Space direction="vertical" align="center" size={10}>
               <Spin size="large" />
-              <span style={{ fontSize: 13, opacity: 0.8 }}>正在打开豆包官方设置页加载抖音二维码…</span>
+              <span style={{ fontSize: 13, opacity: 0.8 }}>正在校验豆包会话并申请抖音官方授权二维码…</span>
             </Space>
           ) : state?.qrImage && ['waiting_scan', 'qr_ready', 'scanned', 'opening_qr'].includes(phase) ? (
             <Space direction="vertical" align="center" size={10}>

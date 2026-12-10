@@ -430,7 +430,9 @@ class AccountInspector {
 
     let dPassport = null;
     let dAccountInfo = null;
-    const [r1, r2] = await Promise.allSettled([
+    let passportExpiredMsg = '';
+    const passportQs = buildPassportWebInfoQs(acc.cookies);
+    const [r1, r2, r3] = await Promise.allSettled([
       fetchJsonWithRetry(
         `https://www.doubao.com/alice/user/get_account_info?${commerceQs}`,
         {
@@ -442,7 +444,13 @@ class AccountInspector {
         acc.cookies,
       ),
       fetchJsonWithRetry(
-        `https://www.doubao.com/passport/account/info/v2/?${buildPassportWebInfoQs(acc.cookies)}`,
+        `https://accounts.doubao.com/passport/account/info/v2/?${passportQs}`,
+        { headers: { ...passportHeaders, 'sec-fetch-site': 'same-site' } },
+        1,
+        acc.cookies,
+      ),
+      fetchJsonWithRetry(
+        `https://www.doubao.com/passport/account/info/v2/?${passportQs}`,
         { headers: passportHeaders },
         1,
         acc.cookies,
@@ -452,20 +460,46 @@ class AccountInspector {
     if (r1.status === 'fulfilled' && r1.value?.json?.code === 0 && r1.value?.json?.data) {
       dAccountInfo = r1.value.json.data;
     }
-    if (r2.status === 'fulfilled' && r2.value?.json?.message === 'success' && r2.value?.json?.data) {
-      dPassport = r2.value.json.data;
+    for (const rp of [r2, r3]) {
+      if (rp.status === 'fulfilled') {
+        const jp = rp.value?.json || {};
+        const dp = jp.data || {};
+        const uid = String(dp.user_id_str || dp.user_id || '').trim();
+        if (jp.message === 'success' && uid) {
+          dPassport = dp;
+          break;
+        }
+        const desc = String(dp.description || jp.message || '').trim();
+        if (Number(dp.error_code) === 13 || /会话过期|重新登录|登录态已失效/.test(desc)) {
+          passportExpiredMsg = desc || '会话过期，请重新登录';
+        }
+      }
     }
 
-    if (!dAccountInfo && !dPassport) {
+    // 注意：/alice/user/get_account_info 在会话过期游客态下也会返回 code:0 空对象，必须以 Passport 校验为准！
+    if (!dPassport) {
+      if (passportExpiredMsg) {
+        const prev = this.profiles[String(acc.id)] || {};
+        await this.setProfile(acc.id, {
+          ...prev,
+          sessionOk: false,
+          infoError: passportExpiredMsg,
+          checkedAt: Date.now(),
+        });
+        throw new Error(`该豆包账号登录会话已失效（${passportExpiredMsg}），请重新登录该豆包号或换其他有效账号`);
+      }
       const errMsg = (r2.status === 'fulfilled' && (r2.value?.json?.data?.description || r2.value?.json?.message))
-        || (r1.status === 'fulfilled' && r1.value?.json?.msg)
+        || (r3.status === 'fulfilled' && (r3.value?.json?.data?.description || r3.value?.json?.message))
         || (r2.status === 'rejected' && r2.reason?.message)
-        || '无法读取账号绑定信息（登录态可能已失效）';
+        || '无法校验豆包账号登录态（会话可能已失效）';
       throw new Error(errMsg);
     }
 
     const parsed = extractDouyinConnect(dPassport, dAccountInfo);
-    const extraPatch = {};
+    const extraPatch = {
+      sessionOk: true,
+      infoError: '',
+    };
     const mobile = String(dPassport?.mobile || dAccountInfo?.base_account_info?.mobile || '').trim();
     if (mobile && !this.profiles[String(acc.id)]?.doubaoMobile) {
       extraPatch.doubaoMobile = mobile;
