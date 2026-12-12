@@ -119,7 +119,10 @@ function matchSmsItem(item, com, phone) {
     if (!s || p.length !== 11) return true;
     const digits = s.replace(/\D/g, '');
     if (digits.length === 11) return digits === p;
-    return s.startsWith(p.slice(0, 3)) && s.endsWith(p.slice(-4));
+    // 兼容 13*****3849（前2+后4）、132****3849（前3+后4）等不同脱敏掩码格式
+    const masked = s.match(/^(\d{2,4})\*+(\d{2,4})$/);
+    if (masked) return p.startsWith(masked[1]) && p.endsWith(masked[2]);
+    return s.startsWith(p.slice(0, 2)) && s.endsWith(p.slice(-4));
   };
   if (comNum && itemCom) {
     if (itemCom !== comNum) return false;
@@ -130,7 +133,7 @@ function matchSmsItem(item, com, phone) {
     return true;
   }
   if (rawSim && phone.length === 11) {
-    if (rawSim.startsWith(phone.slice(0, 3)) && rawSim.endsWith(phone.slice(-4))) return true;
+    return simMatchPhone(rawSim, phone);
   }
   return false;
 }
